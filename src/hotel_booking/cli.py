@@ -9,6 +9,7 @@ from pathlib import Path
 from hotel_booking.experiment.config import TaskType
 from hotel_booking.reporting.leaderboard import generate_leaderboard
 from hotel_booking.services.analysis import analyze_dataset
+from hotel_booking.classification.runner import run_classification_pipeline
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -39,7 +40,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     infra_sub = infra.add_subparsers(dest="ml_command", required=True)
 
-    verify = infra_sub.add_parser("verify", help="Verify MLflow/Optuma setup is reachable.")
+    verify = infra_sub.add_parser("verify", help="Verify MLflow/Optuna setup is reachable.")
     verify.add_argument(
         "--uri",
         type=str,
@@ -66,6 +67,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Whether higher metric values are better (default: inferred per task).",
     )
+
+    # Task-specific runners
+    classify = infra_sub.add_parser("classification", help="Run classification (IsCanceled) pipeline.")
+    classify.add_argument("--data", type=str, default="data/raw/H2.csv", help="Path to H2 CSV.")
+    classify.add_argument("--n-trials", type=int, default=30, help="Optuna trials per model.")
+    classify.add_argument("--timeout", type=int, default=1800, help="Optuna timeout in seconds.")
+
+    regress = infra_sub.add_parser("regression", help="Run regression (ADR) pipeline.")
+    regress.add_argument("--data", type=str, default="data/raw/H2.csv", help="Path to H2 CSV.")
+
+    cluster = infra_sub.add_parser("clustering", help="Run clustering (booking segments) pipeline.")
+    cluster.add_argument("--data", type=str, default="data/raw/H2.csv", help="Path to H2 CSV.")
 
     return parser
 
@@ -123,13 +136,33 @@ def _handle_ml_infra(args) -> int:
             print(f"Leaderboard generation failed: {exc}")
             return 1
 
+    if args.ml_command == "classification":
+        try:
+            results = run_classification_pipeline(
+                data_path=args.data,
+                n_trials=args.n_trials,
+                timeout_sec=args.timeout,
+            )
+            print("\nClassification pipeline completed successfully.")
+            return 0
+        except Exception as exc:
+            print(f"Classification pipeline failed: {exc}")
+            return 1
+
+    if args.ml_command == "regression":
+        print("Regression pipeline coming soon...")
+        return 0
+
+    if args.ml_command == "clustering":
+        print("Clustering pipeline coming soon...")
+        return 0
+
     return 0
 
 
 def _verify_mlflow(uri: str) -> int:
     """Verify MLflow tracking URI is reachable and writable."""
     import os
-
     from mlflow.tracking import MlflowClient
 
     os.environ["MLFLOW_TRACKING_URI"] = uri
