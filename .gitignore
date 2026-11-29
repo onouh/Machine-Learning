@@ -42,3 +42,13 @@ outputs/figures/*
 !outputs/figures/.gitkeep
 outputs/results/*
 !outputs/results/.gitkeep
+outputs/*.csv
+
+# MLflow tracking store and Optuna studies
+artifacts/mlruns/*
+artifacts/mlflow.db
+artifacts/optuna_studies.db
+
+# Generated leaderboards (Markdown) - note: these are committed as PR deliverables
+# under docs/reports/. Raw CSV outputs/ are gitignored.
+docs/reports/*.md
