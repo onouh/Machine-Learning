@@ -59,7 +59,7 @@ def _primary_metric_for_task(task: str) -> str:
     if task == TaskType.CLASSIFICATION.value:
         return "roc_auc"
     if task == TaskType.REGRESSION.value:
-        return "r2"
+        return "rmse"
     return "silhouette"
 
 
@@ -192,7 +192,7 @@ def generate_leaderboard(
     report_dir = Path(report_dir)
     report_dir.mkdir(parents=True, exist_ok=True)
     md_path = report_dir / f"{task}_leaderboard.md"
-    md = _build_markdown_report(task, primary_metric, promoted)
+    md = _build_markdown_report(task, primary_metric, promoted, higher_is_better)
     md_path.write_text(md, encoding="utf-8")
 
     return promoted, csv_path, md_path
@@ -207,7 +207,8 @@ def _higher_is_better_for(task: str) -> bool:
     if task == TaskType.CLASSIFICATION.value:
         return True
     if task == TaskType.REGRESSION.value:
-        return True
+        # Primary metric for ADR regression is RMSE (lower is better).
+        return False
     # Clustering: silhouette and CH are higher-better; DB is lower-better.
     # The composite rank handles this mix explicitly.
     return True
@@ -336,6 +337,7 @@ def _build_markdown_report(
     task: str,
     primary_metric: str,
     df: pd.DataFrame,
+    higher_is_better: bool = True,
 ) -> str:
     """Build the PR-ready Markdown report from the ranked DataFrame."""
     lines: list[str] = []
@@ -466,14 +468,14 @@ def _build_markdown_report(
                     "stage": row.get("stage", "—"),
                     "rank": row["rank"],
                 }
-            elif higher_is_better_for(task) and candidate > existing:
+            elif higher_is_better and candidate > existing:
                 family_best[family] = {
                     "primary": candidate,
                     "model": row.get("model_name", "—"),
                     "stage": row.get("stage", "—"),
                     "rank": row["rank"],
                 }
-            elif not higher_is_better_for(task) and candidate < existing:
+            elif not higher_is_better and candidate < existing:
                 family_best[family] = {
                     "primary": candidate,
                     "model": row.get("model_name", "—"),
@@ -502,9 +504,3 @@ def higher_is_better_for(task: str) -> bool:
     return _higher_is_better_for(task)
 
 
-def _higher_is_better_for(task: str) -> bool:
-    if task == TaskType.CLASSIFICATION.value:
-        return True
-    if task == TaskType.REGRESSION.value:
-        return True
-    return True

@@ -21,11 +21,10 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 from hotel_booking.experiment.config import ExperimentStage, TaskType
-from pathlib import Path
-
 from hotel_booking.experiment.tracker import ExperimentTracker
 
 # ---------------------------------------------------------------------------
@@ -367,7 +366,15 @@ class OptunaTuner:
             return score
 
         except Exception:
-            # Prune / penalize rather than crash the study.
+            # Prune / penalize rather than crash the study, but never silently:
+            # a mis-specified objective must be visible in the logs.
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "trial %s failed; scoring it as degenerate",
+                getattr(trial, "number", "?"),
+                exc_info=True,
+            )
             duration = time.time() - t0
             if child is not None:
                 try:
