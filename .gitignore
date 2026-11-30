@@ -49,6 +49,6 @@ artifacts/mlruns/*
 artifacts/mlflow.db
 artifacts/optuna_studies.db
 
-# Generated leaderboards (Markdown) - note: these are committed as PR deliverables
-# under docs/reports/. Raw CSV outputs/ are gitignored.
-docs/reports/*.md
+# Generated leaderboards and reports under docs/reports/ ARE committed as PR
+# deliverables (see docs/experiment_protocol.md); only the raw run dumps in
+# outputs/ stay ignored.
