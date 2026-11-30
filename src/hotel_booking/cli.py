@@ -67,6 +67,40 @@ def build_parser() -> argparse.ArgumentParser:
         help="Whether higher metric values are better (default: inferred per task).",
     )
 
+    # Regression task runner
+    regress = subparsers.add_parser(
+        "regression",
+        help="Run the ADR regression benchmark (baseline, tuned, ensembles).",
+    )
+    regress.add_argument(
+        "--data", type=Path, default=Path("data/raw/H2.csv"), help="Path to H2 CSV."
+    )
+    regress.add_argument(
+        "--n-trials", type=int, default=20, help="Optuna trials per tuned family."
+    )
+    regress.add_argument(
+        "--timeout", type=int, default=900, help="Optuna timeout (seconds) per family."
+    )
+    regress.add_argument(
+        "--uri",
+        type=str,
+        default="sqlite:///artifacts/metrics.db",
+        help="MLflow tracking URI.",
+    )
+    regress.add_argument(
+        "--artifact-root", type=str, default="artifacts", help="Artifact directory."
+    )
+    regress.add_argument(
+        "--output-dir", type=str, default="outputs", help="Raw run CSV directory."
+    )
+    regress.add_argument(
+        "--report-dir", type=str, default="docs/reports", help="Tracked report directory."
+    )
+    regress.add_argument("--seed", type=int, default=42, help="Global random seed.")
+    regress.add_argument(
+        "--no-ensemble", action="store_true", help="Skip ensemble models."
+    )
+
     return parser
 
 
@@ -94,6 +128,25 @@ def main() -> int:
 
     if args.command == "ml-infra":
         return _handle_ml_infra(args)
+
+    if args.command == "regression":
+        from hotel_booking.regression.runner import run_regression_pipeline
+
+        if not args.data.is_file():
+            print(f"Dataset not found: {args.data}. See data/README.md for setup instructions.")
+            return 2
+        run_regression_pipeline(
+            data_path=str(args.data),
+            mlflow_uri=args.uri,
+            artifact_root=args.artifact_root,
+            output_dir=args.output_dir,
+            report_dir=args.report_dir,
+            n_trials=args.n_trials,
+            timeout_sec=args.timeout,
+            seed=args.seed,
+            run_ensemble=not args.no_ensemble,
+        )
+        return 0
 
     return 0
 
