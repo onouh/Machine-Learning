@@ -189,6 +189,10 @@ class ExperimentTracker:
                     self._client.log_param(self.run_id, k, v)
                 else:
                     self._client.log_param(self.run_id, k, json.dumps(v, default=str))
+            # ``fetch_runs_df`` reads the whole hyperparameter dict from this tag.
+            self._client.set_tag(
+                self.run_id, "hyperparameters", json.dumps(params, default=str)
+            )
         except Exception as exc:
             self._logger.warning("failed to log params: %s", exc)
 

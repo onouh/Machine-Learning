@@ -1,182 +1,213 @@
-"""Smoke tests for the classification (IsCanceled) pipeline.
+"""Synthetic smoke tests for the IsCanceled classification benchmark.
 
-Uses tiny synthetic datasets to verify the classification runner works
-without requiring the real H2 dataset.
+All tests use tiny generated frames (never ``data/raw/H2.csv``) and an isolated
+MLflow SQLite store under ``tmp_path``.
 """
 
 from __future__ import annotations
 
-import json
-import os
-import tempfile
-from pathlib import Path
-
 import numpy as np
 import pandas as pd
 import pytest
-from sklearn.datasets import make_classification
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score, roc_auc_score
-from sklearn.model_selection import train_test_split
 
 from hotel_booking.classification.runner import (
+    EXCLUDED_FEATURES,
+    TARGET_COLUMN,
+    available_model_factories,
+    best_threshold,
+    classification_metrics,
     get_feature_columns,
-    load_and_prepare_data,
-    run_baseline,
-    run_optimization,
-    run_ensembles,
+    run_classification_pipeline,
+    write_summary_csv,
 )
-from hotel_booking.experiment.config import ExperimentStage, set_global_seed
-from hotel_booking.experiment.tracker import ExperimentTracker
+from hotel_booking.data.validate import EXPECTED_COLUMNS
+from hotel_booking.experiment.config import get_git_metadata, model_family_from_name
 
 
-@pytest.fixture
-def synthetic_classification_data():
-    """Create tiny synthetic classification dataset."""
-    set_global_seed(42)
-    X, y = make_classification(
-        n_samples=100, n_features=5, n_informative=3, n_redundant=0,
-        n_classes=2, random_state=42,
-    )
-    # Create DataFrame with proper column names
-    feature_cols = [f"feature_{i}" for i in range(X.shape[1])]
-    X_df = pd.DataFrame(X, columns=feature_cols)
-    X_df["IsCanceled"] = y
-    return X_df, y, feature_cols
+def _synthetic_frame(n_rows: int = 200, seed: int = 42) -> pd.DataFrame:
+    """Build a small frame with the full H2 schema and a learnable cancel signal."""
+    rng = np.random.default_rng(seed)
+    lead_time = rng.integers(0, 400, n_rows)
+    deposit = rng.choice(["No Deposit", "Non Refund"], n_rows)
 
-
-@pytest.fixture
-def mlflow_uri(tmp_path):
-    """Isolated MLflow store."""
-    db_path = tmp_path / "mlflow_class.db"
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    uri = f"sqlite:///{db_path}"
-    os.environ["MLFLOW_TRACKING_URI"] = uri
-    return uri
-
-
-class TestClassificationRunner:
-    """Tests for the classification runner functions."""
-
-    def test_get_feature_columns_excludes_target_and_leakage(self, synthetic_classification_data):
-        """Feature columns should exclude target and leakage columns."""
-        X_df, y, feature_cols = synthetic_classification_data
-
-        # Add leakage columns
-        X_df["ReservationStatus"] = 0
-        X_df["ReservationStatusDate"] = "2024-01-01"
-
-        cols = get_feature_columns(X_df)
-        assert "IsCanceled" not in cols
-        assert "ReservationStatus" not in cols
-        assert "ReservationStatusDate" not in cols
-        assert len(cols) == len(feature_cols)
-
-    def test_run_baseline_with_synthetic_data(self, synthetic_classification_data, mlflow_uri, tmp_path):
-        """Baseline runner should work with synthetic data."""
-        X_df, y, feature_cols = synthetic_classification_data
-        X_train, X_test, y_train, y_test = train_test_split(
-            X_df, y, test_size=0.2, random_state=42, stratify=y
-        )
-
-        results = run_baseline(
-            X_train, X_test, y_train, y_test, feature_cols,
-            mlflow_uri=mlflow_uri,
-            artifact_root=str(tmp_path / "artifacts"),
-        )
-
-        assert len(results) > 0
-        for model_name, result in results.items():
-            assert "roc_auc_cv_mean" in result["cv_metrics"]
-            assert "roc_auc_test" in result["test_metrics"]
-            assert result["pipeline"] is not None
-
-    def test_run_optimization_with_synthetic_data(self, synthetic_classification_data, mlflow_uri, tmp_path):
-        """Optimization should complete without errors."""
-        X_df, y, feature_cols = synthetic_classification_data
-        X_train, X_test, y_train, y_test = train_test_split(
-            X_df, y, test_size=0.2, random_state=42, stratify=y
-        )
-
-        # Test with just one model to keep it fast
-        results = run_optimization(
-            X_train, X_test, y_train, y_test, feature_cols,
-            mlflow_uri=mlflow_uri,
-            artifact_root=str(tmp_path / "artifacts"),
-            n_trials=3,
-        )
-
-        assert len(results) > 0
-        for model_key, result in results.items():
-            assert isinstance(result, type(run_optimization(X_df, X_df, y, y, feature_cols, mlflow_uri, str(tmp_path / "artifacts"), n_trials=1)[list(results.keys())[0]]))
-            assert result.best_params is not None
-
-    def test_run_ensembles_with_synthetic_data(self, synthetic_classification_data, mlflow_uri, tmp_path):
-        """Ensemble runner should work with synthetic data."""
-        X_df, y, feature_cols = synthetic_classification_data
-        X_train, X_test, y_train, y_test = train_test_split(
-            X_df, y, test_size=0.2, random_state=42, stratify=y
-        )
-
-        # Create mock tuned models
-        tuned_models = {
-            "random_forest": type("MockResult", (), {
-                "best_score": 0.9,
-                "best_params": {"n_estimators": 100, "max_depth": 5},
-                "n_completed_trials": 3,
-            })(),
-            "extra_trees": type("MockResult", (), {
-                "best_score": 0.85,
-                "best_params": {"n_estimators": 100, "max_depth": 5},
-                "n_completed_trials": 3,
-            })(),
+    frame = pd.DataFrame(
+        {
+            "IsCanceled": np.zeros(n_rows, dtype=int),
+            "LeadTime": lead_time,
+            "ArrivalDateYear": rng.choice([2015, 2016, 2017], n_rows),
+            "ArrivalDateMonth": rng.choice(
+                ["January", "March", "July", "December"], n_rows
+            ),
+            "ArrivalDateWeekNumber": rng.integers(1, 52, n_rows),
+            "ArrivalDateDayOfMonth": rng.integers(1, 28, n_rows),
+            "StaysInWeekendNights": rng.integers(0, 4, n_rows),
+            "StaysInWeekNights": rng.integers(0, 10, n_rows),
+            "Adults": rng.integers(1, 4, n_rows),
+            "Children": rng.integers(0, 3, n_rows),
+            "Babies": rng.integers(0, 2, n_rows),
+            "Meal": rng.choice(["BB", "HB", "SC"], n_rows),
+            "Country": rng.choice(["PRT", "GBR", "FRA", "ESP"], n_rows),
+            "MarketSegment": rng.choice(["Online TA", "Direct", "Groups"], n_rows),
+            "DistributionChannel": rng.choice(["TA/TO", "Direct", "Corporate"], n_rows),
+            "IsRepeatedGuest": rng.integers(0, 2, n_rows),
+            "PreviousCancellations": rng.integers(0, 5, n_rows),
+            "PreviousBookingsNotCanceled": rng.integers(0, 5, n_rows),
+            "ReservedRoomType": rng.choice(["A", "D", "E"], n_rows),
+            "AssignedRoomType": rng.choice(["A", "D", "E"], n_rows),
+            "BookingChanges": rng.integers(0, 5, n_rows),
+            "DepositType": deposit,
+            "Agent": rng.integers(1, 200, n_rows),
+            "Company": rng.integers(0, 50, n_rows),
+            "DaysInWaitingList": rng.integers(0, 20, n_rows),
+            "CustomerType": rng.choice(["Transient", "Contract", "Group"], n_rows),
+            "RequiredCarParkingSpaces": rng.integers(0, 2, n_rows),
+            "TotalOfSpecialRequests": rng.integers(0, 4, n_rows),
+            "ReservationStatus": rng.choice(["Check-Out", "Canceled"], n_rows),
+            "ReservationStatusDate": "2017-01-01",
+            "ADR": np.round(rng.uniform(50, 200, n_rows), 2),
         }
+    )
+    # Nonlinear logit driven only by features that are available at booking time.
+    logit = (
+        -1.2
+        + 0.006 * lead_time
+        - 1.0 * frame["IsRepeatedGuest"].to_numpy()
+        + 0.5 * frame["PreviousCancellations"].to_numpy()
+        + 1.2 * (deposit == "Non Refund")
+    )
+    probability = 1.0 / (1.0 + np.exp(-logit))
+    frame[TARGET_COLUMN] = rng.binomial(1, probability)
+    return frame[list(EXPECTED_COLUMNS)]
 
-        results = run_ensembles(
-            X_train, X_test, y_train, y_test, feature_cols,
-            mlflow_uri=mlflow_uri,
+
+@pytest.fixture
+def synthetic_csv(tmp_path):
+    path = tmp_path / "synthetic_h2.csv"
+    _synthetic_frame().to_csv(path, index=False)
+    return path
+
+
+@pytest.fixture
+def tiny_models():
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.linear_model import LogisticRegression
+
+    return {
+        "LogisticRegression": lambda **kw: LogisticRegression(max_iter=200, **kw),
+        "RandomForestClassifier": lambda **kw: RandomForestClassifier(
+            n_estimators=5, max_features="sqrt", random_state=42, n_jobs=1, **kw
+        ),
+    }
+
+
+class TestFeatureContract:
+    def test_leakage_columns_are_excluded(self):
+        frame = _synthetic_frame(20)
+        features = get_feature_columns(frame)
+        assert TARGET_COLUMN not in features
+        assert set(features).isdisjoint(EXCLUDED_FEATURES)
+        for column in (
+            "ReservationStatus",
+            "ReservationStatusDate",
+            "BookingChanges",
+            "DaysInWaitingList",
+            "AssignedRoomType",
+        ):
+            assert column not in features
+        assert "LeadTime" in features and "DepositType" in features
+
+    def test_metrics_and_threshold(self):
+        y_true = np.array([0, 0, 1, 1])
+        y_proba = np.array([0.1, 0.4, 0.6, 0.9])
+        metrics = classification_metrics(y_true, y_proba)
+        assert metrics["roc_auc"] == pytest.approx(1.0)
+        assert metrics["f1"] == pytest.approx(1.0)
+        assert 0.0 <= metrics["log_loss"] <= 2.0
+
+        # A high threshold that sends everything negative must hurt F1.
+        assert best_threshold(y_true, y_proba, grid=np.array([0.95])) == pytest.approx(
+            0.95
+        )
+
+    def test_model_registry_has_diverse_families(self):
+        factories = available_model_factories()
+        families = {model_family_from_name(name) for name in factories}
+        assert len(factories) >= 5
+        assert {"linear", "forest", "gbdt"}.issubset(families)
+
+
+class TestPipelineEndToEnd:
+    def test_full_pipeline_writes_tracked_reports(
+        self, synthetic_csv, tmp_path, tiny_models
+    ):
+        result = run_classification_pipeline(
+            data_path=str(synthetic_csv),
+            mlflow_uri=f"sqlite:///{tmp_path / 'mlflow.db'}",
             artifact_root=str(tmp_path / "artifacts"),
-            tuned_models=tuned_models,
+            output_dir=str(tmp_path / "outputs"),
+            report_dir=str(tmp_path / "docs" / "reports"),
+            n_trials=2,
+            timeout_sec=120,
+            n_splits=2,
+            tuning_folds=2,
+            baseline_models=tiny_models,
+            tuning_model_names=["LogisticRegression", "RandomForestClassifier"],
         )
 
-        # May be empty if not enough diverse models, but shouldn't crash
-        assert isinstance(results, dict)
+        assert result["baseline"], "baseline runs missing"
+        assert result["optimized"], "tuned runs missing"
+        assert result["ensemble"], "ensemble runs missing"
+        assert {
+            "VotingClassifier",
+            "StackingClassifier",
+            "WeightedBlending",
+        }.issubset(result["ensemble"])
 
+        summary = pd.read_csv(result["paths"]["summary_csv"])
+        assert not summary.empty
+        for column in ("rank", "stage", "model_name", "roc_auc_cv_mean", "params"):
+            assert column in summary.columns
+        assert "decision_threshold" in summary["params"].iloc[0]
+        assert set(summary["stage"]) >= {"baseline", "optimized", "ensemble"}
 
-class TestClassificationEndToEnd:
-    """End-to-end test for the classification pipeline."""
+        leaderboard = (
+            tmp_path / "docs" / "reports" / "classification_leaderboard.md"
+        ).read_text()
+        assert "Stage Comparison Summary" in leaderboard
+        assert "Primary metric: **roc_auc**" in leaderboard
 
-    def test_full_pipeline_with_synthetic_data(self, tmp_path):
-        """Full pipeline should run end-to-end with synthetic data."""
-        set_global_seed(42)
+        # Higher ROC-AUC is better, so the top rank must have the largest value.
+        ordered = summary.sort_values("rank")
+        assert ordered["rank"].is_monotonic_increasing
+        assert ordered["primary_value"].is_monotonic_decreasing
 
-        # Create synthetic dataset
-        X, y = make_classification(
-            n_samples=100, n_features=5, n_informative=3, n_redundant=0,
-            n_classes=2, random_state=42,
+    def test_baseline_only_pipeline_still_reports(
+        self, synthetic_csv, tmp_path, tiny_models
+    ):
+        result = run_classification_pipeline(
+            data_path=str(synthetic_csv),
+            mlflow_uri=f"sqlite:///{tmp_path / 'mlflow.db'}",
+            artifact_root=str(tmp_path / "artifacts"),
+            output_dir=str(tmp_path / "outputs"),
+            report_dir=str(tmp_path / "docs" / "reports"),
+            n_trials=1,
+            n_splits=2,
+            tuning_folds=2,
+            baseline_models=tiny_models,
+            tuning_model_names=["LogisticRegression"],
+            run_ensemble=False,
         )
-        feature_cols = [f"feature_{i}" for i in range(X.shape[1])]
-        X_df = pd.DataFrame(X, columns=feature_cols)
-        X_df["IsCanceled"] = y.astype(int)
+        assert result["ensemble"] == {}
+        assert result["optimized"]
 
-        # Save to temp CSV
-        data_path = tmp_path / "synthetic_h2.csv"
-        X_df.to_csv(data_path, index=False)
 
-        # Set up MLflow URI
-        mlflow_uri = f"sqlite:///{tmp_path / 'mlflow_e2e.db'}"
-        os.environ["MLFLOW_TRACKING_URI"] = mlflow_uri
+def test_write_summary_csv_empty_frame(tmp_path):
+    path = write_summary_csv("classification", pd.DataFrame(), tmp_path)
+    assert path.exists()
+    assert path.read_text().strip() == ""
 
-        # Run pipeline components
-        X_loaded, y_loaded, feature_cols_loaded = load_and_prepare_data(data_path)
 
-        assert len(X_loaded) == 100
-        assert "IsCanceled" not in feature_cols_loaded
-        assert "IsCanceled" in X_loaded.columns
-
-        # Verify feature columns
-        cols = get_feature_columns(X_loaded)
-        assert "IsCanceled" not in cols
-        assert len(cols) == len(feature_cols_loaded)
-
-        print("\nClassification smoke test passed!")
+def test_git_metadata_degrades_gracefully():
+    metadata = get_git_metadata()
+    assert metadata.commit
+    assert metadata.branch

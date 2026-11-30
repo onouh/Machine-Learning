@@ -6,10 +6,10 @@ import argparse
 import json
 from pathlib import Path
 
+from hotel_booking.classification.runner import run_classification_pipeline
 from hotel_booking.experiment.config import TaskType
 from hotel_booking.reporting.leaderboard import generate_leaderboard
 from hotel_booking.services.analysis import analyze_dataset
-from hotel_booking.classification.runner import run_classification_pipeline
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -69,7 +69,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # Task-specific runners
-    classify = infra_sub.add_parser("classification", help="Run classification (IsCanceled) pipeline.")
+    classify = infra_sub.add_parser(
+        "classification", help="Run classification (IsCanceled) pipeline."
+    )
     classify.add_argument("--data", type=str, default="data/raw/H2.csv", help="Path to H2 CSV.")
     classify.add_argument("--n-trials", type=int, default=30, help="Optuna trials per model.")
     classify.add_argument("--timeout", type=int, default=1800, help="Optuna timeout in seconds.")
@@ -79,6 +81,40 @@ def build_parser() -> argparse.ArgumentParser:
 
     cluster = infra_sub.add_parser("clustering", help="Run clustering (booking segments) pipeline.")
     cluster.add_argument("--data", type=str, default="data/raw/H2.csv", help="Path to H2 CSV.")
+
+    # Top-level classification task runner
+    classify_task = subparsers.add_parser(
+        "classification",
+        help="Run the IsCanceled benchmark (baseline, tuned, ensembles).",
+    )
+    classify_task.add_argument(
+        "--data", type=Path, default=Path("data/raw/H2.csv"), help="Path to H2 CSV."
+    )
+    classify_task.add_argument(
+        "--n-trials", type=int, default=20, help="Optuna trials per tuned family."
+    )
+    classify_task.add_argument(
+        "--timeout", type=int, default=900, help="Optuna timeout (seconds) per family."
+    )
+    classify_task.add_argument(
+        "--uri",
+        type=str,
+        default="sqlite:///artifacts/metrics.db",
+        help="MLflow tracking URI.",
+    )
+    classify_task.add_argument(
+        "--artifact-root", type=str, default="artifacts", help="Artifact directory."
+    )
+    classify_task.add_argument(
+        "--output-dir", type=str, default="outputs", help="Raw run CSV directory."
+    )
+    classify_task.add_argument(
+        "--report-dir", type=str, default="docs/reports", help="Tracked report directory."
+    )
+    classify_task.add_argument("--seed", type=int, default=42, help="Global random seed.")
+    classify_task.add_argument(
+        "--no-ensemble", action="store_true", help="Skip ensemble models."
+    )
 
     return parser
 
@@ -107,6 +143,25 @@ def main() -> int:
 
     if args.command == "ml-infra":
         return _handle_ml_infra(args)
+
+    if args.command == "classification":
+        from hotel_booking.classification.runner import run_classification_pipeline
+
+        if not args.data.is_file():
+            print(f"Dataset not found: {args.data}. See data/README.md for setup instructions.")
+            return 2
+        run_classification_pipeline(
+            data_path=str(args.data),
+            mlflow_uri=args.uri,
+            artifact_root=args.artifact_root,
+            output_dir=args.output_dir,
+            report_dir=args.report_dir,
+            n_trials=args.n_trials,
+            timeout_sec=args.timeout,
+            seed=args.seed,
+            run_ensemble=not args.no_ensemble,
+        )
+        return 0
 
     return 0
 
@@ -138,7 +193,7 @@ def _handle_ml_infra(args) -> int:
 
     if args.ml_command == "classification":
         try:
-            results = run_classification_pipeline(
+            run_classification_pipeline(
                 data_path=args.data,
                 n_trials=args.n_trials,
                 timeout_sec=args.timeout,
@@ -163,6 +218,7 @@ def _handle_ml_infra(args) -> int:
 def _verify_mlflow(uri: str) -> int:
     """Verify MLflow tracking URI is reachable and writable."""
     import os
+
     from mlflow.tracking import MlflowClient
 
     os.environ["MLFLOW_TRACKING_URI"] = uri
