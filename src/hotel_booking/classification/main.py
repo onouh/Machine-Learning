@@ -7,10 +7,7 @@ df = pd.read_csv(r"data\processed\H2_noduplicates.csv")
 df.columns = df.columns.str.strip()
 
 # 3. Remove the two data leakage columns
-df = df.drop(columns=[
-    "ReservationStatus",
-    "ReservationStatusDate"
-])
+df = df.drop(columns=["ReservationStatus", "ReservationStatusDate"])
 
 # 4. Separate the input features (X)
 X = df.drop(columns=["IsCanceled"])
@@ -26,9 +23,7 @@ df = df.drop(columns=["Company"])  # drop both original columns
 # df = df.drop(columns=["Agent"])
 # ---------------- 4. INVALID ROWS ----------------
 df["total_guests"] = df["Adults"] + df["Children"] + df["Babies"]
-df["total_nights"] = (
-    df["StaysInWeekendNights"] + df["StaysInWeekNights"]
-)
+df["total_nights"] = df["StaysInWeekendNights"] + df["StaysInWeekNights"]
 
 df = df[df["total_guests"] > 0]
 df = df[df["total_nights"] > 0]

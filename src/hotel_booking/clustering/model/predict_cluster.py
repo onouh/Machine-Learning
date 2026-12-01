@@ -17,12 +17,7 @@ OUTPUT_PATH = ROOT / "data" / "new_bookings_clustered.csv"
 
 # 1. Features: must match train_kmeans.py (CAT_MODE = "none", USE_ADR = False)
 
-numeric_features = [
-    "LeadTime",
-    "TotalNights",
-    "TotalGuests",
-    "TotalOfSpecialRequests"
-]
+numeric_features = ["LeadTime", "TotalNights", "TotalGuests", "TotalOfSpecialRequests"]
 
 categorical_features = []
 
@@ -41,8 +36,13 @@ print("New data loaded:", new_data.shape)
 # 3. Same feature engineering as training (row-wise, no leakage)
 
 raw_required = [
-    "LeadTime", "StaysInWeekendNights", "StaysInWeekNights",
-    "Adults", "Children", "Babies", "TotalOfSpecialRequests"
+    "LeadTime",
+    "StaysInWeekendNights",
+    "StaysInWeekNights",
+    "Adults",
+    "Children",
+    "Babies",
+    "TotalOfSpecialRequests",
 ]
 
 missing_raw = [col for col in raw_required if col not in new_data.columns]
@@ -84,17 +84,12 @@ print("Prediction Inertia per sample:", pred_inertia / len(X_new))
 
 if 2 <= labels.nunique() < len(labels):
     pred_silhouette = silhouette_score(
-        X_new_processed,
-        labels,
-        sample_size=min(3000, len(labels)),
-        random_state=42
+        X_new_processed, labels, sample_size=min(3000, len(labels)), random_state=42
     )
     print("Prediction Silhouette Score:", pred_silhouette)
 
     X_new_dense = (
-        X_new_processed.toarray()
-        if hasattr(X_new_processed, "toarray")
-        else X_new_processed
+        X_new_processed.toarray() if hasattr(X_new_processed, "toarray") else X_new_processed
     )
     print("Prediction Davies-Bouldin Score:", davies_bouldin_score(X_new_dense, labels))
 else:

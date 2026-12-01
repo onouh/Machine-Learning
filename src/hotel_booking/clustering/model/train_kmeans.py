@@ -23,10 +23,10 @@ LOG_PATH = ROOT / "logs" / "kmeans_experiments.csv"
 
 # Experiment settings: change these for each attempt
 N_CLUSTERS = int(sys.argv[1]) if len(sys.argv) > 1 else 4  # python train_kmeans.py 4
-USE_ADR = False 
-USE_LOG = True  
-CAT_MODE = "none"      
-MIN_CAT_FREQ = None    
+USE_ADR = False
+USE_LOG = True
+CAT_MODE = "none"
+MIN_CAT_FREQ = None
 NOTES = (
     "no previous-booking flags in training; "
     + ("ADR clipped p99 included; " if USE_ADR else "ADR excluded; ")
@@ -46,8 +46,13 @@ print("Dataset shape:", df.shape)
 # 2. Select features
 
 raw_required = [
-    "StaysInWeekendNights", "StaysInWeekNights", "Adults", "Children",
-    "Babies", "PreviousCancellations", "PreviousBookingsNotCanceled"
+    "StaysInWeekendNights",
+    "StaysInWeekNights",
+    "Adults",
+    "Children",
+    "Babies",
+    "PreviousCancellations",
+    "PreviousBookingsNotCanceled",
 ]
 missing_raw = [col for col in raw_required if col not in df.columns]
 if missing_raw:
@@ -59,12 +64,7 @@ df["HasPreviousCancellation"] = (df["PreviousCancellations"] > 0).astype(int)
 df["HasPreviousBookings"] = (df["PreviousBookingsNotCanceled"] > 0).astype(int)
 
 
-numeric_features = [
-    "LeadTime",
-    "TotalNights",
-    "TotalGuests",
-    "TotalOfSpecialRequests"
-]
+numeric_features = ["LeadTime", "TotalNights", "TotalGuests", "TotalOfSpecialRequests"]
 
 if USE_ADR:
     df["ADR_clipped"] = df["ADR"]  # clipped after the split (see section 3)
@@ -93,18 +93,10 @@ if missing_columns:
 
 
 # 3. Split dataset: 70% training, 20% validation, 10% prediction
-df_rest, df_predict = train_test_split(
-    df,
-    test_size=0.10,
-    random_state=42
-)
+df_rest, df_predict = train_test_split(df, test_size=0.10, random_state=42)
 
 
-df_train, df_val = train_test_split(
-    df_rest,
-    test_size=0.20 / 0.90,
-    random_state=42
-)
+df_train, df_val = train_test_split(df_rest, test_size=0.20 / 0.90, random_state=42)
 
 
 if USE_ADR:
@@ -128,39 +120,42 @@ print("Prediction set saved at:", PREDICTION_PATH)
 
 # 4. Preprocessing pipelines
 
-linear_pipeline = Pipeline(steps=[
-    ("imputer", SimpleImputer(strategy="median")),
-    ("scaler", StandardScaler())
-])
+linear_pipeline = Pipeline(
+    steps=[("imputer", SimpleImputer(strategy="median")), ("scaler", StandardScaler())]
+)
 
-log_pipeline = Pipeline(steps=[
-    ("imputer", SimpleImputer(strategy="median")),
-    ("log", FunctionTransformer(np.log1p, feature_names_out="one-to-one")),
-    ("scaler", StandardScaler())
-])
+log_pipeline = Pipeline(
+    steps=[
+        ("imputer", SimpleImputer(strategy="median")),
+        ("log", FunctionTransformer(np.log1p, feature_names_out="one-to-one")),
+        ("scaler", StandardScaler()),
+    ]
+)
 
-categorical_pipeline = Pipeline(steps=[
-    ("imputer", SimpleImputer(strategy="most_frequent")),
-    ("encoder", OneHotEncoder(handle_unknown="ignore", min_frequency=MIN_CAT_FREQ))
-])
+categorical_pipeline = Pipeline(
+    steps=[
+        ("imputer", SimpleImputer(strategy="most_frequent")),
+        ("encoder", OneHotEncoder(handle_unknown="ignore", min_frequency=MIN_CAT_FREQ)),
+    ]
+)
 
-preprocessor = ColumnTransformer(transformers=[
-    ("num_linear", linear_pipeline, linear_features),
-    ("num_log", log_pipeline, log_features),
-    ("cat", categorical_pipeline, categorical_features)
-])
+preprocessor = ColumnTransformer(
+    transformers=[
+        ("num_linear", linear_pipeline, linear_features),
+        ("num_log", log_pipeline, log_features),
+        ("cat", categorical_pipeline, categorical_features),
+    ]
+)
 
 
 # 5. Create K-Means model
 
-model = Pipeline(steps=[
-    ("preprocessor", preprocessor),
-    ("kmeans", KMeans(
-        n_clusters=N_CLUSTERS,
-        random_state=42,
-        n_init=10
-    ))
-])
+model = Pipeline(
+    steps=[
+        ("preprocessor", preprocessor),
+        ("kmeans", KMeans(n_clusters=N_CLUSTERS, random_state=42, n_init=10)),
+    ]
+)
 
 
 # 6. Train model using 70%
@@ -197,35 +192,24 @@ val_silhouette = None
 
 if 2 <= len(set(train_labels)) < len(train_labels):
     train_silhouette = silhouette_score(
-        X_train_processed,
-        train_labels,
-        sample_size=min(3000, len(train_labels)),
-        random_state=42
+        X_train_processed, train_labels, sample_size=min(3000, len(train_labels)), random_state=42
     )
     print("Training Silhouette Score:", train_silhouette)
 
 if 2 <= len(set(val_labels)) < len(val_labels):
     val_silhouette = silhouette_score(
-        X_val_processed,
-        val_labels,
-        sample_size=min(3000, len(val_labels)),
-        random_state=42
+        X_val_processed, val_labels, sample_size=min(3000, len(val_labels)), random_state=42
     )
     print("Validation Silhouette Score:", val_silhouette)
 else:
     print("Validation Silhouette Score cannot be calculated.")
 
 
-X_val_dense = (
-    X_val_processed.toarray()
-    if hasattr(X_val_processed, "toarray")
-    else X_val_processed
-)
+X_val_dense = X_val_processed.toarray() if hasattr(X_val_processed, "toarray") else X_val_processed
 val_db = None
 if 2 <= len(set(val_labels)) < len(val_labels):
     val_db = davies_bouldin_score(X_val_dense, val_labels)
     print("Validation Davies-Bouldin Score:", val_db)
-
 
 
 df["Cluster"] = model.predict(df[all_features])
@@ -238,8 +222,7 @@ print(df.groupby("Cluster")[numeric_features].mean().round(2))
 
 
 profile_only = [
-    c for c in ["ADR", "HasPreviousCancellation", "HasPreviousBookings"]
-    if c in df.columns
+    c for c in ["ADR", "HasPreviousCancellation", "HasPreviousBookings"] if c in df.columns
 ]
 print("\nProfile-only columns per cluster:")
 print(df.groupby("Cluster")[profile_only].mean().round(2))
@@ -285,12 +268,7 @@ log_row = {
 
 LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
 
-pd.DataFrame([log_row]).to_csv(
-    LOG_PATH,
-    mode="a",
-    header=not LOG_PATH.exists(),
-    index=False
-)
+pd.DataFrame([log_row]).to_csv(LOG_PATH, mode="a", header=not LOG_PATH.exists(), index=False)
 
 print("Attempt logged at:", LOG_PATH)
 

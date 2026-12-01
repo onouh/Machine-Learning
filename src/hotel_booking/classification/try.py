@@ -26,9 +26,7 @@ df = df.drop(columns=["Agent", "Company"])
 
 # ---------------- 4. INVALID ROWS ----------------
 df["total_guests"] = df["Adults"] + df["Children"] + df["Babies"]
-df["total_nights"] = (
-    df["StaysInWeekendNights"] + df["StaysInWeekNights"]
-)
+df["total_nights"] = df["StaysInWeekendNights"] + df["StaysInWeekNights"]
 
 df = df[df["total_guests"] > 0]
 df = df[df["total_nights"] > 0]
@@ -36,23 +34,44 @@ df = df[df["Babies"] <= 5]
 # df = df[df["ADR"] < 1000]
 
 # ---------------- 5. ONE DATE FEATURE ----------------
-months = {m: i for i, m in enumerate(
-    ["January", "February", "March", "April", "May", "June", "July",
-     "August", "September", "October", "November", "December"], 1)
+months = {
+    m: i
+    for i, m in enumerate(
+        [
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ],
+        1,
+    )
 }
 
-df["arrival_date"] = pd.to_datetime(dict(
-    year=df["ArrivalDateYear"],
-    month=df["ArrivalDateMonth"].map(months),
-    day=df["ArrivalDateDayOfMonth"]))
-df["arrival_days"] = (
-    df["arrival_date"] - df["arrival_date"].min()
-).dt.days
+df["arrival_date"] = pd.to_datetime(
+    dict(
+        year=df["ArrivalDateYear"],
+        month=df["ArrivalDateMonth"].map(months),
+        day=df["ArrivalDateDayOfMonth"],
+    )
+)
+df["arrival_days"] = (df["arrival_date"] - df["arrival_date"].min()).dt.days
 
-df = df.drop(columns=[
-    "ArrivalDateYear", "ArrivalDateMonth",
-    "ArrivalDateWeekNumber", "ArrivalDateDayOfMonth"
-])
+df = df.drop(
+    columns=[
+        "ArrivalDateYear",
+        "ArrivalDateMonth",
+        "ArrivalDateWeekNumber",
+        "ArrivalDateDayOfMonth",
+    ]
+)
 
 # ---------------- 6. OTHER FEATURES ----------------
 df["has_children"] = ((df["Children"] + df["Babies"]) > 0).astype(int)

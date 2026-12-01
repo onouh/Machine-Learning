@@ -9,14 +9,37 @@ from load import load_dataset
 
 # Continuous / count columns worth looking at for skew and outliers.
 NUMERIC = [
-    "LeadTime", "ArrivalDateWeekNumber", "ArrivalDateDayOfMonth",
-    "StaysInWeekendNights", "StaysInWeekNights", "Adults", "Children", "Babies",
-    "PreviousCancellations", "PreviousBookingsNotCanceled", "BookingChanges",
-    "DaysInWaitingList", "ADR", "RequiredCarParkingSpaces", "TotalOfSpecialRequests",
+    "LeadTime",
+    "ArrivalDateWeekNumber",
+    "ArrivalDateDayOfMonth",
+    "StaysInWeekendNights",
+    "StaysInWeekNights",
+    "Adults",
+    "Children",
+    "Babies",
+    "PreviousCancellations",
+    "PreviousBookingsNotCanceled",
+    "BookingChanges",
+    "DaysInWaitingList",
+    "ADR",
+    "RequiredCarParkingSpaces",
+    "TotalOfSpecialRequests",
 ]
 PLACEHOLDERS = {"NULL", "NA", "N/A", "NAN", "", "?", "UNDEFINED", "UNKNOWN"}
-MONTHS = ["January", "February", "March", "April", "May", "June", "July",
-          "August", "September", "October", "November", "December"]
+MONTHS = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+]
 DTYPE_NOTES = {
     "Children": "has text tokens ('NA') in the raw file -> should be an integer count",
     "ReservationStatusDate": "stored as text -> parse to datetime",
@@ -90,11 +113,17 @@ def duplicates(clean, out, show):
     print(f"IsCanceled rate: all={rate_all:.3f}  deduplicated={rate_dedup:.3f}")
 
     fig, axes = plt.subplots(1, 2, figsize=(10, 3.8))
-    axes[0].bar(["unique rows", "duplicate rows"], [int((~dup).sum()), n_dup],
-                color=["tab:blue", "tab:orange"])
+    axes[0].bar(
+        ["unique rows", "duplicate rows"],
+        [int((~dup).sum()), n_dup],
+        color=["tab:blue", "tab:orange"],
+    )
     axes[0].set_title("Duplicate rows")
-    axes[1].bar(["all rows", "deduplicated"], [rate_all * 100, rate_dedup * 100],
-                color=["tab:gray", "tab:green"])
+    axes[1].bar(
+        ["all rows", "deduplicated"],
+        [rate_all * 100, rate_dedup * 100],
+        color=["tab:gray", "tab:green"],
+    )
     axes[1].set_ylabel("% canceled")
     axes[1].set_title("Cancel rate changes after dropping duplicates")
     save(fig, out, "02_duplicates.png", show)
@@ -103,10 +132,16 @@ def duplicates(clean, out, show):
 # incorrect data types
 def data_types(clean, raw):
     print("\n[03] INCORRECT DATA TYPES")
-    rows = [(c, str(raw[c].dtype), str(clean[c].dtype), DTYPE_NOTES[c])
-            for c in raw.columns if c in DTYPE_NOTES]
-    print(pd.DataFrame(rows, columns=["column", "raw dtype", "after load_h2", "issue"])
-          .to_string(index=False))
+    rows = [
+        (c, str(raw[c].dtype), str(clean[c].dtype), DTYPE_NOTES[c])
+        for c in raw.columns
+        if c in DTYPE_NOTES
+    ]
+    print(
+        pd.DataFrame(rows, columns=["column", "raw dtype", "after load_h2", "issue"]).to_string(
+            index=False
+        )
+    )
 
 
 # inconsistent formats
@@ -121,8 +156,13 @@ def formats(raw):
         if padded or case_variants:
             rows.append((c, padded, case_variants))
     print("columns with padding / case variants:")
-    print(pd.DataFrame(rows, columns=["column", "padded values", "case variants"])
-          .to_string(index=False) if rows else "  none")
+    print(
+        pd.DataFrame(rows, columns=["column", "padded values", "case variants"]).to_string(
+            index=False
+        )
+        if rows
+        else "  none"
+    )
 
     d = raw["ReservationStatusDate"].astype(str).str.strip()
     ok = d.str.match(r"^\d{4}-\d{2}-\d{2}$").mean()
@@ -140,19 +180,31 @@ def typos(clean):
     print("country values not in 3-letter-uppercase format:", bad_codes or "none")
     rare = country.value_counts()
     rare_codes = rare[rare <= 3]
-    print(f"{len(rare_codes)} country codes appear <= 3 times (rare categories, "
-          f"mostly valid ISO codes): {rare_codes.index[:8].tolist()} ...")
+    print(
+        f"{len(rare_codes)} country codes appear <= 3 times (rare categories, "
+        f"mostly valid ISO codes): {rare_codes.index[:8].tolist()} ..."
+    )
     for code in bad_codes:
-        print(f"  '{code}' appears {int((country == code).sum())} times "
-              "(rest of the column uses 3-letter ISO codes, e.g. CHN)")
+        print(
+            f"  '{code}' appears {int((country == code).sum())} times "
+            "(rest of the column uses 3-letter ISO codes, e.g. CHN)"
+        )
 
     print("\nnear-duplicate category labels (similarity >= 0.85):")
     found = False
-    for c in ["Meal", "MarketSegment", "DistributionChannel", "ReservedRoomType",
-              "AssignedRoomType", "DepositType", "CustomerType", "ReservationStatus"]:
+    for c in [
+        "Meal",
+        "MarketSegment",
+        "DistributionChannel",
+        "ReservedRoomType",
+        "AssignedRoomType",
+        "DepositType",
+        "CustomerType",
+        "ReservationStatus",
+    ]:
         vals = sorted(clean[c].dropna().unique())
         for i, a in enumerate(vals):
-            for b in vals[i + 1:]:
+            for b in vals[i + 1 :]:
                 if difflib.SequenceMatcher(None, a.lower(), b.lower()).ratio() >= 0.85:
                     print(f"  {c}: '{a}' ~ '{b}'")
                     found = True
@@ -212,10 +264,10 @@ def outliers(clean, out, show):
         iqr = q3 - q1
         lo, hi = q1 - 1.5 * iqr, q3 + 1.5 * iqr
         n = int(((x < lo) | (x > hi)).sum())
-        rows.append((c, round(lo, 2), round(hi, 2), n, round(100 * n / len(x), 2),
-                     float(x.max())))
-    table = pd.DataFrame(rows, columns=["column", "lower fence", "upper fence",
-                                        "n outliers", "% outliers", "max"])
+        rows.append((c, round(lo, 2), round(hi, 2), n, round(100 * n / len(x), 2), float(x.max())))
+    table = pd.DataFrame(
+        rows, columns=["column", "lower fence", "upper fence", "n outliers", "% outliers", "max"]
+    )
     print(table.to_string(index=False))
     table.to_csv(out / "outliers_iqr.csv", index=False)
 
