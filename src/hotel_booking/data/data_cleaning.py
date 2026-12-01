@@ -66,7 +66,7 @@ NUMERIC_COLUMNS = [
 
 def load_h2(path: Path) -> pd.DataFrame:
     """Load H2, check its columns and clean text values."""
-    df = pd.read_csv(
+    df = pd.read_csv(     
         path,
         keep_default_na=False,
         na_values=[""],
