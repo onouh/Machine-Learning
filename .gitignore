@@ -42,3 +42,5 @@ outputs/figures/*
 !outputs/figures/.gitkeep
 outputs/results/*
 !outputs/results/.gitkeep
+new_bookings_clustered.csv
+kmeans_model.pkl
