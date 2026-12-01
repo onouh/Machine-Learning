@@ -13,7 +13,6 @@ from sklearn.cluster import KMeans
 from sklearn.metrics import silhouette_score, davies_bouldin_score
 from sklearn.model_selection import train_test_split
 
-
 ROOT = Path(__file__).resolve().parents[4]
 
 DATA_PATH = ROOT / "data" / "processed" / "H2_cleaned.csv"
