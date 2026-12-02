@@ -9,7 +9,40 @@ from pathlib import Path
 from hotel_booking.classification.runner import run_classification_pipeline
 from hotel_booking.experiment.config import TaskType
 from hotel_booking.reporting.leaderboard import generate_leaderboard
+from hotel_booking.regression.runner import run_regression_pipeline
 from hotel_booking.services.analysis import analyze_dataset
+
+
+def _add_task_args(parser, default_n_trials=20, default_timeout=900):
+    """Add common task-runner arguments to a subparser."""
+    parser.add_argument(
+        "--data", type=Path, default=Path("data/raw/H2.csv"), help="Path to H2 CSV."
+    )
+    parser.add_argument(
+        "--n-trials", type=int, default=default_n_trials, help="Optuna trials per tuned family."
+    )
+    parser.add_argument(
+        "--timeout", type=int, default=default_timeout, help="Optuna timeout (seconds) per family."
+    )
+    parser.add_argument(
+        "--uri",
+        type=str,
+        default="sqlite:///artifacts/metrics.db",
+        help="MLflow tracking URI.",
+    )
+    parser.add_argument(
+        "--artifact-root", type=str, default="artifacts", help="Artifact directory."
+    )
+    parser.add_argument(
+        "--output-dir", type=str, default="outputs", help="Raw run CSV directory."
+    )
+    parser.add_argument(
+        "--report-dir", type=str, default="docs/reports", help="Tracked report directory."
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Global random seed.")
+    parser.add_argument(
+        "--no-ensemble", action="store_true", help="Skip ensemble models."
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -68,7 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Whether higher metric values are better (default: inferred per task).",
     )
 
-    # Task-specific runners
+    # Task-specific runners under ml-infra
     classify = infra_sub.add_parser(
         "classification", help="Run classification (IsCanceled) pipeline."
     )
@@ -87,34 +120,14 @@ def build_parser() -> argparse.ArgumentParser:
         "classification",
         help="Run the IsCanceled benchmark (baseline, tuned, ensembles).",
     )
-    classify_task.add_argument(
-        "--data", type=Path, default=Path("data/raw/H2.csv"), help="Path to H2 CSV."
+    _add_task_args(classify_task, default_n_trials=20, default_timeout=900)
+
+    # Top-level regression task runner
+    regress_task = subparsers.add_parser(
+        "regression",
+        help="Run the ADR regression benchmark (baseline, tuned, ensembles).",
     )
-    classify_task.add_argument(
-        "--n-trials", type=int, default=20, help="Optuna trials per tuned family."
-    )
-    classify_task.add_argument(
-        "--timeout", type=int, default=900, help="Optuna timeout (seconds) per family."
-    )
-    classify_task.add_argument(
-        "--uri",
-        type=str,
-        default="sqlite:///artifacts/metrics.db",
-        help="MLflow tracking URI.",
-    )
-    classify_task.add_argument(
-        "--artifact-root", type=str, default="artifacts", help="Artifact directory."
-    )
-    classify_task.add_argument(
-        "--output-dir", type=str, default="outputs", help="Raw run CSV directory."
-    )
-    classify_task.add_argument(
-        "--report-dir", type=str, default="docs/reports", help="Tracked report directory."
-    )
-    classify_task.add_argument("--seed", type=int, default=42, help="Global random seed.")
-    classify_task.add_argument(
-        "--no-ensemble", action="store_true", help="Skip ensemble models."
-    )
+    _add_task_args(regress_task, default_n_trials=20, default_timeout=900)
 
     return parser
 
@@ -151,6 +164,25 @@ def main() -> int:
             print(f"Dataset not found: {args.data}. See data/README.md for setup instructions.")
             return 2
         run_classification_pipeline(
+            data_path=str(args.data),
+            mlflow_uri=args.uri,
+            artifact_root=args.artifact_root,
+            output_dir=args.output_dir,
+            report_dir=args.report_dir,
+            n_trials=args.n_trials,
+            timeout_sec=args.timeout,
+            seed=args.seed,
+            run_ensemble=not args.no_ensemble,
+        )
+        return 0
+
+    if args.command == "regression":
+        from hotel_booking.regression.runner import run_regression_pipeline
+
+        if not args.data.is_file():
+            print(f"Dataset not found: {args.data}. See data/README.md for setup instructions.")
+            return 2
+        run_regression_pipeline(
             data_path=str(args.data),
             mlflow_uri=args.uri,
             artifact_root=args.artifact_root,
@@ -205,8 +237,17 @@ def _handle_ml_infra(args) -> int:
             return 1
 
     if args.ml_command == "regression":
-        print("Regression pipeline coming soon...")
-        return 0
+        try:
+            run_regression_pipeline(
+                data_path=args.data,
+                n_trials=20,
+                timeout_sec=900,
+            )
+            print("\nRegression pipeline completed successfully.")
+            return 0
+        except Exception as exc:
+            print(f"Regression pipeline failed: {exc}")
+            return 1
 
     if args.ml_command == "clustering":
         print("Clustering pipeline coming soon...")

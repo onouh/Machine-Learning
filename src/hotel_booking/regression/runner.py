@@ -1,0 +1,994 @@
+"""Regression task runner for predicting hotel booking ADR (Average Daily Rate).
+
+Target: ``ADR`` (booking-time prediction, per ``docs/leakage_audit.md``).
+
+Stages
+------
+1. **Baseline** — every candidate family with default parameters, through the
+   leakage-free preprocessing pipeline.
+2. **Optimized** — Optuna tuning of the top diverse families, minimizing CV RMSE;
+   the promoted tuned model is refit on the full training set and scored on the
+   untouched holdout.
+3. **Ensemble** — ``VotingRegressor``, ``StackingRegressor`` (Ridge meta-learner)
+   and NNLS-weighted blending whose weights are fit strictly on out-of-fold CV
+   predictions.
+
+Every run is logged through the shared :class:`ExperimentTracker`. Preprocessing
+(imputation, scaling, one-hot encoding) lives inside the scikit-learn
+``Pipeline`` so it is refit inside every CV fold.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from pandas.api.types import is_numeric_dtype
+from sklearn.base import BaseEstimator, RegressorMixin, clone
+from sklearn.ensemble import (
+    ExtraTreesRegressor,
+    HistGradientBoostingRegressor,
+    RandomForestRegressor,
+    StackingRegressor,
+    VotingRegressor,
+)
+from sklearn.linear_model import ElasticNet, Lasso, Ridge
+from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_error
+from sklearn.model_selection import KFold, train_test_split
+from sklearn.neural_network import MLPRegressor
+from sklearn.pipeline import Pipeline
+from sklearn.svm import LinearSVR
+
+from hotel_booking.experiment.config import (
+    ExperimentStage,
+    model_family_from_name,
+    set_global_seed,
+)
+from hotel_booking.experiment.tracker import ExperimentTracker
+from hotel_booking.preprocessing.leakage import (
+    build_preprocessor,
+    leakage_columns_for_task,
+)
+from hotel_booking.tuning.tuner import OptunaTuner, TuningResult
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+TARGET_COLUMN = "ADR"
+LEAKAGE_COLS = leakage_columns_for_task("regression")
+
+# Documented leakage exclusions (``docs/leakage_audit.md``). ``ADR`` is the
+# target itself and the status fields describe a later reservation process.
+EXCLUDED_FEATURES = LEAKAGE_COLS | {"ReservationStatus", "ReservationStatusDate"}
+
+SEED = 42
+PRIMARY_METRIC = "rmse"
+
+
+# ---------------------------------------------------------------------------
+# Model zoo
+# ---------------------------------------------------------------------------
+
+
+def _import_optional(module: str) -> Any | None:
+    try:
+        return __import__(module)
+    except Exception:
+        return None
+
+
+def _factory(cls: Callable[..., Any], **defaults: Any) -> Callable[..., Any]:
+    """Build a parameterised constructor; explicit kwargs override defaults."""
+
+    def build(**kwargs: Any) -> Any:
+        params = dict(defaults)
+        params.update(kwargs)
+        return cls(**params)
+
+    return build
+
+
+def available_model_factories() -> dict[str, Callable[..., Any]]:
+    """Return the ordered candidate-model registry for the regression task."""
+    factories: dict[str, Callable[..., Any]] = {
+        "Ridge": lambda **kw: Ridge(random_state=SEED, **kw),
+        "Lasso": lambda **kw: Lasso(random_state=SEED, max_iter=5000, **kw),
+        "ElasticNet": lambda **kw: ElasticNet(random_state=SEED, max_iter=5000, **kw),
+        "LinearSVR": lambda **kw: LinearSVR(random_state=SEED, max_iter=5000, **kw),
+        "RandomForestRegressor": _factory(
+            RandomForestRegressor,
+            n_estimators=80,
+            max_features="sqrt",
+            random_state=SEED,
+            n_jobs=-1,
+        ),
+        "ExtraTreesRegressor": _factory(
+            ExtraTreesRegressor,
+            n_estimators=80,
+            max_features="sqrt",
+            random_state=SEED,
+            n_jobs=-1,
+        ),
+        "HistGradientBoostingRegressor": _factory(
+            HistGradientBoostingRegressor, random_state=SEED
+        ),
+        "MLPRegressor": _factory(
+            MLPRegressor,
+            hidden_layer_sizes=(64, 32),
+            max_iter=200,
+            early_stopping=True,
+            n_iter_no_change=5,
+            random_state=SEED,
+        ),
+    }
+    if _import_optional("xgboost") is not None:
+        import xgboost as xgb
+
+        factories["XGBRegressor"] = _factory(
+            xgb.XGBRegressor,
+            n_estimators=200,
+            random_state=SEED,
+            n_jobs=-1,
+            tree_method="hist",
+        )
+    if _import_optional("lightgbm") is not None:
+        import lightgbm as lgb
+
+        factories["LGBMRegressor"] = _factory(
+            lgb.LGBMRegressor,
+            n_estimators=200,
+            random_state=SEED,
+            n_jobs=-1,
+            verbose=-1,
+        )
+    return factories
+
+
+# Hyperparameter search spaces for the diverse top families.
+TUNING_SPACES: dict[str, Callable[[Any], dict[str, Any]]] = {
+    "Ridge": lambda t: {"alpha": t.suggest_float("alpha", 1e-2, 1e3, log=True)},
+    "RandomForestRegressor": lambda t: {
+        "n_estimators": t.suggest_int("n_estimators", 100, 200, step=50),
+        "max_depth": t.suggest_int("max_depth", 8, 30),
+        "min_samples_leaf": t.suggest_int("min_samples_leaf", 1, 10),
+        # Dense feature fractions are prohibitive after one-hot expansion.
+        "max_features": t.suggest_categorical("max_features", ["sqrt", "log2"]),
+    },
+    "ExtraTreesRegressor": lambda t: {
+        "n_estimators": t.suggest_int("n_estimators", 100, 200, step=50),
+        "max_depth": t.suggest_int("max_depth", 8, 30),
+        "min_samples_leaf": t.suggest_int("min_samples_leaf", 1, 10),
+        "max_features": t.suggest_categorical("max_features", ["sqrt", "log2"]),
+    },
+    "HistGradientBoostingRegressor": lambda t: {
+        "max_iter": t.suggest_int("max_iter", 100, 400, step=50),
+        "learning_rate": t.suggest_float("learning_rate", 0.02, 0.3, log=True),
+        "max_leaf_nodes": t.suggest_int("max_leaf_nodes", 15, 63),
+        "min_samples_leaf": t.suggest_int("min_samples_leaf", 10, 50),
+        "l2_regularization": t.suggest_float("l2_regularization", 1e-8, 1.0, log=True),
+    },
+    "XGBRegressor": lambda t: {
+        "n_estimators": t.suggest_int("n_estimators", 100, 400, step=50),
+        "max_depth": t.suggest_int("max_depth", 3, 10),
+        "learning_rate": t.suggest_float("learning_rate", 0.02, 0.3, log=True),
+        "subsample": t.suggest_float("subsample", 0.6, 1.0),
+        "colsample_bytree": t.suggest_float("colsample_bytree", 0.6, 1.0),
+        "min_child_weight": t.suggest_int("min_child_weight", 1, 20),
+    },
+    "LGBMRegressor": lambda t: {
+        "n_estimators": t.suggest_int("n_estimators", 100, 400, step=50),
+        "num_leaves": t.suggest_int("num_leaves", 15, 127),
+        "learning_rate": t.suggest_float("learning_rate", 0.02, 0.3, log=True),
+        "subsample": t.suggest_float("subsample", 0.6, 1.0),
+        "colsample_bytree": t.suggest_float("colsample_bytree", 0.6, 1.0),
+        "reg_lambda": t.suggest_float("reg_lambda", 1e-8, 10.0, log=True),
+    },
+}
+
+# Families selected for Optuna tuning (max 5, diverse).
+TUNING_ORDER = (
+    "Ridge",
+    "RandomForestRegressor",
+    "ExtraTreesRegressor",
+    "HistGradientBoostingRegressor",
+    "XGBRegressor",
+    "LGBMRegressor",
+)
+
+ASYMMETRIC_CV_SPACE = {"RandomForestRegressor", "ExtraTreesRegressor"}
+
+
+# ---------------------------------------------------------------------------
+# Feature preparation
+# ---------------------------------------------------------------------------
+
+
+def get_feature_columns(frame: pd.DataFrame) -> list[str]:
+    """Return feature columns, excluding the target and every leakage column."""
+    exclude = EXCLUDED_FEATURES | {TARGET_COLUMN}
+    return [col for col in frame.columns if col not in exclude]
+
+
+def prepare_feature_frame(frame: pd.DataFrame, feature_cols: list[str]) -> pd.DataFrame:
+    """Cast features to sklearn-friendly dtypes (float64 / object)."""
+    X = frame[feature_cols].copy()
+    for column in X.columns:
+        if is_numeric_dtype(X[column]):
+            X[column] = X[column].astype("float64")
+        else:
+            X[column] = X[column].astype("object").where(X[column].notna(), np.nan)
+    return X
+
+
+def load_and_prepare_data(
+    data_path: str | Path,
+    drop_zero_adr: bool = True,
+) -> tuple[pd.DataFrame, pd.Series, list[str]]:
+    """Load the dataset and return ``(X, y, feature_cols)`` for ADR regression.
+
+    Per the leakage audit, rows with ``ADR <= 0`` (complimentary stays and data
+    errors) are excluded from the primary modelling set; their count is reported
+    by :func:`run_regression_pipeline` and re-checked by the sensitivity analysis.
+    """
+    from hotel_booking.data.load import load_dataset
+    from hotel_booking.data.validate import validate_schema
+
+    frame = load_dataset(data_path)
+    issues = validate_schema(frame)
+    if issues:
+        raise ValueError(f"Schema validation failed: {issues}")
+
+    feature_cols = get_feature_columns(frame)
+    X = prepare_feature_frame(frame, feature_cols)
+    y = frame[TARGET_COLUMN].astype("float64")
+
+    keep = y.notna() & np.isfinite(y)
+    if drop_zero_adr:
+        keep &= y > 0
+    X = X.loc[keep].reset_index(drop=True)
+    y = y.loc[keep].reset_index(drop=True)
+
+    return X, y, feature_cols
+
+
+def split_data(
+    X: pd.DataFrame,
+    y: pd.Series,
+    test_size: float = 0.2,
+    seed: int = SEED,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]:
+    """Hold out a deterministic 20% test set (evaluation only)."""
+    set_global_seed(seed)
+    return train_test_split(X, y, test_size=test_size, random_state=seed)
+
+
+def split_feature_types(
+    X: pd.DataFrame,
+    feature_cols: list[str],
+) -> tuple[list[str], list[str]]:
+    """Split *feature_cols* into numeric and categorical column names."""
+    numeric_cols = [c for c in feature_cols if is_numeric_dtype(X[c])]
+    categorical_cols = [c for c in feature_cols if c not in numeric_cols]
+    return numeric_cols, categorical_cols
+
+
+def make_pipeline(
+    model: Any,
+    numeric_cols: list[str],
+    categorical_cols: list[str],
+    scaler: str = "robust",
+) -> Pipeline:
+    """Wrap *model* behind a leakage-free preprocessor inside one ``Pipeline``."""
+    return Pipeline(
+        steps=[
+            (
+                "preprocessor",
+                build_preprocessor(numeric_cols, categorical_cols, numeric_scaler=scaler),
+            ),
+            ("regressor", model),
+        ]
+    )
+
+
+# ---------------------------------------------------------------------------
+# Metrics & CV
+# ---------------------------------------------------------------------------
+
+
+def regression_metrics(y_true: Any, y_pred: Any) -> dict[str, float]:
+    """Return the regression metric set in original ADR units."""
+    yt = np.asarray(y_true, dtype="float64")
+    yp = np.asarray(y_pred, dtype="float64")
+    non_zero = yt != 0
+    mape = (
+        float(np.mean(np.abs((yt[non_zero] - yp[non_zero]) / yt[non_zero])) * 100.0)
+        if non_zero.any()
+        else float("nan")
+    )
+    return {
+        "rmse": float(root_mean_squared_error(yt, yp)),
+        "mae": float(mean_absolute_error(yt, yp)),
+        "r2": float(r2_score(yt, yp)),
+        "mape": mape,
+    }
+
+
+def cross_validate_pipeline(
+    pipeline: Pipeline,
+    X: pd.DataFrame,
+    y: pd.Series,
+    n_splits: int = 5,
+    seed: int = SEED,
+) -> tuple[dict[str, float], np.ndarray]:
+    """Run leakage-free K-fold CV; return aggregated metrics and OOF predictions."""
+    splitter = KFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    fold_metrics: list[dict[str, float]] = []
+    oof = np.full(len(X), np.nan, dtype="float64")
+
+    for train_idx, val_idx in splitter.split(X):
+        fold_pipeline = clone(pipeline)
+        fold_pipeline.fit(X.iloc[train_idx], y.iloc[train_idx])
+        pred = np.asarray(fold_pipeline.predict(X.iloc[val_idx]), dtype="float64")
+        oof[val_idx] = pred
+        fold_metrics.append(regression_metrics(y.iloc[val_idx], pred))
+
+    summary: dict[str, float] = {}
+    for metric in ("rmse", "mae", "r2", "mape"):
+        values = np.array([m[metric] for m in fold_metrics], dtype="float64")
+        summary[f"{metric}_cv_mean"] = float(np.nanmean(values))
+        summary[f"{metric}_cv_std"] = float(np.nanstd(values))
+    return summary, oof
+
+
+def _clean_params(params: dict[str, Any]) -> dict[str, Any]:
+    """Drop values MLflow cannot store (``None``, NaN) from a parameter dict."""
+    cleaned: dict[str, Any] = {}
+    for key, value in params.items():
+        if value is None:
+            continue
+        if isinstance(value, float) and not np.isfinite(value):
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
+def _loggable_metrics(metrics: dict[str, float]) -> dict[str, float]:
+    """Keep only finite metrics; MLflow rejects non-numeric values."""
+    return {
+        key: float(value)
+        for key, value in metrics.items()
+        if isinstance(value, (int, float, np.floating)) and np.isfinite(value)
+    }
+
+
+def log_run(
+    *,
+    stage: str,
+    model_name: str,
+    model_family: str | None,
+    params: dict[str, Any],
+    cv_summary: dict[str, float],
+    test_metrics: dict[str, float],
+    train_time_sec: float,
+    inference_time_sec: float,
+    artifact: Any | None,
+    artifact_name: str,
+    mlflow_uri: str,
+    artifact_root: str,
+) -> str | None:
+    """Log one promoted run through the shared :class:`ExperimentTracker`."""
+    tracker = ExperimentTracker(
+        task="regression",
+        stage=stage,
+        model_name=model_name,
+        model_family=model_family or model_family_from_name(model_name),
+        uri=mlflow_uri,
+        artifact_root=artifact_root,
+    )
+    metrics = {
+        **{k: v for k, v in test_metrics.items()},
+        **cv_summary,
+        "train_time_sec": float(train_time_sec),
+        "inference_time_sec": float(inference_time_sec),
+    }
+    with tracker:
+        tracker.log_params(_clean_params(params))
+        tracker.log_metrics(_loggable_metrics(metrics))
+        if artifact is not None:
+            tracker.log_model_artifact(artifact, artifact_name)
+    return tracker.run_id
+
+
+# ---------------------------------------------------------------------------
+# Baseline evaluation
+# ---------------------------------------------------------------------------
+
+
+def run_baseline(
+    X_train: pd.DataFrame,
+    X_test: pd.DataFrame,
+    y_train: pd.Series,
+    y_test: pd.Series,
+    feature_cols: list[str],
+    mlflow_uri: str,
+    artifact_root: str,
+    models: dict[str, Callable[..., Any]] | None = None,
+    n_splits: int = 5,
+    seed: int = SEED,
+) -> dict[str, dict[str, Any]]:
+    """Train every candidate model with default parameters and log each run."""
+    models = models if models is not None else available_model_factories()
+    numeric_cols, categorical_cols = split_feature_types(X_train, feature_cols)
+    results: dict[str, dict[str, Any]] = {}
+
+    for model_name, factory in models.items():
+        print(f"[baseline] {model_name}")
+        model = factory()
+        pipeline = make_pipeline(model, numeric_cols, categorical_cols)
+
+        started = time.time()
+        cv_summary, _ = cross_validate_pipeline(pipeline, X_train, y_train, n_splits, seed)
+        pipeline.fit(X_train, y_train)
+        train_time = time.time() - started
+
+        started = time.time()
+        predictions = pipeline.predict(X_test)
+        inference_time = time.time() - started
+        test_metrics = regression_metrics(y_test, predictions)
+
+        params = {"model": model_name, **model.get_params(deep=False)}
+        run_id = log_run(
+            stage=ExperimentStage.BASELINE.value,
+            model_name=model_name,
+            model_family=model_family_from_name(model_name),
+            params=params,
+            cv_summary=cv_summary,
+            test_metrics=test_metrics,
+            train_time_sec=train_time,
+            inference_time_sec=inference_time,
+            artifact=pipeline,
+            artifact_name=f"regression_{model_name}_baseline.joblib",
+            mlflow_uri=mlflow_uri,
+            artifact_root=artifact_root,
+        )
+
+        results[model_name] = {
+            "run_id": run_id,
+            "model_family": model_family_from_name(model_name),
+            "params": _clean_params(params),
+            "cv_metrics": cv_summary,
+            "test_metrics": test_metrics,
+            "pipeline": pipeline,
+        }
+        print(
+            f"  CV RMSE {cv_summary['rmse_cv_mean']:.3f} ± {cv_summary['rmse_cv_std']:.3f}"
+            f" | test RMSE {test_metrics['rmse']:.3f} | R2 {test_metrics['r2']:.4f}"
+        )
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Optuna optimization
+# ---------------------------------------------------------------------------
+
+
+def run_optimization(
+    X_train: pd.DataFrame,
+    X_test: pd.DataFrame,
+    y_train: pd.Series,
+    y_test: pd.Series,
+    feature_cols: list[str],
+    mlflow_uri: str,
+    artifact_root: str,
+    n_trials: int = 20,
+    timeout_sec: int = 900,
+    model_names: list[str] | None = None,
+    tuning_folds: int = 3,
+    cv_folds: int = 5,
+    seed: int = SEED,
+) -> dict[str, dict[str, Any]]:
+    """Tune the top families with Optuna, minimizing CV RMSE.
+
+    Each study objective evaluates a full leakage-free CV pipeline, so
+    preprocessing never sees the validation fold. The promoted run (parent
+    MLflow run) is refit on the full training set after the study.
+    """
+    factories = available_model_factories()
+    candidates = [name for name in (model_names or TUNING_ORDER) if name in factories]
+    if model_names is None:
+        candidates = candidates[:5]
+    numeric_cols, categorical_cols = split_feature_types(X_train, feature_cols)
+    results: dict[str, dict[str, Any]] = {}
+
+    for model_name in candidates:
+        if model_name not in TUNING_SPACES:
+            print(f"[tune] skipping {model_name}: no search space registered")
+            continue
+
+        print(f"[tune] {model_name} ({n_trials} trials, {tuning_folds}-fold CV)")
+        factory = factories[model_name]
+        space = TUNING_SPACES[model_name]
+
+        def objective(trial: Any, _X: Any = None, _y: Any = None) -> float:
+            params = space(trial)
+            pipeline = make_pipeline(
+                factory(**params), numeric_cols, categorical_cols
+            )
+            summary, _ = cross_validate_pipeline(
+                pipeline, X_train, y_train, tuning_folds, seed
+            )
+            trial.set_user_attr("mean_rmse", summary["rmse_cv_mean"])
+            trial.set_user_attr("std_rmse", summary["rmse_cv_std"])
+            return summary["rmse_cv_mean"]
+
+        tracker = ExperimentTracker(
+            task="regression",
+            stage=ExperimentStage.OPTIMIZED.value,
+            model_name=model_name,
+            model_family=model_family_from_name(model_name),
+            uri=mlflow_uri,
+            artifact_root=artifact_root,
+        )
+        tuner = OptunaTuner(
+            task="regression",
+            model_family=model_family_from_name(model_name),
+            model_name=model_name,
+            estimator_fn=lambda trial, _f=factory, _s=space: _f(**_s(trial)),
+            direction="minimize",
+            n_trials=n_trials,
+            timeout_sec=timeout_sec,
+            seed=seed,
+            tracker=tracker,
+            primary_metric="rmse",
+            objective_fn=objective,
+        )
+
+        with tracker:
+            tuning: TuningResult = tuner.run(X_train, y_train)
+            if not tuning.best_params:
+                print(f"  no completed trial for {model_name}; skipping promotion")
+                continue
+
+            # Guard against a depth-capped search space losing to the model's own
+            # defaults: score both on the tuning CV and promote the better one.
+            tuned_summary, _ = cross_validate_pipeline(
+                make_pipeline(
+                    factory(**tuning.best_params), numeric_cols, categorical_cols
+                ),
+                X_train,
+                y_train,
+                tuning_folds,
+                seed,
+            )
+            default_summary, _ = cross_validate_pipeline(
+                make_pipeline(factory(), numeric_cols, categorical_cols),
+                X_train,
+                y_train,
+                tuning_folds,
+                seed,
+            )
+            if default_summary["rmse_cv_mean"] < tuned_summary["rmse_cv_mean"]:
+                chosen_params: dict[str, Any] = {}
+                promotion = "default_params"
+            else:
+                chosen_params = dict(tuning.best_params)
+                promotion = "tuned"
+            print(
+                f"  tuning CV {tuned_summary['rmse_cv_mean']:.3f} vs default "
+                f"{default_summary['rmse_cv_mean']:.3f} -> promoting {promotion}"
+            )
+
+            best_model = factory(**chosen_params)
+            pipeline = make_pipeline(best_model, numeric_cols, categorical_cols)
+
+            started = time.time()
+            cv_summary, _ = cross_validate_pipeline(
+                pipeline, X_train, y_train, cv_folds, seed
+            )
+            pipeline.fit(X_train, y_train)
+            train_time = time.time() - started
+
+            started = time.time()
+            predictions = pipeline.predict(X_test)
+            inference_time = time.time() - started
+            test_metrics = regression_metrics(y_test, predictions)
+
+            tracker.log_params(
+                _clean_params(
+                    {"model": model_name, "promotion": promotion, **chosen_params}
+                )
+            )
+            tracker.log_metrics(
+                _loggable_metrics(
+                    {
+                        **test_metrics,
+                        **cv_summary,
+                        "train_time_sec": train_time,
+                        "inference_time_sec": inference_time,
+                        "n_trials": float(tuning.n_completed_trials),
+                        "study_best_rmse": float(tuning.best_score),
+                    }
+                )
+            )
+            tracker.log_model_artifact(
+                pipeline, f"regression_{model_name}_tuned.joblib"
+            )
+
+        results[model_name] = {
+            "run_id": tracker.run_id,
+            "model_family": model_family_from_name(model_name),
+            "params": _clean_params(
+                {"model": model_name, "promotion": promotion, **chosen_params}
+            ),
+            "best_params": chosen_params,
+            "cv_metrics": cv_summary,
+            "test_metrics": test_metrics,
+            "pipeline": pipeline,
+            "n_trials": tuning.n_completed_trials,
+        }
+        print(
+            f"  best CV RMSE {tuning.best_score:.3f} | promoted CV "
+            f"{cv_summary['rmse_cv_mean']:.3f} | test RMSE {test_metrics['rmse']:.3f}"
+        )
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Ensembles
+# ---------------------------------------------------------------------------
+
+
+class WeightedAverageRegressor(RegressorMixin, BaseEstimator):
+    """Non-negative weighted average of fitted regressors (sklearn-compatible)."""
+
+    def __init__(self, estimators: list[tuple[str, Any]], weights: list[float]):
+        self.estimators = estimators
+        self.weights = weights
+
+    def fit(self, X: Any, y: Any) -> WeightedAverageRegressor:
+        for _, estimator in self.estimators:
+            estimator.fit(X, y)
+        # Fitted attribute required by sklearn's ``check_is_fitted``.
+        self.estimators_ = list(self.estimators)
+        self.n_features_in_ = np.asarray(X).shape[1]
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        predictions = np.column_stack(
+            [np.asarray(estimator.predict(X), dtype="float64") for _, estimator in self.estimators_]
+        )
+        weights = np.asarray(self.weights, dtype="float64")
+        return predictions @ weights
+
+
+def _top_tuned_models(
+    tuned_models: dict[str, dict[str, Any]],
+    k: int = 3,
+) -> dict[str, dict[str, Any]]:
+    ordered = sorted(
+        tuned_models.items(), key=lambda item: item[1]["cv_metrics"]["rmse_cv_mean"]
+    )
+    return dict(ordered[:k])
+
+
+def run_ensembles(
+    X_train: pd.DataFrame,
+    X_test: pd.DataFrame,
+    y_train: pd.Series,
+    y_test: pd.Series,
+    feature_cols: list[str],
+    mlflow_uri: str,
+    artifact_root: str,
+    tuned_models: dict[str, dict[str, Any]],
+    n_splits: int = 5,
+    seed: int = SEED,
+) -> dict[str, dict[str, Any]]:
+    """Evaluate voting, stacking and OOF-weighted blending over the tuned top 3."""
+    numeric_cols, categorical_cols = split_feature_types(X_train, feature_cols)
+    factories = available_model_factories()
+    results: dict[str, dict[str, Any]] = {}
+
+    top = _top_tuned_models(tuned_models, k=3)
+    if len(top) < 2:
+        print("[ensemble] fewer than two tuned models available; skipping ensembles")
+        return results
+
+    def fresh_bases() -> list[tuple[str, Any]]:
+        """Return new, unfitted instances of the tuned base models."""
+        return [
+            (name, factories[name](**info["best_params"])) for name, info in top.items()
+        ]
+
+    base_estimators = fresh_bases()
+    print(f"[ensemble] base models: {[name for name, _ in base_estimators]}")
+
+    def _evaluate(name: str, model: Any, params: dict[str, Any], family: str) -> None:
+        pipeline = make_pipeline(model, numeric_cols, categorical_cols)
+        started = time.time()
+        cv_summary, _ = cross_validate_pipeline(pipeline, X_train, y_train, n_splits, seed)
+        pipeline.fit(X_train, y_train)
+        train_time = time.time() - started
+
+        started = time.time()
+        predictions = pipeline.predict(X_test)
+        inference_time = time.time() - started
+        test_metrics = regression_metrics(y_test, predictions)
+
+        run_id = log_run(
+            stage=ExperimentStage.ENSEMBLE.value,
+            model_name=name,
+            model_family=family,
+            params=params,
+            cv_summary=cv_summary,
+            test_metrics=test_metrics,
+            train_time_sec=train_time,
+            inference_time_sec=inference_time,
+            artifact=pipeline,
+            artifact_name=f"regression_{name}_ensemble.joblib",
+            mlflow_uri=mlflow_uri,
+            artifact_root=artifact_root,
+        )
+        results[name] = {
+            "run_id": run_id,
+            "model_family": family,
+            "params": _clean_params(params),
+            "cv_metrics": cv_summary,
+            "test_metrics": test_metrics,
+            "pipeline": pipeline,
+        }
+        print(
+            f"  CV RMSE {cv_summary['rmse_cv_mean']:.3f} | "
+            f"test RMSE {test_metrics['rmse']:.3f}"
+        )
+
+    print("[ensemble] VotingRegressor")
+    _evaluate(
+        "VotingRegressor",
+        VotingRegressor(estimators=fresh_bases(), n_jobs=-1),
+        {"estimators": [name for name, _ in base_estimators], "weights": None},
+        model_family_from_name("VotingRegressor"),
+    )
+
+    print("[ensemble] StackingRegressor")
+    _evaluate(
+        "StackingRegressor",
+        StackingRegressor(
+            estimators=fresh_bases(),
+            final_estimator=Ridge(random_state=seed),
+            cv=3,
+            n_jobs=-1,
+        ),
+        {
+            "estimators": [name for name, _ in base_estimators],
+            "final_estimator": "Ridge",
+            "cv": 3,
+        },
+        model_family_from_name("StackingRegressor"),
+    )
+
+    print("[ensemble] WeightedBlending (NNLS on OOF predictions)")
+    oof_matrix = np.column_stack(
+        [
+            cross_validate_pipeline(
+                make_pipeline(
+                    factories[name](**info["best_params"]), numeric_cols, categorical_cols
+                ),
+                X_train,
+                y_train,
+                n_splits,
+                seed,
+            )[1]
+            for name, info in top.items()
+        ]
+    )
+    from scipy.optimize import nnls
+
+    weights, _ = nnls(oof_matrix, np.asarray(y_train, dtype="float64"))
+    if weights.sum() <= 0:
+        weights = np.full(len(weights), 1.0 / len(weights))
+    else:
+        weights = weights / weights.sum()
+
+    blender = WeightedAverageRegressor(
+        estimators=fresh_bases(), weights=[float(w) for w in weights]
+    )
+    _evaluate(
+        "WeightedBlending",
+        blender,
+        {
+            "estimators": list(top.keys()),
+            "weights": [round(float(w), 6) for w in weights],
+            "optimization": "nnls_on_oof",
+        },
+        model_family_from_name("WeightedBlending"),
+    )
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Reporting
+# ---------------------------------------------------------------------------
+
+
+def write_summary_csv(task: str, df: pd.DataFrame, report_dir: str | Path) -> Path:
+    """Write the tracked promoted-run summary table for PR review."""
+    report_dir = Path(report_dir)
+    report_dir.mkdir(parents=True, exist_ok=True)
+    target = report_dir / f"{task}_summary.csv"
+    if df.empty:
+        target.write_text("", encoding="utf-8")
+        return target
+
+    rows: list[dict[str, Any]] = []
+    for _, row in df.sort_values("rank").iterrows():
+        metrics = row.get("_metrics") or {}
+        record: dict[str, Any] = {
+            "rank": row.get("rank"),
+            "stage": row.get("stage"),
+            "model_family": row.get("model_family"),
+            "model_name": row.get("model_name"),
+            "primary_value": row.get("_primary_value"),
+            "delta_vs_best_baseline": row.get("delta_vs_best_baseline"),
+            "run_id": row.get("run_id"),
+            "timestamp": row.get("timestamp"),
+            "git_commit": row.get("git_commit"),
+            "branch": row.get("branch"),
+        }
+        for key, value in sorted(metrics.items()):
+            record[key] = value
+        record["params"] = row.get("params")
+        rows.append(record)
+
+    pd.DataFrame(rows).to_csv(target, index=False)
+    return target
+
+
+def adr_zero_sensitivity(
+    data_path: str | Path,
+    n_splits: int = 3,
+    seed: int = SEED,
+) -> dict[str, float]:
+    """Compare Ridge CV RMSE with ADR=0 rows included vs. excluded."""
+    X_all, y_all, feature_cols = load_and_prepare_data(data_path, drop_zero_adr=False)
+    numeric_cols, categorical_cols = split_feature_types(X_all, feature_cols)
+    n_zero = int((y_all == 0).sum())
+    out: dict[str, float] = {"n_rows": float(len(y_all)), "n_zero_adr": float(n_zero)}
+
+    for label, mask in (("excluded", y_all > 0), ("included", y_all >= 0)):
+        X = X_all.loc[mask]
+        y = y_all.loc[mask]
+        summary, _ = cross_validate_pipeline(
+            make_pipeline(Ridge(random_state=seed), numeric_cols, categorical_cols),
+            X,
+            y,
+            n_splits,
+            seed,
+        )
+        out[f"rmse_zero_{label}"] = summary["rmse_cv_mean"]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+
+def run_regression_pipeline(
+    data_path: str = "data/raw/H2.csv",
+    mlflow_uri: str = "sqlite:///artifacts/metrics.db",
+    artifact_root: str = "artifacts",
+    output_dir: str = "outputs",
+    report_dir: str = "docs/reports",
+    n_trials: int = 20,
+    timeout_sec: int = 900,
+    seed: int = SEED,
+    n_splits: int = 5,
+    tuning_folds: int = 3,
+    baseline_models: dict[str, Callable[..., Any]] | None = None,
+    tuning_model_names: list[str] | None = None,
+    run_ensemble: bool = True,
+    run_sensitivity: bool = True,
+) -> dict[str, Any]:
+    """Run the complete regression pipeline and write the tracked reports."""
+    from hotel_booking.reporting.leaderboard import generate_leaderboard
+
+    set_global_seed(seed)
+    print("=" * 70)
+    print("REGRESSION PIPELINE — ADR")
+    print("=" * 70)
+
+    X, y, feature_cols = load_and_prepare_data(data_path)
+    print(f"[data] rows={len(X)} features={len(feature_cols)} "
+          f"ADR mean={y.mean():.2f} median={y.median():.2f} max={y.max():.2f}")
+
+    X_train, X_test, y_train, y_test = split_data(X, y, seed=seed)
+    print(f"[data] train={len(X_train)} test={len(X_test)}")
+
+    baseline_results = run_baseline(
+        X_train,
+        X_test,
+        y_train,
+        y_test,
+        feature_cols,
+        mlflow_uri,
+        artifact_root,
+        models=baseline_models,
+        n_splits=n_splits,
+        seed=seed,
+    )
+
+    tuned_results = run_optimization(
+        X_train,
+        X_test,
+        y_train,
+        y_test,
+        feature_cols,
+        mlflow_uri,
+        artifact_root,
+        n_trials=n_trials,
+        timeout_sec=timeout_sec,
+        model_names=tuning_model_names,
+        tuning_folds=tuning_folds,
+        cv_folds=n_splits,
+        seed=seed,
+    )
+
+    ensemble_results: dict[str, dict[str, Any]] = {}
+    if run_ensemble:
+        ensemble_results = run_ensembles(
+            X_train,
+            X_test,
+            y_train,
+            y_test,
+            feature_cols,
+            mlflow_uri,
+            artifact_root,
+            tuned_results,
+            n_splits=n_splits,
+            seed=seed,
+        )
+
+    promoted, csv_path, md_path = generate_leaderboard(
+        task="regression",
+        primary_metric=PRIMARY_METRIC,
+        higher_is_better=False,
+        raw_output_dir=output_dir,
+        report_dir=report_dir,
+    )
+    summary_path = write_summary_csv("regression", promoted, report_dir)
+
+    sensitivity: dict[str, float] = {}
+    if run_sensitivity:
+        sensitivity = adr_zero_sensitivity(data_path, seed=seed)
+        Path(output_dir).mkdir(parents=True, exist_ok=True)
+        Path(output_dir, "regression_adr_zero_sensitivity.json").write_text(
+            json.dumps(sensitivity, indent=2), encoding="utf-8"
+        )
+        print(f"[sensitivity] {sensitivity}")
+
+    print(f"[report] {csv_path}")
+    print(f"[report] {md_path}")
+    print(f"[report] {summary_path}")
+    print("REGRESSION PIPELINE COMPLETE")
+
+    return {
+        "baseline": baseline_results,
+        "optimized": tuned_results,
+        "ensemble": ensemble_results,
+        "leaderboard": promoted,
+        "paths": {
+            "raw_csv": str(csv_path),
+            "leaderboard": str(md_path),
+            "summary_csv": str(summary_path),
+        },
+        "adr_zero_sensitivity": sensitivity,
+    }
