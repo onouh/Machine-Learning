@@ -129,6 +129,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_task_args(regress_task, default_n_trials=20, default_timeout=900)
 
+    # Top-level clustering task runner
+    cluster_task = subparsers.add_parser(
+        "clustering",
+        help="Run the booking-segments clustering benchmark.",
+    )
+    _add_task_args(cluster_task, default_n_trials=20, default_timeout=900)
+
+    # Top-level all task runner
+    all_task = subparsers.add_parser(
+        "all",
+        help="Run all three ML task pipelines (classification, regression, clustering).",
+    )
+    _add_task_args(all_task, default_n_trials=20, default_timeout=900)
+
     return parser
 
 
@@ -192,6 +206,66 @@ def main() -> int:
             timeout_sec=args.timeout,
             seed=args.seed,
             run_ensemble=not args.no_ensemble,
+        )
+        return 0
+
+    if args.command == "clustering":
+        from hotel_booking.clustering.runner import run_clustering_pipeline
+
+        if not args.data.is_file():
+            print(f"Dataset not found: {args.data}. See data/README.md for setup instructions.")
+            return 2
+        run_clustering_pipeline(
+            data_path=str(args.data),
+            mlflow_uri=args.uri,
+            artifact_root=args.artifact_root,
+            output_dir=args.output_dir,
+            report_dir=args.report_dir,
+            n_trials=args.n_trials,
+            timeout_sec=args.timeout,
+            seed=args.seed,
+        )
+        return 0
+
+    if args.command == "all":
+        from hotel_booking.classification.runner import run_classification_pipeline
+        from hotel_booking.clustering.runner import run_clustering_pipeline
+        from hotel_booking.regression.runner import run_regression_pipeline
+
+        if not args.data.is_file():
+            print(f"Dataset not found: {args.data}. See data/README.md for setup instructions.")
+            return 2
+        run_classification_pipeline(
+            data_path=str(args.data),
+            mlflow_uri=args.uri,
+            artifact_root=args.artifact_root,
+            output_dir=args.output_dir,
+            report_dir=args.report_dir,
+            n_trials=args.n_trials,
+            timeout_sec=args.timeout,
+            seed=args.seed,
+            run_ensemble=not args.no_ensemble,
+        )
+        run_regression_pipeline(
+            data_path=str(args.data),
+            mlflow_uri=args.uri,
+            artifact_root=args.artifact_root,
+            output_dir=args.output_dir,
+            report_dir=args.report_dir,
+            n_trials=args.n_trials,
+            timeout_sec=args.timeout,
+            seed=args.seed,
+            run_ensemble=not args.no_ensemble,
+        )
+        run_clustering_pipeline(
+            data_path=str(args.data),
+            mlflow_uri=args.uri,
+            artifact_root=args.artifact_root,
+            output_dir=args.output_dir,
+            report_dir=args.report_dir,
+            n_trials=args.n_trials,
+            timeout_sec=args.timeout,
+            seed=args.seed,
         )
         return 0
 
