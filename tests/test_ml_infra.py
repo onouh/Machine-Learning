@@ -336,7 +336,12 @@ class TestEndToEndFlow:
                 preds = est.predict(X_test)
                 test_metrics = metrics_fn(est, X_test, y_test)
             inference_time = time.time() - t1
-            cv_metrics = {**test_metrics, "accuracy_cv_mean": test_metrics.get("accuracy", 0.0), "r2_cv_mean": test_metrics.get("r2", 0.0), "silhouette_cv_mean": test_metrics.get("silhouette", 0.0)}
+            cv_metrics = {
+                **test_metrics,
+                "accuracy_cv_mean": test_metrics.get("accuracy", 0.0),
+                "r2_cv_mean": test_metrics.get("r2", 0.0),
+                "silhouette_cv_mean": test_metrics.get("silhouette", 0.0),
+            }
             cv_metrics.update({"accuracy_cv_std": 0.0, "r2_cv_std": 0.0, "silhouette_cv_std": 0.0})
             baseline_tracker.log_metrics(
          {**cv_metrics, "train_time_sec": train_time, "inference_time_sec": inference_time}
@@ -804,8 +809,16 @@ class TestLeaderboardGeneration:
         sorted_df = df.sort_values("rank")
         first = sorted_df.iloc[0]
         # The good model should have higher accuracy
-        _ = json.loads(first["metrics"]).get("accuracy_cv_mean", 0) if first["model_name"] == "GoodModel" else 0  # type: ignore[assignment]
-        _ = json.loads(sorted_df.iloc[1]["metrics"]).get("accuracy_cv_mean", 0) if sorted_df.iloc[1]["model_name"] == "BadModel" else 0  # type: ignore[assignment]
+        _ = (
+            json.loads(first["metrics"]).get("accuracy_cv_mean", 0)
+            if first["model_name"] == "GoodModel"
+            else 0
+        )  # type: ignore[assignment]
+        _ = (
+            json.loads(sorted_df.iloc[1]["metrics"]).get("accuracy_cv_mean", 0)
+            if sorted_df.iloc[1]["model_name"] == "BadModel"
+            else 0
+        )  # type: ignore[assignment]
 
         # Verify the good model ranks better (lower rank number)
         first_rank = first["rank"]

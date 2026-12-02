@@ -8,8 +8,8 @@ from pathlib import Path
 
 from hotel_booking.classification.runner import run_classification_pipeline
 from hotel_booking.experiment.config import TaskType
-from hotel_booking.reporting.leaderboard import generate_leaderboard
 from hotel_booking.regression.runner import run_regression_pipeline
+from hotel_booking.reporting.leaderboard import generate_leaderboard
 from hotel_booking.services.analysis import analyze_dataset
 
 
