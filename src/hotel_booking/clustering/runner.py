@@ -1,5 +1,25 @@
 """Clustering task runner for discovering hotel booking segments.
 
+Model selection (ML operation choice: clustering)
+------------------------------------------------
+This pipeline discovers natural segments (groups) in hotel booking data using
+unsupervised learning. No target label is needed — the pipeline finds structure
+ purely from feature similarity.
+- Model families: KMeans, GaussianMixture, AgglomerativeClustering, HDBSCAN,
+   DBSCAN.
+- Selection metric: one composite score = 0.4·silhouette + 0.4·Calinski-Harabasz
+  − 0.2·Davies-Bouldin (min-max normalised), shared by the leaderboard rank and
+  promotion (``docs/reports/leaderboard.py`` owns the rule).
+- Optuna tuning searches KMeans n_clusters (2–12) and GaussianMixture n_components
+  (2–10) + covariance type, maximizing silhouette within each family.
+- Consensus clustering: bootstrap KMeans runs → co-association matrix → hierarchical
+  average-linkage cut → PAC (agreement fraction) and ARI vs. tuned partition.
+- Segments: business-profile table (size, ADR mix, top MarketSegment etc.) is
+  written for PR review.
+
+Scale: analysis runs on a ``ANALYSIS_SAMPLE`` subset (default 8000 rows) with
+``SEED=42``; the sampling fraction is reported in every run's parameters.
+
 Unsupervised discovery of booking-level segments using behavioral, stay,
 party, channel, and pricing features. Labels are never used for tuning
 ``docs/leakage_audit.md``.
@@ -51,10 +71,19 @@ from hotel_booking.experiment.config import (
     model_family_from_name,
     set_global_seed,
 )
-from hotel_booking.experiment.tracker import ExperimentTracker
+from hotel_booking.experiment.tracker import (
+    ExperimentTracker,
+    clean_params,
+    loggable_metrics,
+)
 from hotel_booking.preprocessing.leakage import (
     build_preprocessor,
     leakage_columns_for_task,
+)
+from hotel_booking.reporting.leaderboard import (
+    composite_scores,
+    generate_leaderboard,
+    write_summary_csv,
 )
 from hotel_booking.tuning.tuner import OptunaTuner, TuningResult
 
@@ -68,7 +97,9 @@ LEAKAGE_COLS = leakage_columns_for_task("clustering")
 EXCLUDED_FEATURES = set(LEAKAGE_COLS)
 
 SEED = 42
-PRIMARY_METRIC = "silhouette"
+# Ranking/promotion score (all stages) and the Optuna objective (within family).
+PRIMARY_METRIC = "composite"
+TUNING_METRIC = "silhouette"
 ANALYSIS_SAMPLE = 8000
 CONSENSUS_SAMPLE = 3000
 SILHOUETTE_SAMPLE = 4000
@@ -110,7 +141,7 @@ def load_and_prepare_data(
     """Load H2, validate it and draw the deterministic analysis subsample.
 
     Returns:
-        sample: coerced subsample matrix (n_rows or fewer)
+        sample: coerced subsample matrix (n_rows or fewer), original row index kept
         frame: full original frame
         feature_cols: feature column names
     """
@@ -122,7 +153,9 @@ def load_and_prepare_data(
     feature_cols = get_feature_columns(frame)
     sample = _coerce_feature_dtypes(frame[feature_cols])
     if n_rows is not None and len(sample) > n_rows:
-        sample = sample.sample(n=n_rows, random_state=seed).reset_index(drop=True)
+        # Keep the original index: segment profiling joins the cluster labels
+        # back onto exactly the sampled rows of the full frame.
+        sample = sample.sample(n=n_rows, random_state=seed)
     return sample, frame, feature_cols
 
 
@@ -252,56 +285,9 @@ def bootstrap_stability(
     return float(np.mean(scores)), float(np.std(scores))
 
 
-def composite_scores(metrics_frame: pd.DataFrame) -> pd.Series:
-    """Rank-normalise the three internal metrics into a single composite score.
-
-    Composite = 0.4·silhouette↑ + 0.4·CH↑ + 0.2·DB↓ (min-max normalised per
-    column, NaN treated as the worst value).
-    """
-
-    def _norm(series: pd.Series, higher_is_better: bool) -> pd.Series:
-        values = series.astype("float64").replace([np.inf, -np.inf], np.nan)
-        if values.notna().sum() == 0:
-            return pd.Series(0.0, index=series.index)
-        fill = values.min() if higher_is_better else values.max()
-        values = values.fillna(fill)
-        span = values.max() - values.min()
-        if span < 1e-12:
-            return pd.Series(0.5, index=series.index)
-        scaled = (values - values.min()) / span
-        return scaled if higher_is_better else 1.0 - scaled
-
-    return (
-        0.4 * _norm(metrics_frame["silhouette"], True)
-        + 0.4 * _norm(metrics_frame["calinski_harabasz"], True)
-        + 0.2 * _norm(metrics_frame["davies_bouldin"], False)
-    )
-
-
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
-
-def _clean_params(params: dict[str, Any]) -> dict[str, Any]:
-    """Drop values MLflow cannot store (``None``, NaN) from a parameter dict."""
-    cleaned: dict[str, Any] = {}
-    for key, value in params.items():
-        if value is None:
-            continue
-        if isinstance(value, float) and not np.isfinite(value):
-            continue
-        cleaned[key] = value
-    return cleaned
-
-
-def _loggable_metrics(metrics: dict[str, float]) -> dict[str, float]:
-    """Keep only finite metrics; MLflow rejects non-numeric values."""
-    return {
-        key: float(value)
-        for key, value in metrics.items()
-        if isinstance(value, (int, float, np.floating)) and np.isfinite(value)
-    }
-
 
 def log_run(
     *,
@@ -325,8 +311,8 @@ def log_run(
         artifact_root=artifact_root,
     )
     with tracker:
-        tracker.log_params(_clean_params(params))
-        tracker.log_metrics(_loggable_metrics(metrics))
+        tracker.log_params(clean_params(params))
+        tracker.log_metrics(loggable_metrics(metrics))
         if artifact is not None:
             tracker.log_model_artifact(artifact, artifact_name)
     return tracker.run_id
@@ -437,7 +423,7 @@ def run_baseline(
         results[name] = {
             "run_id": run_id,
             "model_family": model_family_from_name(name),
-            "params": _clean_params({"model": name, **params}),
+            "params": clean_params({"model": name, **params}),
             "metrics": metrics,
             "labels": labels,
         }
@@ -510,7 +496,7 @@ def run_optimization(
             timeout_sec=timeout_sec,
             seed=seed,
             tracker=tracker,
-            primary_metric=PRIMARY_METRIC,
+            primary_metric=TUNING_METRIC,
             objective_fn=objective,
         )
 
@@ -538,7 +524,7 @@ def run_optimization(
             metrics["ari_stability"] = ari_mean
             metrics["ari_stability_std"] = ari_std
 
-            params = _clean_params(
+            params = clean_params(
                 {
                     "model": model_name,
                     **tuning.best_params,
@@ -547,7 +533,7 @@ def run_optimization(
             )
             tracker.log_params(params)
             tracker.log_metrics(
-                _loggable_metrics({**metrics, "n_trials": float(tuning.n_completed_trials)})
+                loggable_metrics({**metrics, "n_trials": float(tuning.n_completed_trials)})
             )
 
         results[model_name] = {
@@ -660,7 +646,7 @@ def run_consensus_ensemble(
         "ConsensusKMeans": {
             "run_id": run_id,
             "model_family": model_family_from_name("ConsensusKMeans"),
-            "params": _clean_params({"model": "ConsensusKMeans", "n_clusters": k}),
+            "params": clean_params({"model": "ConsensusKMeans", "n_clusters": k}),
             "metrics": metrics,
             "labels": _expand_labels(consensus_labels, idx, embedding),
         }
@@ -779,39 +765,6 @@ def write_segment_report(
     return target
 
 
-def write_summary_csv(task: str, df: pd.DataFrame, report_dir: str | Path) -> Path:
-    """Write the tracked promoted-run summary table for PR review."""
-    report_dir = Path(report_dir)
-    report_dir.mkdir(parents=True, exist_ok=True)
-    target = report_dir / f"{task}_summary.csv"
-    if df.empty:
-        target.write_text("", encoding="utf-8")
-        return target
-
-    rows: list[dict[str, Any]] = []
-    for _, row in df.sort_values("rank").iterrows():
-        metrics = row.get("_metrics") or {}
-        record: dict[str, Any] = {
-            "rank": row.get("rank"),
-            "stage": row.get("stage"),
-            "model_family": row.get("model_family"),
-            "model_name": row.get("model_name"),
-            "primary_value": row.get("_primary_value"),
-            "delta_vs_best_baseline": row.get("delta_vs_best_baseline"),
-            "run_id": row.get("run_id"),
-            "timestamp": row.get("timestamp"),
-            "git_commit": row.get("git_commit"),
-            "branch": row.get("branch"),
-        }
-        for key, value in sorted(metrics.items()):
-            record[key] = value
-        record["params"] = row.get("params")
-        rows.append(record)
-
-    pd.DataFrame(rows).to_csv(target, index=False)
-    return target
-
-
 # ---------------------------------------------------------------------------
 # Full pipeline
 # ---------------------------------------------------------------------------
@@ -832,25 +785,31 @@ def run_clustering_pipeline(
     ] | None = None,
     run_consensus: bool = True,
 ) -> dict[str, Any]:
-    """Run the complete clustering pipeline and write the tracked reports."""
+    """Run the complete clustering pipeline and write the tracked reports.
 
-    from hotel_booking.reporting.leaderboard import generate_leaderboard
-
+    Stages: sample -> PCA embedding -> baseline -> tuned -> consensus -> report.
+    No labels are used at any stage (see ``docs/leakage_audit.md``).
+    """
+    # Step 0 — Lock every random source so runs are reproducible.
     set_global_seed(seed)
 
     print("=" * 70)
     print("CLUSTERING PIPELINE — booking segments")
     print("=" * 70)
 
+    # Step 1 — Load, validate and draw the deterministic analysis subsample
+    # (quadratic clustering methods make the full 79k rows impractical).
     X, frame, feature_cols = load_and_prepare_data(data_path, n_rows=n_rows, seed=seed)
     print(f"[data] analysis rows={len(X)} (of {len(frame)}) features={len(feature_cols)}")
 
+    # Step 2 — One-hot/scale the mixed features, then compress them with PCA.
     embedding, explained, _ = embed(X, feature_cols, pca_components, seed)
     print(
         f"[embed] PCA components={explained['pca_components']:.0f} "
         f"explained variance={explained['pca_explained_variance']:.3f}"
     )
 
+    # Step 3 — Baseline: every candidate clusterer with sensible defaults.
     baseline_results = run_baseline(
         embedding,
         mlflow_uri,
@@ -858,6 +817,7 @@ def run_clustering_pipeline(
         candidates=baseline_candidates_override,
         seed=seed,
     )
+    # Step 4 — Optimize: Optuna tunes KMeans/GaussianMixture by silhouette only.
     tuned_results = run_optimization(
         embedding,
         mlflow_uri,
@@ -866,30 +826,42 @@ def run_clustering_pipeline(
         timeout_sec=timeout_sec,
         seed=seed,
     )
+    # Step 5 — Consensus partition over bootstrap runs (clustering's ensemble).
     consensus_results: dict[str, dict[str, Any]] = {}
     if run_consensus:
         consensus_results = run_consensus_ensemble(
             embedding, tuned_results, mlflow_uri, artifact_root, seed=seed
         )
 
+    # Step 6 — Rank every promoted partition with the single selection score
+    # (composite) and write the tracked reports.
     promoted, csv_path, md_path = generate_leaderboard(
         task="clustering",
         primary_metric=PRIMARY_METRIC,
-        higher_is_better=True,
         raw_output_dir=output_dir,
         report_dir=report_dir,
     )
     summary_path = write_summary_csv("clustering", promoted, report_dir)
 
-    # Promote the best partition by the composite score and describe it.
+    # Step 7 — Promote rank 1 of that same ranking (no second selection rule),
+    # then profile the promoted partition.
     candidates = {**baseline_results, **tuned_results, **consensus_results}
+    promotable = promoted[promoted["model_name"].isin(candidates)]
+    if promotable.empty:
+        raise RuntimeError("No promoted clustering run matched an evaluated candidate")
+    best_name = str(promotable.iloc[0]["model_name"])
+    best = candidates[best_name]
+
+    # Standalone artifact with the same scores that produced the rank.
     metrics_frame = pd.DataFrame(
         {name: info["metrics"] for name, info in candidates.items()}
     ).T
     metrics_frame["composite"] = composite_scores(metrics_frame)
-    best_name = str(metrics_frame["composite"].idxmax())
-    best = candidates[best_name]
-    profiles = segment_profiles(frame, best["labels"], feature_cols)
+
+    # Labels are ordered like the analysis subsample, so profile that same slice
+    # of the full frame rather than all 79k rows.
+    sample_frame = frame.loc[X.index]
+    profiles = segment_profiles(sample_frame, best["labels"], feature_cols)
     segments_path = write_segment_report(
         profiles, best["metrics"], best_name, report_dir
     )

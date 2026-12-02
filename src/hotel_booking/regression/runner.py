@@ -1,5 +1,16 @@
 """Regression task runner for predicting hotel booking ADR (Average Daily Rate).
 
+Model selection (ML operation choice: regression)
+-------------------------------------------------
+This pipeline selects the best model for predicting ADR (continuous regression).
+- Model families: Ridge, Lasso, ElasticNet, LinearSVR, RandomForest, ExtraTrees,
+  HistGradientBoosting, MLP, XGBoost (optional), LightGBM (optional).
+- Selection metric: RMSE (minimize) via Optuna hyperparameter search.
+- Optuna tuning searches diverse model families; the best configuration is promoted
+  based on CV RMSE, with a guard comparing tuned vs. default params.
+- Ensembles: VotingRegressor, StackingRegressor (Ridge meta-learner), and
+  NNLS-weighted blending over the top-3 tuned models.
+
 Target: ``ADR`` (booking-time prediction, per ``docs/leakage_audit.md``).
 
 Stages
@@ -49,11 +60,16 @@ from hotel_booking.experiment.config import (
     model_family_from_name,
     set_global_seed,
 )
-from hotel_booking.experiment.tracker import ExperimentTracker
+from hotel_booking.experiment.tracker import (
+    ExperimentTracker,
+    clean_params,
+    loggable_metrics,
+)
 from hotel_booking.preprocessing.leakage import (
     build_preprocessor,
     leakage_columns_for_task,
 )
+from hotel_booking.reporting.leaderboard import generate_leaderboard, write_summary_csv
 from hotel_booking.tuning.tuner import OptunaTuner, TuningResult
 
 # ---------------------------------------------------------------------------
@@ -346,27 +362,6 @@ def cross_validate_pipeline(
     return summary, oof
 
 
-def _clean_params(params: dict[str, Any]) -> dict[str, Any]:
-    """Drop values MLflow cannot store (``None``, NaN) from a parameter dict."""
-    cleaned: dict[str, Any] = {}
-    for key, value in params.items():
-        if value is None:
-            continue
-        if isinstance(value, float) and not np.isfinite(value):
-            continue
-        cleaned[key] = value
-    return cleaned
-
-
-def _loggable_metrics(metrics: dict[str, float]) -> dict[str, float]:
-    """Keep only finite metrics; MLflow rejects non-numeric values."""
-    return {
-        key: float(value)
-        for key, value in metrics.items()
-        if isinstance(value, (int, float, np.floating)) and np.isfinite(value)
-    }
-
-
 def log_run(
     *,
     stage: str,
@@ -398,8 +393,8 @@ def log_run(
         "inference_time_sec": float(inference_time_sec),
     }
     with tracker:
-        tracker.log_params(_clean_params(params))
-        tracker.log_metrics(_loggable_metrics(metrics))
+        tracker.log_params(clean_params(params))
+        tracker.log_metrics(loggable_metrics(metrics))
         if artifact is not None:
             tracker.log_model_artifact(artifact, artifact_name)
     return tracker.run_id
@@ -461,7 +456,7 @@ def run_baseline(
         results[model_name] = {
             "run_id": run_id,
             "model_family": model_family_from_name(model_name),
-            "params": _clean_params(params),
+            "params": clean_params(params),
             "cv_metrics": cv_summary,
             "test_metrics": test_metrics,
             "pipeline": pipeline,
@@ -601,12 +596,12 @@ def run_optimization(
             test_metrics = regression_metrics(y_test, predictions)
 
             tracker.log_params(
-                _clean_params(
+                clean_params(
                     {"model": model_name, "promotion": promotion, **chosen_params}
                 )
             )
             tracker.log_metrics(
-                _loggable_metrics(
+                loggable_metrics(
                     {
                         **test_metrics,
                         **cv_summary,
@@ -624,7 +619,7 @@ def run_optimization(
         results[model_name] = {
             "run_id": tracker.run_id,
             "model_family": model_family_from_name(model_name),
-            "params": _clean_params(
+            "params": clean_params(
                 {"model": model_name, "promotion": promotion, **chosen_params}
             ),
             "best_params": chosen_params,
@@ -739,7 +734,7 @@ def run_ensembles(
         results[name] = {
             "run_id": run_id,
             "model_family": family,
-            "params": _clean_params(params),
+            "params": clean_params(params),
             "cv_metrics": cv_summary,
             "test_metrics": test_metrics,
             "pipeline": pipeline,
@@ -819,39 +814,6 @@ def run_ensembles(
 # ---------------------------------------------------------------------------
 
 
-def write_summary_csv(task: str, df: pd.DataFrame, report_dir: str | Path) -> Path:
-    """Write the tracked promoted-run summary table for PR review."""
-    report_dir = Path(report_dir)
-    report_dir.mkdir(parents=True, exist_ok=True)
-    target = report_dir / f"{task}_summary.csv"
-    if df.empty:
-        target.write_text("", encoding="utf-8")
-        return target
-
-    rows: list[dict[str, Any]] = []
-    for _, row in df.sort_values("rank").iterrows():
-        metrics = row.get("_metrics") or {}
-        record: dict[str, Any] = {
-            "rank": row.get("rank"),
-            "stage": row.get("stage"),
-            "model_family": row.get("model_family"),
-            "model_name": row.get("model_name"),
-            "primary_value": row.get("_primary_value"),
-            "delta_vs_best_baseline": row.get("delta_vs_best_baseline"),
-            "run_id": row.get("run_id"),
-            "timestamp": row.get("timestamp"),
-            "git_commit": row.get("git_commit"),
-            "branch": row.get("branch"),
-        }
-        for key, value in sorted(metrics.items()):
-            record[key] = value
-        record["params"] = row.get("params")
-        rows.append(record)
-
-    pd.DataFrame(rows).to_csv(target, index=False)
-    return target
-
-
 def adr_zero_sensitivity(
     data_path: str | Path,
     n_splits: int = 3,
@@ -898,21 +860,28 @@ def run_regression_pipeline(
     run_ensemble: bool = True,
     run_sensitivity: bool = True,
 ) -> dict[str, Any]:
-    """Run the complete regression pipeline and write the tracked reports."""
-    from hotel_booking.reporting.leaderboard import generate_leaderboard
+    """Run the complete regression pipeline and write the tracked reports.
 
+    Stages match the other modes: baseline -> tuned -> ensemble -> report, all
+    logged through the shared tracker so the leaderboard can rank them together.
+    """
+    # Step 0 — Lock every random source so runs are reproducible.
     set_global_seed(seed)
     print("=" * 70)
     print("REGRESSION PIPELINE — ADR")
     print("=" * 70)
 
+    # Step 1 — Load H2, validate the schema, drop the target/leakage columns and
+    # the zero-ADR rows (their impact is measured by the sensitivity step).
     X, y, feature_cols = load_and_prepare_data(data_path)
     print(f"[data] rows={len(X)} features={len(feature_cols)} "
           f"ADR mean={y.mean():.2f} median={y.median():.2f} max={y.max():.2f}")
 
+    # Step 2 — Hold out the evaluation split once; tuning never sees it again.
     X_train, X_test, y_train, y_test = split_data(X, y, seed=seed)
     print(f"[data] train={len(X_train)} test={len(X_test)}")
 
+    # Step 3 — Baseline: every candidate family with default parameters.
     baseline_results = run_baseline(
         X_train,
         X_test,
@@ -926,6 +895,7 @@ def run_regression_pipeline(
         seed=seed,
     )
 
+    # Step 4 — Optimize: Optuna tunes each selected family, minimizing CV RMSE.
     tuned_results = run_optimization(
         X_train,
         X_test,
@@ -942,6 +912,7 @@ def run_regression_pipeline(
         seed=seed,
     )
 
+    # Step 5 — Ensembles over the tuned top-3 (voting, stacking, NNLS blending).
     ensemble_results: dict[str, dict[str, Any]] = {}
     if run_ensemble:
         ensemble_results = run_ensembles(
@@ -957,6 +928,7 @@ def run_regression_pipeline(
             seed=seed,
         )
 
+    # Step 6 — Rank every promoted run and write the tracked reports.
     promoted, csv_path, md_path = generate_leaderboard(
         task="regression",
         primary_metric=PRIMARY_METRIC,
@@ -966,6 +938,7 @@ def run_regression_pipeline(
     )
     summary_path = write_summary_csv("regression", promoted, report_dir)
 
+    # Step 7 — ADR=0 sensitivity analysis (rows included vs. excluded).
     sensitivity: dict[str, float] = {}
     if run_sensitivity:
         sensitivity = adr_zero_sensitivity(data_path, seed=seed)

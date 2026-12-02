@@ -21,7 +21,6 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Callable
 
 from hotel_booking.experiment.config import ExperimentStage, TaskType
@@ -225,88 +224,6 @@ class OptunaTuner:
         )
 
         return self._result
-
-    # ------------------------------------------------------------------
-    # Refit + promoted run logging
-    # ------------------------------------------------------------------
-
-    def refit_and_log_promoted(
-        self,
-        X_train,
-        y_train,
-        X_test,
-        y_test,
-        metrics_fn: Callable[[Any, Any, Any], dict[str, float]],
-        train_time_sec: float | None = None,
-        inference_time_sec: float | None = None,
-    ) -> ExperimentTracker:
-        """Refit the best candidate on full train data and log the promoted run.
-
-        Opens a standalone ``stage="optimized"`` MLflow run (not nested) and
-        logs CV/test metrics, timing, hyperparameters, and a model artifact.
-
-        *metrics_fn* must accept ``(estimator, X_test, y_test)`` and return a
-        dict of metric → score (for clustering, use unsupervised metrics).
-        """
-        if self._result is None:
-            raise RuntimeError("Call .run() before .refit_and_log_promoted()")
-
-        # Create a fresh tracker for the promoted run (non-nested).
-        promoted = ExperimentTracker(
-            task=self.task,
-            stage=ExperimentStage.OPTIMIZED.value,
-            model_name=self.model_name,
-            model_family=self.model_family,
-            uri=self.tracker.uri if self.tracker else None,
-            artifact_root=(self.tracker.artifact_root if self.tracker else Path("artifacts")),  # type: ignore[arg-type]
-        )
-
-        with promoted:
-            promoted.log_params(json.loads(self._result.params_json))
-
-            estimator = self.estimator_fn(None)  # rebuild best estimator with best params
-            if estimator is None:
-                raise RuntimeError("Estimator factory must return an estimator")
-
-            t0 = time.time()
-            estimator.fit(X_train, y_train)
-            train_time = time.time() - t0 if train_time_sec is None else train_time_sec
-
-            t1 = time.time()
-            _ = estimator.predict(X_test)  # type: ignore[assignment]
-            inference_time = time.time() - t1 if inference_time_sec is None else inference_time_sec
-
-            test_metrics = metrics_fn(estimator, X_test, y_test)
-
-            cv_metrics = {**test_metrics}  # noqa: E501  # simulated: replace with real CV loop downstream
-            cv_metrics.update(
-                {f"{k}_cv_mean": v for k, v in test_metrics.items()}
-            )
-            cv_metrics.update(
-                {f"{k}_cv_std": 0.0 for k in test_metrics}
-            )
-
-            timing = {
-                "train_time_sec": train_time,
-                "inference_time_sec": inference_time,
-            }
-
-            promoted.log_metrics({**cv_metrics, **timing})
-            promoted.log_model_artifact(estimator, f"{self.task}_{self.model_name}_best.joblib")
-            promoted.log_dict_artifact(
-                {
-                    "best_params": self._result.best_params,
-                    "best_score": self._result.best_score,
-                    "study_name": self._result.study_name,
-                    "n_completed_trials": self._result.n_completed_trials,
-                    "n_pruned_trials": self._result.n_pruned_trials,
-                    "train_time_sec": train_time,
-                    "inference_time_sec": inference_time,
-                },
-                f"{self.task}_{self.model_name}_best_params.json",
-            )
-
-        return promoted
 
     # ------------------------------------------------------------------
     # Internal objective

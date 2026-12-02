@@ -1,10 +1,18 @@
+"""Clean the raw H2 CSV into ``data/processed/H2_cleaned.csv``.
+
+Run from the repository root after installing the project:
+
+    python scripts/clean_data.py
+"""
+
 import argparse
 import calendar
 from pathlib import Path
 
 import pandas as pd
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+# scripts/ lives directly under the repository root.
+REPO_ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_ROWS = 79_330
 EXPECTED_COLS = 31
 

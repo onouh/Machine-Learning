@@ -17,6 +17,7 @@ Nested runs are supported for Optuna trials via ``start_child_run``.
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from pathlib import Path
@@ -38,12 +39,8 @@ from hotel_booking.experiment.config import (
 # ---------------------------------------------------------------------------
 
 DEFAULT_URI = "sqlite:///" + str(Path("artifacts/metrics.db").resolve())
-TRACKED_REPORT_DIR = Path("docs/reports")
+# Fallback location for the raw run dump used when MLflow is unavailable.
 RAW_OUTPUT_DIR = Path("outputs")
-
-CLASSIFICATION_METRICS = ("roc_auc", "accuracy", "f1")
-REGRESSION_METRICS = ("r2", "rmse", "mae")
-CLUSTERING_METRICS = ("silhouette", "calinski_harabasz", "davies_bouldin")
 
 
 def _ensure_sqlite_uri(uri: str | Path) -> str:
@@ -53,6 +50,32 @@ def _ensure_sqlite_uri(uri: str | Path) -> str:
         return raw
     path = Path(raw).resolve()
     return f"sqlite:///{path}"
+
+
+# ---------------------------------------------------------------------------
+# Shared serialisation helpers (used by every task runner)
+# ---------------------------------------------------------------------------
+
+
+def clean_params(params: dict[str, Any]) -> dict[str, Any]:
+    """Drop values MLflow cannot store (``None``, NaN) from a parameter dict."""
+    cleaned: dict[str, Any] = {}
+    for key, value in params.items():
+        if value is None:
+            continue
+        if isinstance(value, float) and not math.isfinite(value):
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
+def loggable_metrics(metrics: dict[str, float]) -> dict[str, float]:
+    """Keep only finite numeric metrics; MLflow rejects everything else."""
+    return {
+        key: float(value)
+        for key, value in metrics.items()
+        if isinstance(value, (int, float)) and math.isfinite(float(value))
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -363,43 +386,3 @@ class ExperimentTracker:
             if csv_path.is_file():
                 return pd.read_csv(csv_path)
             return pd.DataFrame()
-
-    @staticmethod
-    def dump_runs_csv(task: TaskType | str, df: pd.DataFrame | None = None) -> Path:
-        """Write the raw run table for *task* to ``outputs/<task>_all_runs.csv``."""
-        RAW_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-        target = RAW_OUTPUT_DIR / f"{task}_all_runs.csv"
-        if df is None:
-            df = ExperimentTracker.fetch_runs_df(task)
-        if df.empty:
-            df = pd.DataFrame(
-                columns=[
-                    "run_id", "timestamp", "git_commit", "branch",
-                    "task", "stage", "model_family", "model_name",
-                    "is_trial", "params", "metrics", "start_time", "end_time",
-                ]
-            )
-        df.to_csv(target, index=False)
-        return target
-
-
-# ---------------------------------------------------------------------------
-# Public factory helpers
-# ---------------------------------------------------------------------------
-
-
-def get_tracker(
-    task: TaskType | str,
-    stage: ExperimentStage | str,
-    model_name: str,
-    model_family: str | None = None,
-    uri: str | Path | None = None,
-) -> ExperimentTracker:
-    """Convenience constructor for the tracker with standard defaults."""
-    return ExperimentTracker(
-        task=task,
-        stage=stage,
-        model_name=model_name,
-        model_family=model_family,
-        uri=uri,
-    )

@@ -16,7 +16,6 @@ from hotel_booking.preprocessing.leakage import (
     CLUSTERING_LEAKAGE_COLUMNS,
     REGRESSION_LEAKAGE_COLUMNS,
     build_preprocessor,
-    fit_preprocessor_inside_cv,
     get_cv_splitter,
     leakage_columns_for_task,
 )
@@ -24,7 +23,6 @@ from hotel_booking.preprocessing.leakage import (
 __all__ = [
     "build_preprocessor",
     "get_cv_splitter",
-    "fit_preprocessor_inside_cv",
     "leakage_columns_for_task",
     "CLASSIFICATION_LEAKAGE_COLUMNS",
     "REGRESSION_LEAKAGE_COLUMNS",

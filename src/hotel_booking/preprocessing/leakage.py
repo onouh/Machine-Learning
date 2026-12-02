@@ -109,8 +109,8 @@ def build_preprocessor(
       inference on new levels does not crash.
 
     The returned transformer is intentionally *not* fitted here. Fitting must
-    happen inside a training-fold ``Pipeline`` to avoid leakage; see
-    :func:`fit_preprocessor_inside_cv` and the tracker's CV helpers.
+    happen inside a training-fold ``Pipeline`` to avoid leakage; see the CV
+    helpers in each task runner.
 
     .. note::
 
@@ -145,46 +145,6 @@ def build_preprocessor(
         ],
         remainder="drop",
     )
-
-
-def fit_preprocessor_inside_cv(
-    X: np.ndarray | list,
-    y: np.ndarray | list | None,
-    preprocessor_factory,
-    splitter,
-    fit_params: dict | None = None,
-) -> list[tuple[Pipeline, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
-    """Fit a new preprocessor inside each CV fold and return fitted pipelines + splits.
-
-    This is the canonical leakage-free pattern used across tasks:
-
-    1. Install a ``sklearn.pipeline.Pipeline`` wrapping the preprocessor + model.
-    2. For each train/val split, fit the **pipeline** on the train fold (which
-       fits the preprocessor only on train data), then transform the validation
-       fold through the fitted pipeline.
-
-    Returns a list of ``(pipeline, X_train, X_val, y_train, y_val)`` tuples
-    for inspection/testing. In real training loops, the pipeline is usually
-    returned directly from this helper and then ``fit`` is called on the full
-    train fold inside the loop body.
-    """
-    fit_params = fit_params or {}
-    fitted: list[tuple[Pipeline, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
-    X = np.asarray(X)
-    y = np.asarray(y) if y is not None else None
-
-    for train_idx, val_idx in splitter.split(X, y):
-        X_train, X_val = X[train_idx], X[val_idx]
-        y_train = y[train_idx] if y is not None else None
-        y_val = y[val_idx] if y is not None else None
-
-        preprocessor = preprocessor_factory()
-        pipeline = Pipeline(steps=[("preprocessor", preprocessor)])
-        pipeline.fit(X_train, y_train, **fit_params)
-
-        fitted.append((pipeline, X_train, X_val, y_train, y_val))
-
-    return fitted
 
 
 # ---------------------------------------------------------------------------

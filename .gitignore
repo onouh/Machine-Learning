@@ -28,8 +28,10 @@ data/raw/*
 !data/raw/README.md
 !data/raw/.gitkeep
 
-!data/processed/.gitkeep
+# Ignore generated processed data; keep the directory marker (negation must
+# come after the ignore rule to take effect).
 data/processed/*
+!data/processed/.gitkeep
 
 # Generated models and fitted preprocessing pipelines are ignored by default.
 # To track a specifically selected artifact, use: git add -f artifacts/<file>
@@ -38,10 +40,7 @@ artifacts/*
 !artifacts/.gitkeep
 
 # Generated figures and metrics; commit selected report deliverables deliberately.
-outputs/figures/*
-!outputs/figures/.gitkeep
-outputs/results/*
-!outputs/results/.gitkeep
+outputs/eda/
 outputs/*.csv
 
 # MLflow tracking store and Optuna studies

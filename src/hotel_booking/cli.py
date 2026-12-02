@@ -1,4 +1,10 @@
-"""Command-line entry point for the hotel-booking project."""
+"""Command-line interface for the hotel-booking project.
+
+The interface is deliberately thin: data inspection lives in
+``hotel_booking.services.analysis`` and every modelling mode is dispatched by
+``hotel_booking.pipeline.run_pipeline``, which selects the pipeline from the
+``--task``/``--mode`` value (classification, regression, clustering, or all).
+"""
 
 from __future__ import annotations
 
@@ -6,42 +12,46 @@ import argparse
 import json
 from pathlib import Path
 
-from hotel_booking.classification.runner import run_classification_pipeline
 from hotel_booking.experiment.config import TaskType
-from hotel_booking.regression.runner import run_regression_pipeline
+from hotel_booking.pipeline import (
+    ALL_TASKS,
+    DEFAULT_DATA_PATH,
+    DEFAULT_MLFLOW_URI,
+    TASKS,
+    PipelineConfig,
+    run_pipeline,
+)
 from hotel_booking.reporting.leaderboard import generate_leaderboard
 from hotel_booking.services.analysis import analyze_dataset
 
+DATASET_HELP = "Path to the H2 CSV (default: data/raw/H2.csv)."
 
-def _add_task_args(parser, default_n_trials=20, default_timeout=900):
-    """Add common task-runner arguments to a subparser."""
+
+def _add_pipeline_args(parser: argparse.ArgumentParser) -> None:
+    """Add the arguments accepted by every modelling mode."""
+    # Model selection: this single value decides which pipeline runs.
     parser.add_argument(
-        "--data", type=Path, default=Path("data/raw/H2.csv"), help="Path to H2 CSV."
+        "--task",
+        "--mode",
+        dest="task",
+        choices=[*TASKS, ALL_TASKS],
+        default="regression",
+        help="Model selection: which pipeline to run (default: regression).",
     )
+    parser.add_argument("--data", type=Path, default=DEFAULT_DATA_PATH, help=DATASET_HELP)
+    parser.add_argument("--n-trials", type=int, default=20, help="Optuna trials per family.")
     parser.add_argument(
-        "--n-trials", type=int, default=default_n_trials, help="Optuna trials per tuned family."
+        "--timeout", type=int, default=900, help="Optuna timeout in seconds per family."
     )
-    parser.add_argument(
-        "--timeout", type=int, default=default_timeout, help="Optuna timeout (seconds) per family."
-    )
-    parser.add_argument(
-        "--uri",
-        type=str,
-        default="sqlite:///artifacts/metrics.db",
-        help="MLflow tracking URI.",
-    )
-    parser.add_argument(
-        "--artifact-root", type=str, default="artifacts", help="Artifact directory."
-    )
-    parser.add_argument(
-        "--output-dir", type=str, default="outputs", help="Raw run CSV directory."
-    )
-    parser.add_argument(
-        "--report-dir", type=str, default="docs/reports", help="Tracked report directory."
-    )
+    parser.add_argument("--uri", type=str, default=DEFAULT_MLFLOW_URI, help="MLflow URI.")
+    parser.add_argument("--artifact-root", type=str, default="artifacts", help="Artifact dir.")
+    parser.add_argument("--output-dir", type=str, default="outputs", help="Raw run dir.")
+    parser.add_argument("--report-dir", type=str, default="docs/reports", help="Report dir.")
     parser.add_argument("--seed", type=int, default=42, help="Global random seed.")
     parser.add_argument(
-        "--no-ensemble", action="store_true", help="Skip ensemble models."
+        "--no-ensemble",
+        action="store_true",
+        help="Skip the ensemble/consensus stage.",
     )
 
 
@@ -49,99 +59,46 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the command parser."""
     parser = argparse.ArgumentParser(
         prog="hotel-booking",
-        description="Analyze, validate, and track ML experiments for the City Hotel H2 dataset.",
+        description="Analyze the City Hotel H2 dataset and run ML pipelines.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    # Existing data commands
+    # Read-only data commands.
     for name, help_text in (
         ("analyze", "Print a compact data-quality profile."),
         ("validate", "Check the dataset schema and target labels."),
     ):
         command = subparsers.add_parser(name, help=help_text)
-        command.add_argument(
-            "--data",
-            type=Path,
-            default=Path("data/raw/H2.csv"),
-            help="Path to H2 CSV (default: data/raw/H2.csv).",
-        )
+        command.add_argument("--data", type=Path, default=DEFAULT_DATA_PATH, help=DATASET_HELP)
 
-    # New ML infra commands
-    infra = subparsers.add_parser(
-        "ml-infra",
-        help="Verify MLflow/Optuna setup and manage leaderboards.",
+    # Single modelling entry point; the pipeline is chosen from --task.
+    run = subparsers.add_parser(
+        "run",
+        help="Run the classification, regression, clustering, or all pipelines.",
     )
-    infra_sub = infra.add_subparsers(dest="ml_command", required=True)
+    _add_pipeline_args(run)
 
-    verify = infra_sub.add_parser("verify", help="Verify MLflow/Optuna setup is reachable.")
-    verify.add_argument(
-        "--uri",
-        type=str,
-        default="sqlite:///artifacts/metrics.db",
-        help="MLflow tracking URI to verify (default: sqlite:///artifacts/metrics.db).",
+    # Reporting utilities operate on the MLflow store written by the pipelines.
+    leaderboard = subparsers.add_parser("leaderboard", help="Regenerate a task leaderboard.")
+    leaderboard.add_argument(
+        "task", choices=[task.value for task in TaskType], help="Task to rank."
     )
-
-    ldb = infra_sub.add_parser("leaderboard", help="Regenerate a task leaderboard.")
-    ldb.add_argument(
-        "task",
-        type=str,
-        choices=[t.value for t in TaskType],
-        help="Task to regenerate leaderboard for.",
-    )
-    ldb.add_argument(
-        "--metric",
-        type=str,
-        default=None,
-        help="Primary metric to rank by (default: task canonical metric).",
-    )
-    ldb.add_argument(
+    leaderboard.add_argument("--metric", default=None, help="Override the primary metric.")
+    leaderboard.add_argument(
         "--higher-is-better",
         action="store_true",
         default=None,
-        help="Whether higher metric values are better (default: inferred per task).",
+        help="Override the ranking direction.",
     )
+    leaderboard.add_argument("--output-dir", default="outputs", help="Raw run dir.")
+    leaderboard.add_argument("--report-dir", default="docs/reports", help="Report dir.")
 
-    # Task-specific runners under ml-infra
-    classify = infra_sub.add_parser(
-        "classification", help="Run classification (IsCanceled) pipeline."
-    )
-    classify.add_argument("--data", type=str, default="data/raw/H2.csv", help="Path to H2 CSV.")
-    classify.add_argument("--n-trials", type=int, default=30, help="Optuna trials per model.")
-    classify.add_argument("--timeout", type=int, default=1800, help="Optuna timeout in seconds.")
+    eda = subparsers.add_parser("eda", help="Write EDA figures and a column summary.")
+    eda.add_argument("--data", type=Path, default=DEFAULT_DATA_PATH, help=DATASET_HELP)
+    eda.add_argument("--out", type=Path, default=Path("outputs/eda"), help="Output directory.")
 
-    regress = infra_sub.add_parser("regression", help="Run regression (ADR) pipeline.")
-    regress.add_argument("--data", type=str, default="data/raw/H2.csv", help="Path to H2 CSV.")
-
-    cluster = infra_sub.add_parser("clustering", help="Run clustering (booking segments) pipeline.")
-    cluster.add_argument("--data", type=str, default="data/raw/H2.csv", help="Path to H2 CSV.")
-
-    # Top-level classification task runner
-    classify_task = subparsers.add_parser(
-        "classification",
-        help="Run the IsCanceled benchmark (baseline, tuned, ensembles).",
-    )
-    _add_task_args(classify_task, default_n_trials=20, default_timeout=900)
-
-    # Top-level regression task runner
-    regress_task = subparsers.add_parser(
-        "regression",
-        help="Run the ADR regression benchmark (baseline, tuned, ensembles).",
-    )
-    _add_task_args(regress_task, default_n_trials=20, default_timeout=900)
-
-    # Top-level clustering task runner
-    cluster_task = subparsers.add_parser(
-        "clustering",
-        help="Run the booking-segments clustering benchmark.",
-    )
-    _add_task_args(cluster_task, default_n_trials=20, default_timeout=900)
-
-    # Top-level all task runner
-    all_task = subparsers.add_parser(
-        "all",
-        help="Run all three ML task pipelines (classification, regression, clustering).",
-    )
-    _add_task_args(all_task, default_n_trials=20, default_timeout=900)
+    verify = subparsers.add_parser("verify", help="Verify the MLflow store is reachable.")
+    verify.add_argument("--uri", default=DEFAULT_MLFLOW_URI, help="MLflow tracking URI.")
 
     return parser
 
@@ -150,188 +107,121 @@ def main() -> int:
     """Run a CLI command and return a process exit code."""
     args = build_parser().parse_args()
 
-    if args.command in ("analyze", "validate"):
-        if not args.data.is_file():
-            print(f"Dataset not found: {args.data}. See data/README.md for setup instructions.")
-            return 2
-
-        _, profile, issues = analyze_dataset(args.data)
-        if args.command == "analyze":
-            print(json.dumps(profile, indent=2))
-        else:
-            if issues:
-                print("Schema validation failed:")
-                for issue in issues:
-                    print(f"- {issue}")
-                return 1
-            print(f"Schema validation passed for {args.data}.")
-            print(json.dumps({"rows": profile["rows"], "columns": profile["columns"]}, indent=2))
-        return 0
-
-    if args.command == "ml-infra":
-        return _handle_ml_infra(args)
-
-    if args.command == "classification":
-        from hotel_booking.classification.runner import run_classification_pipeline
-
-        if not args.data.is_file():
-            print(f"Dataset not found: {args.data}. See data/README.md for setup instructions.")
-            return 2
-        run_classification_pipeline(
-            data_path=str(args.data),
-            mlflow_uri=args.uri,
-            artifact_root=args.artifact_root,
-            output_dir=args.output_dir,
-            report_dir=args.report_dir,
-            n_trials=args.n_trials,
-            timeout_sec=args.timeout,
-            seed=args.seed,
-            run_ensemble=not args.no_ensemble,
-        )
-        return 0
-
-    if args.command == "regression":
-        from hotel_booking.regression.runner import run_regression_pipeline
-
-        if not args.data.is_file():
-            print(f"Dataset not found: {args.data}. See data/README.md for setup instructions.")
-            return 2
-        run_regression_pipeline(
-            data_path=str(args.data),
-            mlflow_uri=args.uri,
-            artifact_root=args.artifact_root,
-            output_dir=args.output_dir,
-            report_dir=args.report_dir,
-            n_trials=args.n_trials,
-            timeout_sec=args.timeout,
-            seed=args.seed,
-            run_ensemble=not args.no_ensemble,
-        )
-        return 0
-
-    if args.command == "clustering":
-        from hotel_booking.clustering.runner import run_clustering_pipeline
-
-        if not args.data.is_file():
-            print(f"Dataset not found: {args.data}. See data/README.md for setup instructions.")
-            return 2
-        run_clustering_pipeline(
-            data_path=str(args.data),
-            mlflow_uri=args.uri,
-            artifact_root=args.artifact_root,
-            output_dir=args.output_dir,
-            report_dir=args.report_dir,
-            n_trials=args.n_trials,
-            timeout_sec=args.timeout,
-            seed=args.seed,
-        )
-        return 0
-
-    if args.command == "all":
-        from hotel_booking.classification.runner import run_classification_pipeline
-        from hotel_booking.clustering.runner import run_clustering_pipeline
-        from hotel_booking.regression.runner import run_regression_pipeline
-
-        if not args.data.is_file():
-            print(f"Dataset not found: {args.data}. See data/README.md for setup instructions.")
-            return 2
-        run_classification_pipeline(
-            data_path=str(args.data),
-            mlflow_uri=args.uri,
-            artifact_root=args.artifact_root,
-            output_dir=args.output_dir,
-            report_dir=args.report_dir,
-            n_trials=args.n_trials,
-            timeout_sec=args.timeout,
-            seed=args.seed,
-            run_ensemble=not args.no_ensemble,
-        )
-        run_regression_pipeline(
-            data_path=str(args.data),
-            mlflow_uri=args.uri,
-            artifact_root=args.artifact_root,
-            output_dir=args.output_dir,
-            report_dir=args.report_dir,
-            n_trials=args.n_trials,
-            timeout_sec=args.timeout,
-            seed=args.seed,
-            run_ensemble=not args.no_ensemble,
-        )
-        run_clustering_pipeline(
-            data_path=str(args.data),
-            mlflow_uri=args.uri,
-            artifact_root=args.artifact_root,
-            output_dir=args.output_dir,
-            report_dir=args.report_dir,
-            n_trials=args.n_trials,
-            timeout_sec=args.timeout,
-            seed=args.seed,
-        )
-        return 0
-
+    if args.command in {"analyze", "validate"}:
+        return _handle_data_command(args)
+    if args.command == "run":
+        return _handle_run(args)
+    if args.command == "leaderboard":
+        return _handle_leaderboard(args)
+    if args.command == "eda":
+        return _handle_eda(args)
+    if args.command == "verify":
+        return _verify_mlflow(args.uri)
     return 0
 
 
-def _handle_ml_infra(args) -> int:
-    """Handle the ml-infra subcommand."""
-    if args.ml_command == "verify":
-        return _verify_mlflow(args.uri)
+def _handle_data_command(args: argparse.Namespace) -> int:
+    """Profile or validate the dataset without fitting anything."""
+    if not args.data.is_file():
+        print(f"Dataset not found: {args.data}. See data/README.md for setup instructions.")
+        return 2
 
-    if args.ml_command == "leaderboard":
-        higher_is_better = True if args.higher_is_better else None
-        try:
-            df, csv_path, md_path = generate_leaderboard(
-                task=args.task,
-                primary_metric=args.metric,
-                higher_is_better=higher_is_better,
-            )
-            print(f"Leaderboard for {args.task}:")
-            print(f"  Raw CSV: {csv_path}")
-            print(f"  Markdown: {md_path}")
-            print(f"  Promoted runs: {len(df)}")
-            if not df.empty:
-                top = df.sort_values("rank").iloc[0]
-                print(f"  Top run: {top.get('model_name')} (rank {int(top['rank'])})")
-            return 0
-        except Exception as exc:
-            print(f"Leaderboard generation failed: {exc}")
-            return 1
-
-    if args.ml_command == "classification":
-        try:
-            run_classification_pipeline(
-                data_path=args.data,
-                n_trials=args.n_trials,
-                timeout_sec=args.timeout,
-            )
-            print("\nClassification pipeline completed successfully.")
-            return 0
-        except Exception as exc:
-            print(f"Classification pipeline failed: {exc}")
-            return 1
-
-    if args.ml_command == "regression":
-        try:
-            run_regression_pipeline(
-                data_path=args.data,
-                n_trials=20,
-                timeout_sec=900,
-            )
-            print("\nRegression pipeline completed successfully.")
-            return 0
-        except Exception as exc:
-            print(f"Regression pipeline failed: {exc}")
-            return 1
-
-    if args.ml_command == "clustering":
-        print("Clustering pipeline coming soon...")
+    # One load/validate/profile pass shared by both read-only commands.
+    _, profile, issues = analyze_dataset(args.data)
+    if args.command == "analyze":
+        print(json.dumps(profile, indent=2))
         return 0
 
+    if issues:
+        print("Schema validation failed:")
+        for issue in issues:
+            print(f"- {issue}")
+        return 1
+    print(f"Schema validation passed for {args.data}.")
+    print(json.dumps({"rows": profile["rows"], "columns": profile["columns"]}, indent=2))
+    return 0
+
+
+def _handle_run(args: argparse.Namespace) -> int:
+    """Translate CLI flags into a PipelineConfig and dispatch the pipeline."""
+    config = PipelineConfig(
+        task=args.task,
+        data_path=args.data,
+        mlflow_uri=args.uri,
+        artifact_root=args.artifact_root,
+        output_dir=args.output_dir,
+        report_dir=args.report_dir,
+        n_trials=args.n_trials,
+        timeout_sec=args.timeout,
+        seed=args.seed,
+        run_ensemble=not args.no_ensemble,
+    )
+
+    # A missing dataset is a user error (exit 2), not a crash.
+    try:
+        results = run_pipeline(config)
+    except FileNotFoundError as exc:
+        print(exc)
+        return 2
+    except Exception as exc:  # keep the CLI contract: report, do not traceback
+        print(f"{args.task} pipeline failed: {exc}")
+        return 1
+
+    # ``all`` returns one result per task; single modes return their own dict.
+    if args.task == ALL_TASKS:
+        for name, result in results.items():
+            print(f"[{name}] stages={', '.join(k for k in result if k != 'paths')}")
+    print(f"Completed pipeline: {args.task}")
+    return 0
+
+
+def _handle_eda(args: argparse.Namespace) -> int:
+    """Write the EDA figures and column summary."""
+    # Imported here so matplotlib only loads for this command.
+    from hotel_booking.data.eda import run_eda
+
+    if not args.data.is_file():
+        print(f"Dataset not found: {args.data}. See data/README.md for setup instructions.")
+        return 2
+
+    try:
+        written = run_eda(args.data, args.out)
+    except (OSError, ValueError) as exc:
+        print(f"EDA failed: {exc}")
+        return 1
+
+    for name, path in written.items():
+        print(f"  {name}: {path}")
+    return 0
+
+
+def _handle_leaderboard(args: argparse.Namespace) -> int:
+    """Regenerate the raw CSV and Markdown leaderboard for one task."""
+    higher_is_better = True if args.higher_is_better else None
+    try:
+        frame, csv_path, md_path = generate_leaderboard(
+            task=args.task,
+            primary_metric=args.metric,
+            higher_is_better=higher_is_better,
+            raw_output_dir=args.output_dir,
+            report_dir=args.report_dir,
+        )
+    except Exception as exc:
+        print(f"Leaderboard generation failed: {exc}")
+        return 1
+
+    print(f"Leaderboard for {args.task}:")
+    print(f"  Raw CSV: {csv_path}")
+    print(f"  Markdown: {md_path}")
+    print(f"  Promoted runs: {len(frame)}")
+    if not frame.empty:
+        top = frame.sort_values("rank").iloc[0]
+        print(f"  Top run: {top.get('model_name')} (rank {int(top['rank'])})")
     return 0
 
 
 def _verify_mlflow(uri: str) -> int:
-    """Verify MLflow tracking URI is reachable and writable."""
+    """Verify the MLflow tracking URI is reachable and list its experiments."""
     import os
 
     from mlflow.tracking import MlflowClient
@@ -342,8 +232,8 @@ def _verify_mlflow(uri: str) -> int:
         experiments = client.search_experiments()
         print(f"MLflow tracking URI: {uri}")
         print(f"Experiments: {len(experiments)}")
-        for exp in experiments:
-            print(f"  - {exp.name} (id={exp.experiment_id})")
+        for experiment in experiments:
+            print(f"  - {experiment.name} (id={experiment.experiment_id})")
         print("MLflow setup: OK")
         return 0
     except Exception as exc:

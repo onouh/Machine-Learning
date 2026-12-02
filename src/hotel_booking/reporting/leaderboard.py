@@ -60,7 +60,36 @@ def _primary_metric_for_task(task: str) -> str:
         return "roc_auc"
     if task == TaskType.REGRESSION.value:
         return "rmse"
-    return "silhouette"
+    # Clustering has no single primary metric; the composite score is the key.
+    return "composite"
+
+
+def composite_scores(metrics_frame: pd.DataFrame) -> pd.Series:
+    """Rank clustering runs on one weighted, normalised score.
+
+    ``composite = 0.4·silhouette + 0.4·Calinski-Harabasz − 0.2·Davies-Bouldin``
+    with each component min-max normalised across the candidate runs (NaN is
+    treated as the worst value). This is the *only* clustering ranking rule:
+    the leaderboard rank and the promoted partition both come from it.
+    """
+
+    def _norm(series: pd.Series, higher_is_better: bool) -> pd.Series:
+        values = series.astype("float64").replace([float("inf"), float("-inf")], float("nan"))
+        if values.notna().sum() == 0:
+            return pd.Series(0.0, index=series.index)
+        fill = values.min() if higher_is_better else values.max()
+        values = values.fillna(fill)
+        span = values.max() - values.min()
+        if span < 1e-12:
+            return pd.Series(0.5, index=series.index)
+        scaled = (values - values.min()) / span
+        return scaled if higher_is_better else 1.0 - scaled
+
+    return (
+        0.4 * _norm(metrics_frame["silhouette"], True)
+        + 0.4 * _norm(metrics_frame["calinski_harabasz"], True)
+        + 0.2 * _norm(metrics_frame["davies_bouldin"], False)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -103,6 +132,10 @@ def generate_leaderboard(
     """
     task = TaskType(task).value
     primary_metric = primary_metric or _primary_metric_for_task(task)
+    if task == TaskType.CLUSTERING.value:
+        # Clustering ranks and promotes on the composite score; a component
+        # metric such as silhouette must not silently become the ranking key.
+        primary_metric = "composite"
     higher_is_better = (
         higher_is_better if higher_is_better is not None else _higher_is_better_for(task)
     )
@@ -153,7 +186,7 @@ def generate_leaderboard(
 
     # Compute ranks
     if task == TaskType.CLUSTERING.value:
-        promoted = _compute_clustering_ranks(promoted, primary_metric, higher_is_better)
+        promoted = _compute_clustering_ranks(promoted)
     else:
         promoted = _compute_supervised_ranks(promoted, primary_metric, higher_is_better)
 
@@ -186,6 +219,8 @@ def generate_leaderboard(
         "delta_vs_best_baseline",
         "delta_pct_vs_best_baseline",
     ]
+    if "composite" in promoted.columns:
+        dump_cols.append("composite")
     promoted[dump_cols].to_csv(csv_path, index=False)
 
     # Write Markdown
@@ -196,6 +231,44 @@ def generate_leaderboard(
     md_path.write_text(md, encoding="utf-8")
 
     return promoted, csv_path, md_path
+
+
+def write_summary_csv(task: str, df: pd.DataFrame, report_dir: str | Path) -> Path:
+    """Write the tracked promoted-run summary table for PR review.
+
+    Shared by the classification, regression, and clustering pipelines so all
+    three modes emit the same ``docs/reports/<task>_summary.csv`` schema.
+    """
+    report_dir = Path(report_dir)
+    report_dir.mkdir(parents=True, exist_ok=True)
+    target = report_dir / f"{task}_summary.csv"
+    if df.empty:
+        target.write_text("", encoding="utf-8")
+        return target
+
+    # Flatten the promoted-run table (rank + metadata + parsed metrics).
+    rows: list[dict[str, Any]] = []
+    for _, row in df.sort_values("rank").iterrows():
+        metrics = row.get("_metrics") or {}
+        record: dict[str, Any] = {
+            "rank": row.get("rank"),
+            "stage": row.get("stage"),
+            "model_family": row.get("model_family"),
+            "model_name": row.get("model_name"),
+            "primary_value": row.get("_primary_value"),
+            "delta_vs_best_baseline": row.get("delta_vs_best_baseline"),
+            "run_id": row.get("run_id"),
+            "timestamp": row.get("timestamp"),
+            "git_commit": row.get("git_commit"),
+            "branch": row.get("branch"),
+        }
+        for key, value in sorted(metrics.items()):
+            record[key] = value
+        record["params"] = row.get("params")
+        rows.append(record)
+
+    pd.DataFrame(rows).to_csv(target, index=False)
+    return target
 
 
 # ---------------------------------------------------------------------------
@@ -247,12 +320,14 @@ def _compute_supervised_ranks(
     return df
 
 
-def _compute_clustering_ranks(
-    df: pd.DataFrame,
-    primary_metric: str,
-    higher_is_better: bool,
-) -> pd.DataFrame:
-    """Composite rank across silhouette, CH, and DB; flag degenerate runs."""
+def _compute_clustering_ranks(df: pd.DataFrame) -> pd.DataFrame:
+    """Rank clustering runs by the composite score used for promotion.
+
+    The composite blends silhouette, Calinski-Harabasz and Davies-Bouldin, so a
+    partition cannot win on one component while losing the others. The rank-1
+    row is what the pipeline promotes. Runs without any internal metric are
+    flagged degenerate and pushed to the bottom.
+    """
     df = df.copy()
 
     # Extract per-run unsupervised metrics
@@ -260,34 +335,31 @@ def _compute_clustering_ranks(
     df["_ch"] = df["_metrics"].apply(lambda m: m.get("calinski_harabasz") if m else None)
     df["_db"] = df["_metrics"].apply(lambda m: m.get("davies_bouldin") if m else None)
 
-    # Flag degenerate runs: missing all three metrics or primary value missing
-    degenerate_mask = (
-        df["_silhouette"].isna()
-        & df["_ch"].isna()
-        & df["_db"].isna()
-        & df["_primary_value"].isna()
+    # One score for ranking AND promotion.
+    components = pd.DataFrame(
+        {
+            "silhouette": df["_silhouette"],
+            "calinski_harabasz": df["_ch"],
+            "davies_bouldin": df["_db"],
+        }
     )
+    df["composite"] = composite_scores(components).astype("float64")
+
+    # Expose the score with the run metrics so the summary CSV and the markdown
+    # report show exactly the number that was ranked.
+    df["_metrics"] = [
+        {**metrics, "composite": float(score)}
+        for metrics, score in zip(df["_metrics"], df["composite"], strict=False)
+    ]
+
+    # Degenerate = no internal validity metric at all.
+    degenerate_mask = df["_silhouette"].isna() & df["_ch"].isna() & df["_db"].isna()
     df["degenerate"] = degenerate_mask
 
-    # Composite per-metric ranks
-    # silhouette: higher is better -> descending rank
-    df["rank_sil"] = df["_silhouette"].rank(ascending=False, method="min")
-    # calinski_harabasz: higher is better -> descending rank
-    df["rank_ch"] = df["_ch"].rank(ascending=False, method="min")
-    # davies_bouldin: lower is better -> ascending rank
-    df["rank_db"] = df["_db"].rank(ascending=True, method="min")
-
-    # Mean composite rank (NaNs propagate, then fill with max rank for degenerate)
-    df["composite_rank"] = df[["rank_sil", "rank_ch", "rank_db"]].mean(axis=1)
-    max_rank = max(df["rank_sil"].max(), df["rank_ch"].max(), df["rank_db"].max())
-    df["composite_rank"] = df["composite_rank"].fillna(max_rank * 3)
-
-    # Final rank is the mean composite rank (degenerates get worst rank)
-    df["rank"] = df["composite_rank"].rank(method="min").astype(int)
-
-    # Degenerate runs get a flag in the rank and NaN primary values
+    # Higher composite is better; the rank-1 row is the promoted partition.
+    df["_primary_value"] = df["composite"]
+    df["rank"] = df["composite"].rank(ascending=False, method="min").astype(int)
     df.loc[degenerate_mask, "rank"] = 999999
-
     return df
 
 
@@ -344,6 +416,11 @@ def _build_markdown_report(
     lines.append(f"# {task.title()} Leaderboard")
     lines.append("")
     lines.append(f"Primary metric: **{primary_metric}**")
+    if task == TaskType.CLUSTERING.value:
+        lines.append(
+            "Ranking score: composite = 0.4·silhouette + 0.4·Calinski-Harabasz "
+            "− 0.2·Davies-Bouldin, min-max normalised across runs."
+        )
     lines.append(f"Generated: {pd.Timestamp.now().strftime('%Y-%m-%d %H:%M')} UTC")
     lines.append("")
 

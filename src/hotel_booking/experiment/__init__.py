@@ -13,7 +13,7 @@ from hotel_booking.experiment.config import (
     set_global_seed,
     utc_now_iso,
 )
-from hotel_booking.experiment.tracker import ExperimentTracker, get_tracker
+from hotel_booking.experiment.tracker import ExperimentTracker
 
 __all__ = [
     "TaskType",
@@ -23,5 +23,4 @@ __all__ = [
     "utc_now_iso",
     "model_family_from_name",
     "ExperimentTracker",
-    "get_tracker",
 ]

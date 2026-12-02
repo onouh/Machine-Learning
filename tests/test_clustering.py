@@ -15,6 +15,7 @@ from hotel_booking.clustering.runner import (
     clustering_metrics,
     composite_scores,
     get_feature_columns,
+    load_and_prepare_data,
     run_clustering_pipeline,
     segment_profiles,
     write_summary_csv,
@@ -106,6 +107,27 @@ class TestFeatureContract:
         scores = composite_scores(frame)
         assert scores.iloc[1] > scores.iloc[0]
 
+    def test_sampled_rows_keep_original_index_for_profiles(self, tmp_path):
+        """Regression: the sampled matrix must keep its original row index.
+
+        Resetting it made the pipeline profile the full 79k-row frame with
+        labels for the 8k analysis sample (length-mismatch crash).
+        """
+        frame = _synthetic_frame(300)
+        path = tmp_path / "h2.csv"
+        frame.to_csv(path, index=False)
+
+        sample, full, feature_cols = load_and_prepare_data(path, n_rows=120, seed=42)
+
+        assert len(sample) == 120
+        assert sample.index.isin(full.index).all()
+        assert not sample.index.equals(pd.RangeIndex(len(sample)))
+
+        # Labels follow sample order; profiling the matching frame slice must work.
+        labels = np.zeros(len(sample), dtype=int)
+        profiles = segment_profiles(full.loc[sample.index], labels, feature_cols)
+        assert int(profiles["bookings"].sum()) == len(sample)
+
     def test_segment_profiles_describe_clusters(self):
         frame = _synthetic_frame(60)
         labels = np.array([0] * 30 + [1] * 30)
@@ -146,10 +168,13 @@ class TestPipelineEndToEnd:
         assert {"rank", "stage", "model_name", "silhouette"}.issubset(summary.columns)
         assert set(summary["stage"]) >= {"baseline", "optimized", "ensemble"}
 
+        # Ranking and promotion must agree: the promoted model is rank 1.
+        assert result["promoted_model"] == summary.iloc[0]["model_name"]
+
         leaderboard = (
             tmp_path / "docs" / "reports" / "clustering_leaderboard.md"
         ).read_text()
-        assert "Primary metric: **silhouette**" in leaderboard
+        assert "Primary metric: **composite**" in leaderboard
 
         segments = (
             tmp_path / "docs" / "reports" / "clustering_segments.md"
