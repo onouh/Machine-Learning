@@ -24,6 +24,14 @@ source .venv/bin/activate  # Windows PowerShell: .venv\\Scripts\\Activate.ps1
 uv pip install --python .venv/bin/python -r requirements.txt
 ```
 
+`mlflow`, `optuna` and `scipy` are installed above because the pipeline needs
+them. The boosted-tree families (`xgboost`, `lightgbm`) are an optional extra —
+install them to reproduce the full leaderboards, which include those models:
+
+```bash
+uv pip install --python .venv/bin/python -e '.[boosting]'
+```
+
 See [data/README.md](data/README.md) for dataset provenance and placement. Raw data,
 processed data, generated outputs, and fitted model artifacts are ignored by
 Git by default.

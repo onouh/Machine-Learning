@@ -1,41 +1,41 @@
 # Regression Leaderboard
 
 Primary metric: **rmse**
-Generated: 2026-11-30 12:43 UTC
+Generated: 2026-12-04 10:57 UTC
 
 ## Stage Comparison Summary
 
 | Stage | Model | Primary Metric | Secondary Metrics | % Gain over Baseline | Train Time | Inference Time |
 |-------|-------|----------------|--------------------|----------------------|------------|----------------|
-| baseline | XGBRegressor | 13.1303 | inference_time_sec=0.346, mae=7.822, mape=12.321 | +0.00% | 38.11s | 0.346s |
-| optimized | XGBRegressor | 12.3525 | inference_time_sec=0.414, mae=6.584, mape=10.888 | -5.92% | 53.85s | 0.414s |
-| ensemble | StackingRegressor | 11.7438 | inference_time_sec=1.464, mae=6.393, mape=10.817 | -10.56% | 1046.90s | 1.464s |
+| baseline | MLPRegressor | 17.2992 | mae=11.419, mape=13.880, r2=0.780, rmse_cv=23.886 ± 13.142 | +0.00% | 268.83s | 0.301s |
+| optimized | Ridge | 19.6411 | mae=14.020, mape=16.440, r2=0.716, rmse_cv=26.563 ± 12.651 | +13.54% | 11.33s | 0.250s |
+| ensemble | WeightedBlending | 26.4720 | mae=11.078, mape=13.878, r2=0.485, rmse_cv=22.716 ± 13.645 | +53.02% | 198.42s | 0.567s |
 
 ## Top 10 Overall Leaderboard
 
 | Rank | Run ID | Commit | Stage | Model | Primary Metric | CV Mean | CV Std | Inference |
 |------|--------|--------|-------|-------|----------------|---------|--------|-----------|
-| 1 | d5dbf61fedb0 | ce8c856 | ensemble | StackingRegressor | 11.7438 | 19.9649 | 14.4479 | 1.464s |
-| 2 | 7d5f709419b6 | ce8c856 | ensemble | VotingRegressor | 11.8197 | 19.8764 | 14.5025 | 1.144s |
-| 3 | 99da1c8e263e | ce8c856 | ensemble | WeightedBlending | 11.8287 | 19.8365 | 14.5240 | 1.098s |
-| 4 | 00dc9810d510 | ce8c856 | optimized | XGBRegressor | 12.3525 | 20.3183 | 14.3250 | 0.414s |
-| 5 | f528b3832831 | ce8c856 | optimized | HistGradientBoostingRegressor | 12.5034 | 21.2943 | 13.9731 | 0.916s |
-| 6 | 9cb2dd526c5d | ce8c856 | baseline | XGBRegressor | 13.1303 | 22.3088 | 13.5444 | 0.346s |
-| 7 | e5f1076169f8 | ce8c856 | baseline | RandomForestRegressor | 13.4752 | 21.1536 | 14.1390 | 0.567s |
-| 8 | 4806301ed057 | ce8c856 | optimized | RandomForestRegressor | 13.4752 | 21.1536 | 14.1390 | 0.584s |
-| 9 | 70c6fb61ba43 | ce8c856 | baseline | LGBMRegressor | 13.5379 | 21.5476 | 13.8853 | 0.433s |
-| 10 | bc9a232e861a | ce8c856 | baseline | ExtraTreesRegressor | 13.7791 | 21.2742 | 14.1272 | 0.723s |
+| 1 | 5875a57ec03b | 1dff925 | baseline | MLPRegressor | 17.2992 | 23.8861 | 13.1421 | 0.301s |
+| 2 | e9ad50a8714c | 1dff925 | optimized | Ridge | 19.6411 | 26.5630 | 12.6509 | 0.250s |
+| 3 | 82abc7ab51a6 | 1dff925 | baseline | Ridge | 19.6411 | 26.5630 | 12.6509 | 0.263s |
+| 4 | e420fa405ae8 | 1dff925 | optimized | HistGradientBoostingRegressor | 19.6865 | 23.9728 | 13.3728 | 0.568s |
+| 5 | 11d594699677 | 1dff925 | baseline | LinearSVR | 20.0741 | 27.0602 | 12.6132 | 0.375s |
+| 6 | 6486471b0d58 | 1dff925 | optimized | XGBRegressor | 22.3461 | 22.9417 | 13.5502 | 0.322s |
+| 7 | 9a64ac1a6080 | 1dff925 | optimized | ExtraTreesRegressor | 22.3777 | 28.4917 | 12.1087 | 0.542s |
+| 8 | 1c1a5a6a28ba | 1dff925 | baseline | Lasso | 26.1167 | 32.8871 | 11.0980 | 0.344s |
+| 9 | dd63d51ff4a4 | 1dff925 | ensemble | WeightedBlending | 26.4720 | 22.7157 | 13.6452 | 0.567s |
+| 10 | 2d161c2104b6 | 1dff925 | ensemble | VotingRegressor | 28.1433 | 22.9273 | 13.6170 | 2.976s |
 
 ## Model Family Breakdown
 
 | Model Family | Best Primary Metric | Best Model | Stage |
 |--------------|---------------------|------------|-------|
-| forest | 13.4752 | RandomForestRegressor | baseline |
-| gbdt | 12.3525 | XGBRegressor | optimized |
-| linear | 20.1066 | LinearSVR | baseline |
-| neural | 14.7886 | MLPRegressor | baseline |
-| other | 11.8287 | WeightedBlending | ensemble |
-| stacking | 11.7438 | StackingRegressor | ensemble |
+| forest | 48.1751 | RandomForestRegressor | optimized |
+| gbdt | 19.6865 | HistGradientBoostingRegressor | optimized |
+| linear | 20.0741 | LinearSVR | baseline |
+| neural | 17.2992 | MLPRegressor | baseline |
+| other | 19.6411 | Ridge | optimized |
+| stacking | 28.1433 | VotingRegressor | ensemble |
 
 ---
 

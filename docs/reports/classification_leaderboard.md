@@ -1,41 +1,41 @@
 # Classification Leaderboard
 
 Primary metric: **roc_auc**
-Generated: 2026-11-30 14:05 UTC
+Generated: 2026-12-04 02:53 UTC
 
 ## Stage Comparison Summary
 
 | Stage | Model | Primary Metric | Secondary Metrics | % Gain over Baseline | Train Time | Inference Time |
 |-------|-------|----------------|--------------------|----------------------|------------|----------------|
-| baseline | RandomForestClassifier | 0.9558 | accuracy=0.885, f1=0.862, inference_time_sec=0.771 | +0.00% | 119.61s | 0.771s |
-| optimized | RandomForestClassifier | 0.9558 | accuracy=0.885, f1=0.862, inference_time_sec=0.766 | +0.00% | 109.04s | 0.766s |
-| ensemble | WeightedBlending | 0.9592 | accuracy=0.885, f1=0.865, inference_time_sec=1.247 | +0.35% | 300.31s | 1.247s |
+| baseline | XGBClassifier | 0.9395 | accuracy=0.858, f1=0.833, inference_time_sec=0.225 | +0.00% | 35.64s | 0.225s |
+| optimized | XGBClassifier | 0.9409 | accuracy=0.854, f1=0.831, inference_time_sec=0.366 | +0.14% | 1493.29s | 0.366s |
+| ensemble | StackingClassifier | 0.9417 | accuracy=0.859, f1=0.834, inference_time_sec=1.259 | +0.23% | 1872.13s | 1.259s |
 
 ## Top 10 Overall Leaderboard
 
 | Rank | Run ID | Commit | Stage | Model | Primary Metric | CV Mean | CV Std | Inference |
 |------|--------|--------|-------|-------|----------------|---------|--------|-----------|
-| 1 | d01ea5a23363 | ff5a884 | ensemble | WeightedBlending | 0.9592 | 0.9559 | 0.0010 | 1.247s |
-| 2 | 68e2cb39460f | ff5a884 | ensemble | StackingClassifier | 0.9590 | 0.9558 | 0.0010 | 0.852s |
-| 3 | df0bd1f06237 | ff5a884 | ensemble | VotingClassifier | 0.9581 | 0.9551 | 0.0008 | 1.214s |
-| 4 | a83a984a8d82 | ff5a884 | optimized | RandomForestClassifier | 0.9558 | 0.9525 | 0.0012 | 0.766s |
-| 5 | 51237f80cddd | ff5a884 | baseline | RandomForestClassifier | 0.9558 | 0.9525 | 0.0012 | 0.771s |
-| 6 | 2f5ef6caa050 | ff5a884 | optimized | XGBClassifier | 0.9545 | 0.9505 | 0.0009 | 0.426s |
-| 7 | bc02ea1b97e5 | ff5a884 | baseline | XGBClassifier | 0.9499 | 0.9470 | 0.0006 | 0.420s |
-| 8 | 06133412d489 | ff5a884 | optimized | HistGradientBoostingClassifier | 0.9498 | 0.9484 | 0.0006 | 0.701s |
-| 9 | 8586c7f3010f | ff5a884 | baseline | ExtraTreesClassifier | 0.9496 | 0.9463 | 0.0013 | 0.886s |
-| 10 | 230badb05b79 | ff5a884 | baseline | LGBMClassifier | 0.9468 | 0.9455 | 0.0006 | 0.463s |
+| 1 | 9877376de626 | 1dff925 | ensemble | StackingClassifier | 0.9417 | 0.9386 | 0.0023 | 1.259s |
+| 2 | cf956ab35556 | 1dff925 | ensemble | WeightedBlending | 0.9416 | 0.9392 | 0.0023 | 2.301s |
+| 3 | 07f1e782a1d7 | 1dff925 | ensemble | VotingClassifier | 0.9410 | 0.9393 | 0.0022 | 1.285s |
+| 4 | d09bad0c5de3 | 1dff925 | optimized | XGBClassifier | 0.9409 | 0.9362 | 0.0027 | 0.366s |
+| 5 | 3446eda80b1b | 1dff925 | baseline | XGBClassifier | 0.9395 | 0.9370 | 0.0020 | 0.225s |
+| 6 | 1a4420790b5c | 1dff925 | optimized | RandomForestClassifier | 0.9386 | 0.9361 | 0.0020 | 0.286s |
+| 7 | 56a4db190696 | 1dff925 | optimized | ExtraTreesClassifier | 0.9385 | 0.9351 | 0.0034 | 0.327s |
+| 8 | 2094160a701d | 1dff925 | baseline | LGBMClassifier | 0.9374 | 0.9369 | 0.0023 | 0.324s |
+| 9 | f1a307428e38 | 1dff925 | baseline | RandomForestClassifier | 0.9371 | 0.9302 | 0.0040 | 0.369s |
+| 10 | cf1c536375bf | 1dff925 | baseline | HistGradientBoostingClassifier | 0.9350 | 0.9357 | 0.0025 | 0.356s |
 
 ## Model Family Breakdown
 
 | Model Family | Best Primary Metric | Best Model | Stage |
 |--------------|---------------------|------------|-------|
-| forest | 0.9558 | RandomForestClassifier | optimized |
-| gbdt | 0.9545 | XGBClassifier | optimized |
-| linear | 0.9043 | LogisticRegression | optimized |
-| neural | 0.9424 | MLPClassifier | baseline |
-| other | 0.9592 | WeightedBlending | ensemble |
-| stacking | 0.9590 | StackingClassifier | ensemble |
+| forest | 0.9386 | RandomForestClassifier | optimized |
+| gbdt | 0.9409 | XGBClassifier | optimized |
+| linear | 0.9019 | LogisticRegression | baseline |
+| neural | 0.9310 | MLPClassifier | baseline |
+| other | 0.9416 | WeightedBlending | ensemble |
+| stacking | 0.9417 | StackingClassifier | ensemble |
 
 ---
 

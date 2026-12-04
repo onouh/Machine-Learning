@@ -30,6 +30,12 @@ import pandas as pd
 from hotel_booking.experiment.config import TaskType
 from hotel_booking.experiment.tracker import ExperimentTracker
 
+# Metrics that already have their own column or are tuning bookkeeping, so they
+# are left out of the secondary-metrics cell in the stage summary.
+_SECONDARY_METRIC_EXCLUDED = frozenset(
+    {"inference_time_sec", "train_time_sec", "n_trials", "study_best_rmse"}
+)
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -447,20 +453,26 @@ def _build_markdown_report(
         else:
             primary_str = f"{primary_val:.4f}"
 
-        # Secondary metrics: all metrics except primary and its cv variants
+        # Secondary metrics: every metric except the primary, its CV variants,
+        # the timing columns and tuning bookkeeping. The primary metric's CV
+        # mean ± std is appended so the report keeps the cross-validation
+        # spread instead of hiding it behind the point estimate.
         m = best["_metrics"]
         secondary = {
             k: v
             for k, v in m.items()
-            if k != primary_metric and not k.endswith("_cv_mean") and not k.endswith("_cv_std")
+            if k != primary_metric
+            and k not in _SECONDARY_METRIC_EXCLUDED
+            and not k.endswith("_cv_mean")
+            and not k.endswith("_cv_std")
+            and isinstance(v, (int, float))
         }
-        secondary_str = (
-            ", ".join(
-                f"{k}={v:.3f}" for k, v in sorted(secondary.items())[:3]
-            )
-            if secondary
-            else "—"
-        )
+        parts = [f"{k}={v:.3f}" for k, v in sorted(secondary.items())]
+        cv_mean = m.get(f"{primary_metric}_cv_mean")
+        cv_std = m.get(f"{primary_metric}_cv_std")
+        if isinstance(cv_mean, (int, float)) and isinstance(cv_std, (int, float)):
+            parts.append(f"{primary_metric}_cv={cv_mean:.3f} ± {cv_std:.3f}")
+        secondary_str = ", ".join(parts) if parts else "—"
 
         # Delta vs baseline
         delta_pct = best.get("delta_pct_vs_best_baseline")

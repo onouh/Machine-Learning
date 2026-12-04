@@ -1,0 +1,6 @@
+{
+  "n_rows": 79330.0,
+  "n_zero_adr": 1208.0,
+  "rmse_zero_excluded": 26.331397776767844,
+  "rmse_zero_included": 27.577013610636673
+}

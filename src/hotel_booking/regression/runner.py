@@ -50,7 +50,7 @@ from sklearn.ensemble import (
 )
 from sklearn.linear_model import ElasticNet, Lasso, Ridge
 from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_error
-from sklearn.model_selection import KFold, train_test_split
+from sklearn.model_selection import KFold
 from sklearn.neural_network import MLPRegressor
 from sklearn.pipeline import Pipeline
 from sklearn.svm import LinearSVR
@@ -67,6 +67,9 @@ from hotel_booking.experiment.tracker import (
 )
 from hotel_booking.preprocessing.leakage import (
     build_preprocessor,
+    duplicate_groups,
+    get_cv_splitter,
+    group_holdout_indices,
     leakage_columns_for_task,
 )
 from hotel_booking.reporting.leaderboard import generate_leaderboard, write_summary_csv
@@ -279,9 +282,28 @@ def split_data(
     test_size: float = 0.2,
     seed: int = SEED,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]:
-    """Hold out a deterministic 20% test set (evaluation only)."""
+    """Hold out a deterministic, group-aware 20% test set.
+
+    Duplicate rows are grouped first, so an exact duplicate booking lands wholly
+    in either the training set or the test set — never both. The holdout is
+    evaluation-only.
+    """
     set_global_seed(seed)
-    return train_test_split(X, y, test_size=test_size, random_state=seed)
+    train_idx, test_idx = group_holdout_indices(
+        duplicate_groups(X), test_size=test_size, seed=seed
+    )
+    return X.iloc[train_idx], X.iloc[test_idx], y.iloc[train_idx], y.iloc[test_idx]
+
+
+def train_groups(X: pd.DataFrame, X_train: pd.DataFrame) -> np.ndarray:
+    """Return duplicate group ids for the training rows of *X*.
+
+    Group ids are hashed once on the whole feature frame and then sliced to the
+    training rows, so every exact duplicate booking shares one id. Folds built
+    from these ids cannot put a booking in both the fitting and validation part.
+    """
+    groups = duplicate_groups(X)
+    return groups[X.index.get_indexer(X_train.index)]
 
 
 def split_feature_types(
@@ -341,13 +363,20 @@ def cross_validate_pipeline(
     y: pd.Series,
     n_splits: int = 5,
     seed: int = SEED,
+    groups: Any | None = None,
 ) -> tuple[dict[str, float], np.ndarray]:
-    """Run leakage-free K-fold CV; return aggregated metrics and OOF predictions."""
-    splitter = KFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    """Run leakage-free K-fold CV; return aggregated metrics and OOF predictions.
+
+    Passing *groups* (see :func:`train_groups`) switches to ``GroupKFold`` so
+    duplicate bookings never straddle two folds.
+    """
+    splitter = get_cv_splitter(
+        "regression", n_splits=n_splits, seed=seed, group_aware=groups is not None
+    )
     fold_metrics: list[dict[str, float]] = []
     oof = np.full(len(X), np.nan, dtype="float64")
 
-    for train_idx, val_idx in splitter.split(X):
+    for train_idx, val_idx in splitter.split(X, groups=groups):
         fold_pipeline = clone(pipeline)
         fold_pipeline.fit(X.iloc[train_idx], y.iloc[train_idx])
         pred = np.asarray(fold_pipeline.predict(X.iloc[val_idx]), dtype="float64")
@@ -416,6 +445,7 @@ def run_baseline(
     models: dict[str, Callable[..., Any]] | None = None,
     n_splits: int = 5,
     seed: int = SEED,
+    groups: Any | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Train every candidate model with default parameters and log each run."""
     models = models if models is not None else available_model_factories()
@@ -428,7 +458,9 @@ def run_baseline(
         pipeline = make_pipeline(model, numeric_cols, categorical_cols)
 
         started = time.time()
-        cv_summary, _ = cross_validate_pipeline(pipeline, X_train, y_train, n_splits, seed)
+        cv_summary, _ = cross_validate_pipeline(
+            pipeline, X_train, y_train, n_splits, seed, groups=groups
+        )
         pipeline.fit(X_train, y_train)
         train_time = time.time() - started
 
@@ -488,6 +520,7 @@ def run_optimization(
     tuning_folds: int = 3,
     cv_folds: int = 5,
     seed: int = SEED,
+    groups: Any | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Tune the top families with Optuna, minimizing CV RMSE.
 
@@ -517,7 +550,7 @@ def run_optimization(
                 factory(**params), numeric_cols, categorical_cols
             )
             summary, _ = cross_validate_pipeline(
-                pipeline, X_train, y_train, tuning_folds, seed
+                pipeline, X_train, y_train, tuning_folds, seed, groups=groups
             )
             trial.set_user_attr("mean_rmse", summary["rmse_cv_mean"])
             trial.set_user_attr("std_rmse", summary["rmse_cv_std"])
@@ -561,6 +594,7 @@ def run_optimization(
                 y_train,
                 tuning_folds,
                 seed,
+                groups=groups,
             )
             default_summary, _ = cross_validate_pipeline(
                 make_pipeline(factory(), numeric_cols, categorical_cols),
@@ -568,6 +602,7 @@ def run_optimization(
                 y_train,
                 tuning_folds,
                 seed,
+                groups=groups,
             )
             if default_summary["rmse_cv_mean"] < tuned_summary["rmse_cv_mean"]:
                 chosen_params: dict[str, Any] = {}
@@ -585,7 +620,7 @@ def run_optimization(
 
             started = time.time()
             cv_summary, _ = cross_validate_pipeline(
-                pipeline, X_train, y_train, cv_folds, seed
+                pipeline, X_train, y_train, cv_folds, seed, groups=groups
             )
             pipeline.fit(X_train, y_train)
             train_time = time.time() - started
@@ -685,6 +720,7 @@ def run_ensembles(
     tuned_models: dict[str, dict[str, Any]],
     n_splits: int = 5,
     seed: int = SEED,
+    groups: Any | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Evaluate voting, stacking and OOF-weighted blending over the tuned top 3."""
     numeric_cols, categorical_cols = split_feature_types(X_train, feature_cols)
@@ -708,7 +744,9 @@ def run_ensembles(
     def _evaluate(name: str, model: Any, params: dict[str, Any], family: str) -> None:
         pipeline = make_pipeline(model, numeric_cols, categorical_cols)
         started = time.time()
-        cv_summary, _ = cross_validate_pipeline(pipeline, X_train, y_train, n_splits, seed)
+        cv_summary, _ = cross_validate_pipeline(
+            pipeline, X_train, y_train, n_splits, seed, groups=groups
+        )
         pipeline.fit(X_train, y_train)
         train_time = time.time() - started
 
@@ -747,7 +785,9 @@ def run_ensembles(
     print("[ensemble] VotingRegressor")
     _evaluate(
         "VotingRegressor",
-        VotingRegressor(estimators=fresh_bases(), n_jobs=-1),
+        # n_jobs=1: the base estimators already use every core, and nesting a
+        # joblib process pool inside another one deadlocks on large datasets.
+        VotingRegressor(estimators=fresh_bases(), n_jobs=1),
         {"estimators": [name for name, _ in base_estimators], "weights": None},
         model_family_from_name("VotingRegressor"),
     )
@@ -758,8 +798,11 @@ def run_ensembles(
         StackingRegressor(
             estimators=fresh_bases(),
             final_estimator=Ridge(random_state=seed),
-            cv=3,
-            n_jobs=-1,
+            # Shuffled inner folds: the frame arrives in raw CSV order (duplicate
+            # bookings sit in blocks), so an unshuffled 3-fold split would build
+            # meta-features from distribution-shifted blocks and wreck the meta model.
+            cv=KFold(n_splits=3, shuffle=True, random_state=seed),
+            n_jobs=1,
         ),
         {
             "estimators": [name for name, _ in base_estimators],
@@ -780,6 +823,7 @@ def run_ensembles(
                 y_train,
                 n_splits,
                 seed,
+                groups=groups,
             )[1]
             for name, info in top.items()
         ]
@@ -825,6 +869,7 @@ def adr_zero_sensitivity(
     n_zero = int((y_all == 0).sum())
     out: dict[str, float] = {"n_rows": float(len(y_all)), "n_zero_adr": float(n_zero)}
 
+    groups_all = duplicate_groups(X_all)
     for label, mask in (("excluded", y_all > 0), ("included", y_all >= 0)):
         X = X_all.loc[mask]
         y = y_all.loc[mask]
@@ -834,6 +879,7 @@ def adr_zero_sensitivity(
             y,
             n_splits,
             seed,
+            groups=groups_all[mask.to_numpy()],
         )
         out[f"rmse_zero_{label}"] = summary["rmse_cv_mean"]
     return out
@@ -879,6 +925,7 @@ def run_regression_pipeline(
 
     # Step 2 — Hold out the evaluation split once; tuning never sees it again.
     X_train, X_test, y_train, y_test = split_data(X, y, seed=seed)
+    groups = train_groups(X, X_train)
     print(f"[data] train={len(X_train)} test={len(X_test)}")
 
     # Step 3 — Baseline: every candidate family with default parameters.
@@ -893,6 +940,7 @@ def run_regression_pipeline(
         models=baseline_models,
         n_splits=n_splits,
         seed=seed,
+        groups=groups,
     )
 
     # Step 4 — Optimize: Optuna tunes each selected family, minimizing CV RMSE.
@@ -910,6 +958,7 @@ def run_regression_pipeline(
         tuning_folds=tuning_folds,
         cv_folds=n_splits,
         seed=seed,
+        groups=groups,
     )
 
     # Step 5 — Ensembles over the tuned top-3 (voting, stacking, NNLS blending).
@@ -926,6 +975,7 @@ def run_regression_pipeline(
             tuned_results,
             n_splits=n_splits,
             seed=seed,
+            groups=groups,
         )
 
     # Step 6 — Rank every promoted run and write the tracked reports.

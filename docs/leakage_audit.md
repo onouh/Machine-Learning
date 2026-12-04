@@ -28,5 +28,6 @@ Status: preliminary; update after feature availability and prediction timing are
 
 - Fit imputers, encoders, scalers, feature selection, PCA/LDA, and other learned transforms on training data only for supervised tasks.
 - Keep tuning inside training/CV; do not use the final test set for model selection.
+- Hash exact duplicate rows into groups (`preprocessing.leakage.duplicate_groups`) and split both supervised CV and the 20% holdout with `StratifiedGroupKFold`/`GroupKFold`, so an identical booking can never sit on both the fitting and the evaluation side. The holdout is one fold of a stratified 5-way group split, keeping the test size near 20% while holding out whole duplicate sets.
 - Do not use supervised target labels to tune clustering parameters.
 - Record final feature allowlists, excluded fields, and justification per task before evaluating models.

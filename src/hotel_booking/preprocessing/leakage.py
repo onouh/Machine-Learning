@@ -14,6 +14,8 @@ and the experiment protocol in ``docs/experiment_protocol.md``:
 This module exposes:
 
 * documented leakage columns per task (for downstream feature-exclusion hooks),
+* ``duplicate_groups`` / ``group_holdout_indices`` to keep exact duplicate rows
+  inside one CV fold and one side of the holdout split,
 * ``build_preprocessor``, and
 * ``get_cv_splitter`` for classification / regression / clustering.
 """
@@ -23,9 +25,15 @@ from __future__ import annotations
 from typing import Literal
 
 import numpy as np
+import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
-from sklearn.model_selection import KFold, StratifiedKFold
+from sklearn.model_selection import (
+    GroupKFold,
+    KFold,
+    StratifiedGroupKFold,
+    StratifiedKFold,
+)
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, RobustScaler, StandardScaler
 
@@ -76,6 +84,63 @@ def leakage_columns_for_task(
         return REGRESSION_LEAKAGE_COLUMNS
     # clustering
     return CLUSTERING_LEAKAGE_COLUMNS
+
+
+# ---------------------------------------------------------------------------
+# Duplicate detection (group-aware CV)
+# ---------------------------------------------------------------------------
+
+
+def duplicate_groups(frame: pd.DataFrame) -> np.ndarray:
+    """Return one integer group id per row, shared by every identical row.
+
+    The H2 export contains many exact duplicate bookings (25,902 of 79,330 rows
+    in ``data/raw/H2.csv``). A shuffled K-fold split can place a duplicate in the
+    training *and* the validation fold, so the validation score partly measures
+    memorisation. Grouping on a hash of the whole row lets
+    ``StratifiedGroupKFold`` / ``GroupKFold`` keep each duplicate set inside a
+    single fold.
+
+    The returned array is positionally aligned with *frame* (row ``i`` of the
+    result belongs to row ``i`` of the frame), so slice it with the same indices
+    used to slice the frame. Non-duplicate rows get their own single-row group.
+    """
+    hashed = pd.util.hash_pandas_object(frame, index=False)
+    codes, _ = pd.factorize(hashed, sort=False)
+    return codes.astype("int64")
+
+
+def group_holdout_indices(
+    groups: np.ndarray,
+    test_size: float = 0.2,
+    seed: int = 42,
+    y: pd.Series | np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return positional ``(train_idx, test_idx)`` with whole groups on each side.
+
+    The test part is one fold of a shuffled group K-fold CV, so it holds
+    approximately *test_size* of the rows (``round(1 / test_size)`` folds) and no
+    group appears in both parts. Passing *y* stratifies the fold on the label
+    (classification); without it the split is unstratified (regression).
+    """
+    n_groups = len(np.unique(groups))
+    n_splits = max(2, int(round(1.0 / test_size)))
+    features = np.zeros((len(groups), 1))
+    if y is not None:
+        labels = np.asarray(y)
+        _, class_counts = np.unique(labels, return_counts=True)
+        n_splits = max(2, min(n_splits, n_groups, int(class_counts.min())))
+        splitter: object = StratifiedGroupKFold(
+            n_splits=n_splits, shuffle=True, random_state=seed
+        )
+        y_arg: np.ndarray | None = labels
+    else:
+        n_splits = max(2, min(n_splits, n_groups))
+        splitter = GroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+        y_arg = None
+
+    train_idx, test_idx = next(iter(splitter.split(features, y_arg, groups)))
+    return np.asarray(train_idx), np.asarray(test_idx)
 
 
 # ---------------------------------------------------------------------------
@@ -152,11 +217,23 @@ def build_preprocessor(
 # ---------------------------------------------------------------------------
 
 
+def _make_group_splitter(
+    task: Literal["classification", "regression"],
+    n_splits: int,
+    seed: int,
+    stratify: bool,
+) -> object:
+    """Return a shuffled group-aware splitter for a supervised task."""
+    kfold_cls = StratifiedGroupKFold if (task == "classification" and stratify) else GroupKFold
+    return kfold_cls(n_splits=n_splits, shuffle=True, random_state=seed)
+
+
 def get_cv_splitter(
     task: Literal["classification", "regression", "clustering"],
     n_splits: int = 5,
     seed: int = 42,
     classification_stratify: bool = True,
+    group_aware: bool = False,
 ) -> object:
     """Return a deterministic CV splitter aligned with the task type.
 
@@ -167,7 +244,17 @@ def get_cv_splitter(
     * **clustering** → a deterministic bootstrap/subsampling index generator that
       yields *n_splits* subsamples at ~80% rows for stability evaluation (ARI) —
       not a label-aware splitter.
+
+    With *group_aware* the supervised splitters become ``StratifiedGroupKFold`` /
+    ``GroupKFold`` so that no group (see :func:`duplicate_groups`) spans a
+    training and a validation fold; callers must then pass ``groups=`` to
+    ``split``.
     """
+    if group_aware:
+        if task == "clustering":
+            raise ValueError("Group-aware CV is only defined for supervised tasks")
+        return _make_group_splitter(task, n_splits, seed, classification_stratify)
+
     if task == "classification":
         if not classification_stratify:
             return KFold(n_splits=n_splits, shuffle=True, random_state=seed)
