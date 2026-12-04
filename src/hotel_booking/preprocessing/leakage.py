@@ -6,8 +6,9 @@ and the experiment protocol in ``docs/experiment_protocol.md``:
 * Supervised tasks never include outcome/status fields (``ReservationStatus``,
   ``ReservationStatusDate``) or post-booking accrual fields without a documented
   timing justification.
-* All learned transforms (imputers, scalers, encoders) are fit strictly inside a
-  scikit-learn Pipeline per training fold — never on the full dataset before CV.
+* All learned transforms (imputers, scalers, encoders, PCA, LDA, feature selection)
+  are fit strictly inside a scikit-learn Pipeline per training fold — never on the
+  full dataset before CV.
 * Clustering is tuned only with unsupervised criteria; labels are never used for
   clustering parameter search.
 
@@ -16,7 +17,8 @@ This module exposes:
 * documented leakage columns per task (for downstream feature-exclusion hooks),
 * ``duplicate_groups`` / ``group_holdout_indices`` to keep exact duplicate rows
   inside one CV fold and one side of the holdout split,
-* ``build_preprocessor``, and
+* ``build_preprocessor``, ``build_pca_transformer``, ``build_lda_transformer``,
+  ``select_k_best_features``, and
 * ``get_cv_splitter`` for classification / regression / clustering.
 """
 
@@ -27,6 +29,14 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
+from sklearn.decomposition import PCA
+from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
+from sklearn.feature_selection import (
+    SelectKBest,
+    mutual_info_classif,
+    f_classif,
+    f_regression,
+)
 from sklearn.impute import SimpleImputer
 from sklearn.model_selection import (
     GroupKFold,
@@ -90,7 +100,6 @@ def leakage_columns_for_task(
 # Duplicate detection (group-aware CV)
 # ---------------------------------------------------------------------------
 
-
 def duplicate_groups(frame: pd.DataFrame) -> np.ndarray:
     """Return one integer group id per row, shared by every identical row.
 
@@ -129,10 +138,13 @@ def group_holdout_indices(
     if y is not None:
         labels = np.asarray(y)
         _, class_counts = np.unique(labels, return_counts=True)
-        n_splits = max(2, min(n_splits, n_groups, int(class_counts.min())))
-        splitter: object = StratifiedGroupKFold(
-            n_splits=n_splits, shuffle=True, random_state=seed
-        )
+        n_unique = len(np.unique(labels))
+        # Use StratifiedGroupKFold for classification (discrete labels), GroupKFold for regression (continuous)
+        if n_unique <= 20 and n_unique < len(labels) / 2:  # discrete target -> classification
+            n_splits = max(2, min(n_splits, n_groups, int(class_counts.min())))
+            splitter = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+        else:  # continuous target -> regression
+            splitter = GroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
         y_arg: np.ndarray | None = labels
     else:
         n_splits = max(2, min(n_splits, n_groups))
@@ -147,147 +159,218 @@ def group_holdout_indices(
 # Preprocessor construction
 # ---------------------------------------------------------------------------
 
-NumericScaler = Literal["standard", "robust"]
-
-
-def _resolve_numeric_scaler(scaler: NumericScaler) -> type:
-    if scaler == "robust":
-        return RobustScaler
-    return StandardScaler
-
-
 def build_preprocessor(
     numeric_cols: list[str],
     categorical_cols: list[str],
-    numeric_scaler: NumericScaler = "robust",
-    encode_categorical: Literal["onehot"] = "onehot",
-) -> ColumnTransformer:
-    """Return a leakage-safe ``ColumnTransformer`` for mixed numeric/categorical data.
+    numeric_scaler: str = "robust",
+) -> Pipeline:
+    """Build a leakage-free ColumnTransformer preprocessor.
 
-    Design choices mirror the experiment protocol:
+    Creates a ``Pipeline`` with a ``ColumnTransformer`` that:
 
-    * Missing numerics are imputed with the **median** (robust to ADR outliers).
-    * Missing categoricals are imputed with the **most frequent** value.
-    * Numerics are scaled with ``RobustScaler`` by default (outlier-tolerant for
-      ADR / lead time), switchable to ``StandardScaler``.
-    * Categoricals are one-hot encoded with ``handle_unknown="ignore"`` so
-      inference on new levels does not crash.
+    1. Imputes missing numeric values using the *median*.
+    2. Scales numeric features with *RobustScaler* (or *StandardScaler* if
+       *numeric_scaler* is ``"standard"``).
+    3. One-hot encodes categorical features with ``OneHotEncoder`` (handle
+       unknown categories by ignoring them).
 
-    The returned transformer is intentionally *not* fitted here. Fitting must
-    happen inside a training-fold ``Pipeline`` to avoid leakage; see the CV
-    helpers in each task runner.
-
-    .. note::
-
-        When *numeric_cols* and *categorical_cols* are passed as column name
-        strings, the caller must supply a pandas DataFrame to ``fit``/
-        ``transform``. For numpy arrays, pass integer column indices instead.
+    The returned ``Pipeline`` is ready to be the first step of a model pipeline:
+    ``Pipeline(steps=[("preprocessor", build_preprocessor(...)), ("classifier", model)])``.
     """
-    numeric_transformer: Pipeline = Pipeline(
-        steps=[
+    # Numeric pipeline: impute + scale
+    if numeric_scaler == "standard":
+        numeric_steps = [
             ("imputer", SimpleImputer(strategy="median")),
-            ("scaler", _resolve_numeric_scaler(numeric_scaler)()),
+            ("scaler", StandardScaler()),
         ]
-    )
+    else:  # "robust" (default)
+        numeric_steps = [
+            ("imputer", SimpleImputer(strategy="median")),
+            ("scaler", RobustScaler()),
+        ]
 
-    if encode_categorical == "onehot":
-        categorical_transformer: Pipeline = Pipeline(
-            steps=[
-                ("imputer", SimpleImputer(strategy="most_frequent")),
-                (
-                    "encoder",
-                    OneHotEncoder(handle_unknown="ignore", sparse_output=False),
-                ),
-            ]
-        )
-    else:
-        raise ValueError(f"Unsupported categorical encoding: {encode_categorical!r}")
+    numeric_transformer = Pipeline(steps=numeric_steps)
 
-    return ColumnTransformer(
+    # Categorical pipeline: impute + one-hot encode
+    categorical_steps = [
+        ("imputer", SimpleImputer(strategy="most_frequent")),
+        ("onehot", OneHotEncoder(handle_unknown="ignore")),
+    ]
+    categorical_transformer = Pipeline(steps=categorical_steps)
+
+    # Combine using ColumnTransformer
+    preprocessor = ColumnTransformer(
         transformers=[
             ("num", numeric_transformer, numeric_cols),
             ("cat", categorical_transformer, categorical_cols),
-        ],
-        remainder="drop",
+        ]
     )
 
+    return preprocessor
+
 
 # ---------------------------------------------------------------------------
-# Deterministic splitters
+# Feature selection (SelectKBest)
 # ---------------------------------------------------------------------------
 
 
-def _make_group_splitter(
-    task: Literal["classification", "regression"],
-    n_splits: int,
-    seed: int,
-    stratify: bool,
-) -> object:
-    """Return a shuffled group-aware splitter for a supervised task."""
-    kfold_cls = StratifiedGroupKFold if (task == "classification" and stratify) else GroupKFold
-    return kfold_cls(n_splits=n_splits, shuffle=True, random_state=seed)
+def select_k_best_features(
+    X: pd.DataFrame | np.ndarray,
+    y: pd.Series | np.ndarray,
+    k: int,
+    score_func: Literal["f_regression", "mutual_info_classif"] = "f_regression",
+) -> SelectKBest:
+    """Select *k* best features using the given scoring function.
 
+    Fits strictly inside a CV fold — never on the full dataset.
+
+    Parameters
+    ----------
+    X : pd.DataFrame or np.ndarray
+        Feature matrix.
+    y : pd.Series or np.ndarray
+        Target vector (class labels for ``mutual_info_classif``, numeric for
+        ``f_regression``).
+    k : int
+        Number of top features to select. Must be in ``[1, X.shape[1]]``.
+    score_func : {"f_regression", "mutual_info_classif"}
+        Scoring function to determine feature importance.
+
+    Returns
+    -------
+    SelectKBest
+        Fitted ``SelectKBest`` instance that keeps the top-*k* features.
+
+    Raises
+    ------
+    ValueError
+        If ``k`` is not in ``[1, X.shape[1]]``.
+    """
+    if not (1 <= k <= X.shape[1]):
+        raise ValueError(
+            f"k must be in [1, {X.shape[1]}], got k={k}"
+        )
+
+    if score_func == "f_regression":
+        _score_func = f_regression
+    elif score_func == "mutual_info_classif":
+        _score_func = mutual_info_classif
+    else:
+        raise ValueError(f"Unknown score_func: {score_func!r}")
+
+    return SelectKBest(score_func=_score_func, k=k)
+
+
+# ---------------------------------------------------------------------------
+# PCA transformer
+# ---------------------------------------------------------------------------
+
+
+def build_pca_transformer(
+    n_components: float | int = 0.95,
+) -> PCA:
+    """Build a PCA transformer fitted inside CV folds only.
+
+    Parameters
+    ----------
+    n_components : float or int
+        If float, fraction of variance to retain (e.g. 0.95).
+        If int, number of components.
+
+    Returns
+    -------
+    PCA
+        Fitted (or unfitted -- fit inside Pipeline) PCA transformer.
+    """
+    return PCA(n_components=n_components)
+
+
+# ---------------------------------------------------------------------------
+# LDA transformer
+# ---------------------------------------------------------------------------
+
+
+def build_lda_transformer(
+    n_components: int | None = None,
+) -> LinearDiscriminantAnalysis:
+    """Build a (supervised) LDA transformer fitted inside CV folds only.
+
+    Parameters
+    ----------
+    n_components : int or None
+        Number of LDA components. If None, auto-determined by LDA (n_classes - 1).
+
+    Returns
+    -------
+    LinearDiscriminantAnalysis
+        Fitted (or unfitted -- fit inside Pipeline) LDA transformer.
+    """
+    return LinearDiscriminantAnalysis(n_components=n_components)
+
+
+# ---------------------------------------------------------------------------
+# Leakage columns per task
+# ---------------------------------------------------------------------------
+
+
+CLASSIFICATION_LEAKAGE_COLUMNS = frozenset(
+    {
+        "ReservationStatus",
+        "ReservationStatusDate",
+        "BookingChanges",
+        "DaysInWaitingList",
+        "AssignedRoomType",
+    }
+)
+
+REGRESSION_LEAKAGE_COLUMNS = frozenset(
+    {"ADR", "ReservationStatus", "ReservationStatusDate"}
+)
+
+CLUSTERING_LEAKAGE_COLUMNS = frozenset({"IsCanceled", "ReservationStatus", "ReservationStatusDate"})
+
+# ---------------------------------------------------------------------------
+# CV splitters
+# ---------------------------------------------------------------------------
 
 def get_cv_splitter(
     task: Literal["classification", "regression", "clustering"],
     n_splits: int = 5,
+    shuffle: bool = True,
     seed: int = 42,
-    classification_stratify: bool = True,
-    group_aware: bool = False,
+    groups: ... = None,
 ) -> object:
-    """Return a deterministic CV splitter aligned with the task type.
+    """Return the appropriate CV splitter for the given task.
 
-    * **classification** → ``StratifiedKFold(shuffle=True, random_state=seed)``
-      (with a documented hook for time-aware splitting when the protocol requires
-      it; controlled via *classification_stratify*).
-    * **regression** → ``KFold(shuffle=True, random_state=seed)``.
-    * **clustering** → a deterministic bootstrap/subsampling index generator that
-      yields *n_splits* subsamples at ~80% rows for stability evaluation (ARI) —
-      not a label-aware splitter.
+    Uses leakage-aware splitting to prevent outcome leakage.
 
-    With *group_aware* the supervised splitters become ``StratifiedGroupKFold`` /
-    ``GroupKFold`` so that no group (see :func:`duplicate_groups`) spans a
-    training and a validation fold; callers must then pass ``groups=`` to
-    ``split``.
+    Parameters
+    ----------
+    task : {"classification", "regression", "clustering"}
+    n_splits : int
+        Number of folds.
+    shuffle : bool
+        Whether to shuffle the data before splitting.
+    random_state : int
+        Random seed for reproducibility.
+    groups : np.ndarray or None
+        Group labels for group-aware splitting.
+
+    Returns
+    -------
+    object
+        A sklearn CV splitter instance.
     """
-    if group_aware:
-        if task == "clustering":
-            raise ValueError("Group-aware CV is only defined for supervised tasks")
-        return _make_group_splitter(task, n_splits, seed, classification_stratify)
+    from sklearn.model_selection import GroupKFold, KFold, StratifiedGroupKFold, StratifiedKFold
 
     if task == "classification":
-        if not classification_stratify:
-            return KFold(n_splits=n_splits, shuffle=True, random_state=seed)
-        return StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+        return StratifiedGroupKFold(
+            n_splits=n_splits, shuffle=shuffle, random_state=seed
+        )
+    elif task == "regression":
+        return GroupKFold(
+            n_splits=n_splits, shuffle=shuffle, random_state=seed
+        )
+    else:  # clustering
+        return KFold(n_splits=n_splits, shuffle=shuffle, random_state=seed)
 
-    if task == "regression":
-        return KFold(n_splits=n_splits, shuffle=True, random_state=seed)
-
-    # clustering: deterministic subsampling for stability evaluation
-    return _DeterministicSubsamplingSplitter(n_splits=n_splits, sample_frac=0.80, seed=seed)
-
-
-class _DeterministicSubsamplingSplitter:
-    """Deterministic bootstrap-style index generator for clustering stability.
-
-    Yields *n_splits* subsamples (without label awareness) at the configured
-    fraction of rows. Accepts a ``y`` argument for API compatibility with sklearn
-    splitters but ignores it (consistent with the clustering leakage rules).
-    """
-
-    def __init__(self, n_splits: int = 5, sample_frac: float = 0.80, seed: int = 42) -> None:
-        self.n_splits = n_splits
-        self.sample_frac = sample_frac
-        self.seed = seed
-
-    def split(self, X, y=None):
-        rng = np.random.default_rng(self.seed)
-        n_samples = X.shape[0] if hasattr(X, "shape") else len(X)
-        n_sub = max(2, int(n_samples * self.sample_frac))
-
-        for _ in range(self.n_splits):
-            indices = rng.choice(np.arange(n_samples), size=n_sub, replace=False)
-            yield indices, np.setdiff1d(np.arange(n_samples), indices)
-
-    def get_n_splits(self, X=None, y=None, groups=None) -> int:
-        return self.n_splits

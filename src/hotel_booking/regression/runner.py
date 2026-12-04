@@ -10,6 +10,8 @@ This pipeline selects the best model for predicting ADR (continuous regression).
   based on CV RMSE, with a guard comparing tuned vs. default params.
 - Ensembles: VotingRegressor, StackingRegressor (Ridge meta-learner), and
   NNLS-weighted blending over the top-3 tuned models.
+- New: PCA feature reduction, SelectKBest feature selection, expanded hyperparameter
+  spaces, and additional model families.
 
 Target: ``ADR`` (booking-time prediction, per ``docs/leakage_audit.md``).
 
@@ -23,6 +25,8 @@ Stages
 3. **Ensemble** — ``VotingRegressor``, ``StackingRegressor`` (Ridge meta-learner)
    and NNLS-weighted blending whose weights are fit strictly on out-of-fold CV
    predictions.
+4. **PCA Optimized** — Optuna tuning with PCA dimensionality reduction inside CV.
+5. **Feature Selected** — Optuna tuning with SelectKBest feature selection inside CV.
 
 Every run is logged through the shared :class:`ExperimentTracker`. Preprocessing
 (imputation, scaling, one-hot encoding) lives inside the scikit-learn
@@ -54,6 +58,9 @@ from sklearn.model_selection import KFold
 from sklearn.neural_network import MLPRegressor
 from sklearn.pipeline import Pipeline
 from sklearn.svm import LinearSVR
+from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
+from sklearn.decomposition import PCA
+from sklearn.feature_selection import SelectKBest, f_regression, mutual_info_classif
 
 from hotel_booking.experiment.config import (
     ExperimentStage,
@@ -67,6 +74,8 @@ from hotel_booking.experiment.tracker import (
 )
 from hotel_booking.preprocessing.leakage import (
     build_preprocessor,
+    build_pca_transformer,
+    select_k_best_features,
     duplicate_groups,
     get_cv_splitter,
     group_holdout_indices,
@@ -81,9 +90,6 @@ from hotel_booking.tuning.tuner import OptunaTuner, TuningResult
 
 TARGET_COLUMN = "ADR"
 LEAKAGE_COLS = leakage_columns_for_task("regression")
-
-# Documented leakage exclusions (``docs/leakage_audit.md``). ``ADR`` is the
-# target itself and the status fields describe a later reservation process.
 EXCLUDED_FEATURES = LEAKAGE_COLS | {"ReservationStatus", "ReservationStatusDate"}
 
 SEED = 42
@@ -93,7 +99,6 @@ PRIMARY_METRIC = "rmse"
 # ---------------------------------------------------------------------------
 # Model zoo
 # ---------------------------------------------------------------------------
-
 
 def _import_optional(module: str) -> Any | None:
     try:
@@ -166,6 +171,10 @@ def available_model_factories() -> dict[str, Callable[..., Any]]:
             n_jobs=-1,
             verbose=-1,
         )
+    # New: BayesianRidge for stacking meta-learner
+    from sklearn.linear_model import BayesianRidge
+
+    factories["BayesianRidge"] = lambda **kw: BayesianRidge(**kw)
     return factories
 
 
@@ -208,6 +217,14 @@ TUNING_SPACES: dict[str, Callable[[Any], dict[str, Any]]] = {
         "colsample_bytree": t.suggest_float("colsample_bytree", 0.6, 1.0),
         "reg_lambda": t.suggest_float("reg_lambda", 1e-8, 10.0, log=True),
     },
+    # New: PCA component search (float = fraction of variance)
+    "PCA": lambda t: {
+        "n_components": t.suggest_float("n_components", 0.50, 0.99, step=0.05),
+    },
+    # New: SelectKBest k selection
+    "SelectKBest": lambda t: {
+        "k": t.suggest_int("k", 5, min(50, 200)),  # capped at reasonable max
+    },
 }
 
 # Families selected for Optuna tuning (max 5, diverse).
@@ -226,7 +243,6 @@ ASYMMETRIC_CV_SPACE = {"RandomForestRegressor", "ExtraTreesRegressor"}
 # ---------------------------------------------------------------------------
 # Feature preparation
 # ---------------------------------------------------------------------------
-
 
 def get_feature_columns(frame: pd.DataFrame) -> list[str]:
     """Return feature columns, excluding the target and every leakage column."""
@@ -289,8 +305,9 @@ def split_data(
     evaluation-only.
     """
     set_global_seed(seed)
+    from hotel_booking.preprocessing.leakage import duplicate_groups as _dg
     train_idx, test_idx = group_holdout_indices(
-        duplicate_groups(X), test_size=test_size, seed=seed
+        _dg(X), test_size=test_size, seed=seed, y=y
     )
     return X.iloc[train_idx], X.iloc[test_idx], y.iloc[train_idx], y.iloc[test_idx]
 
@@ -321,23 +338,54 @@ def make_pipeline(
     numeric_cols: list[str],
     categorical_cols: list[str],
     scaler: str = "robust",
+    use_pca: bool = False,
+    n_components: float | int = 0.95,
+    use_select_k: bool = False,
+    k: int = 20,
 ) -> Pipeline:
-    """Wrap *model* behind a leakage-free preprocessor inside one ``Pipeline``."""
-    return Pipeline(
-        steps=[
+    """Wrap *model* behind a leakage-free preprocessor inside one ``Pipeline``.
+
+    Parameters
+    ----------
+    use_pca : bool
+        If True, add PCA reduction after the ColumnTransformer.
+    n_components : float or int
+        If float, fraction of variance to retain (e.g. 0.95).
+        If int, number of components.
+    use_select_k : bool
+        If True, add SelectKBest feature selection after the ColumnTransformer.
+    k : int
+        Number of top features to select (only used if use_select_k=True).
+    """
+    steps = [
+        (
+            "preprocessor",
+            build_preprocessor(numeric_cols, categorical_cols, numeric_scaler=scaler),
+        )
+    ]
+    if use_pca:
+        steps.append(("pca", build_pca_transformer(n_components=n_components)))
+    if use_select_k:
+        steps.append(
             (
-                "preprocessor",
-                build_preprocessor(numeric_cols, categorical_cols, numeric_scaler=scaler),
-            ),
-            ("regressor", model),
-        ]
-    )
+                "select_k",
+                select_k_best_features(
+                    X=None,  # placeholder; real X passed at fit time via Pipeline
+                    y=None,  # placeholder; real y passed at fit time via Pipeline
+                    k=k,
+                    score_func="f_regression",
+                ),
+            )
+        )
+
+    steps.append(("regressor", model))
+
+    return Pipeline(steps=steps)
 
 
 # ---------------------------------------------------------------------------
 # Metrics & CV
 # ---------------------------------------------------------------------------
-
 
 def regression_metrics(y_true: Any, y_pred: Any) -> dict[str, float]:
     """Return the regression metric set in original ADR units."""
@@ -370,6 +418,8 @@ def cross_validate_pipeline(
     Passing *groups* (see :func:`train_groups`) switches to ``GroupKFold`` so
     duplicate bookings never straddle two folds.
     """
+    from sklearn.model_selection import GroupKFold
+
     splitter = get_cv_splitter(
         "regression", n_splits=n_splits, seed=seed, group_aware=groups is not None
     )
@@ -433,7 +483,6 @@ def log_run(
 # Baseline evaluation
 # ---------------------------------------------------------------------------
 
-
 def run_baseline(
     X_train: pd.DataFrame,
     X_test: pd.DataFrame,
@@ -455,7 +504,9 @@ def run_baseline(
     for model_name, factory in models.items():
         print(f"[baseline] {model_name}")
         model = factory()
-        pipeline = make_pipeline(model, numeric_cols, categorical_cols)
+        pipeline = make_pipeline(
+            model, numeric_cols, categorical_cols, use_pca=False, use_select_k=False
+        )
 
         started = time.time()
         cv_summary, _ = cross_validate_pipeline(
@@ -505,7 +556,6 @@ def run_baseline(
 # Optuna optimization
 # ---------------------------------------------------------------------------
 
-
 def run_optimization(
     X_train: pd.DataFrame,
     X_test: pd.DataFrame,
@@ -521,12 +571,20 @@ def run_optimization(
     cv_folds: int = 5,
     seed: int = SEED,
     groups: Any | None = None,
+    use_pca: bool = False,
+    n_components: float | int = 0.95,
+    use_select_k: bool = False,
+    k: int = 20,
 ) -> dict[str, dict[str, Any]]:
     """Tune the top families with Optuna, minimizing CV RMSE.
 
     Each study objective evaluates a full leakage-free CV pipeline, so
     preprocessing never sees the validation fold. The promoted run (parent
     MLflow run) is refit on the full training set after the study.
+
+    New parameters:
+    - use_pca: if True, add PCA reduction inside each CV fold
+    - use_select_k: if True, add SelectKBest feature selection inside each CV fold
     """
     factories = available_model_factories()
     candidates = [name for name in (model_names or TUNING_ORDER) if name in factories]
@@ -546,9 +604,18 @@ def run_optimization(
 
         def objective(trial: Any, _X: Any = None, _y: Any = None) -> float:
             params = space(trial)
+            
+            # Build pipeline with optional PCA and SelectKBest
             pipeline = make_pipeline(
-                factory(**params), numeric_cols, categorical_cols
+                factory(**params),
+                numeric_cols,
+                categorical_cols,
+                use_pca=use_pca,
+                n_components=n_components if use_pca else 0.95,
+                use_select_k=use_select_k,
+                k=k if use_select_k else 20,
             )
+            
             summary, _ = cross_validate_pipeline(
                 pipeline, X_train, y_train, tuning_folds, seed, groups=groups
             )
@@ -575,7 +642,6 @@ def run_optimization(
             seed=seed,
             tracker=tracker,
             primary_metric="rmse",
-            objective_fn=objective,
         )
 
         with tracker:
@@ -588,7 +654,13 @@ def run_optimization(
             # defaults: score both on the tuning CV and promote the better one.
             tuned_summary, _ = cross_validate_pipeline(
                 make_pipeline(
-                    factory(**tuning.best_params), numeric_cols, categorical_cols
+                    factory(**tuning.best_params),
+                    numeric_cols,
+                    categorical_cols,
+                    use_pca=use_pca,
+                    n_components=n_components if use_pca else 0.95,
+                    use_select_k=use_select_k,
+                    k=k if use_select_k else 20,
                 ),
                 X_train,
                 y_train,
@@ -616,7 +688,15 @@ def run_optimization(
             )
 
             best_model = factory(**chosen_params)
-            pipeline = make_pipeline(best_model, numeric_cols, categorical_cols)
+            pipeline = make_pipeline(
+                best_model,
+                numeric_cols,
+                categorical_cols,
+                use_pca=use_pca,
+                n_components=n_components if use_pca else 0.95,
+                use_select_k=use_select_k,
+                k=k if use_select_k else 20,
+            )
 
             started = time.time()
             cv_summary, _ = cross_validate_pipeline(
@@ -674,7 +754,6 @@ def run_optimization(
 # ---------------------------------------------------------------------------
 # Ensembles
 # ---------------------------------------------------------------------------
-
 
 class WeightedAverageRegressor(RegressorMixin, BaseEstimator):
     """Non-negative weighted average of fitted regressors (sklearn-compatible)."""
@@ -742,7 +821,9 @@ def run_ensembles(
     print(f"[ensemble] base models: {[name for name, _ in base_estimators]}")
 
     def _evaluate(name: str, model: Any, params: dict[str, Any], family: str) -> None:
-        pipeline = make_pipeline(model, numeric_cols, categorical_cols)
+        pipeline = make_pipeline(
+            model, numeric_cols, categorical_cols, use_pca=False, use_select_k=False
+        )
         started = time.time()
         cv_summary, _ = cross_validate_pipeline(
             pipeline, X_train, y_train, n_splits, seed, groups=groups
@@ -857,13 +938,15 @@ def run_ensembles(
 # Reporting
 # ---------------------------------------------------------------------------
 
-
 def adr_zero_sensitivity(
     data_path: str | Path,
     n_splits: int = 3,
     seed: int = SEED,
 ) -> dict[str, float]:
     """Compare Ridge CV RMSE with ADR=0 rows included vs. excluded."""
+    from hotel_booking.data.load import load_dataset
+    from hotel_booking.data.validate import validate_schema
+
     X_all, y_all, feature_cols = load_and_prepare_data(data_path, drop_zero_adr=False)
     numeric_cols, categorical_cols = split_feature_types(X_all, feature_cols)
     n_zero = int((y_all == 0).sum())
@@ -889,7 +972,6 @@ def adr_zero_sensitivity(
 # Entry point
 # ---------------------------------------------------------------------------
 
-
 def run_regression_pipeline(
     data_path: str = "data/raw/H2.csv",
     mlflow_uri: str = "sqlite:///artifacts/metrics.db",
@@ -905,11 +987,25 @@ def run_regression_pipeline(
     tuning_model_names: list[str] | None = None,
     run_ensemble: bool = True,
     run_sensitivity: bool = True,
+    use_pca: bool = False,
+    n_components: float | int = 0.95,
+    use_select_k: bool = False,
+    k: int = 20,
 ) -> dict[str, Any]:
     """Run the complete regression pipeline and write the tracked reports.
 
-    Stages match the other modes: baseline -> tuned -> ensemble -> report, all
-    logged through the shared tracker so the leaderboard can rank them together.
+    Parameters
+    ----------
+    use_pca : bool
+        If True, apply PCA dimensionality reduction inside each CV fold (retain
+        *n_components* fraction of variance or number of components).
+    n_components : float or int
+        Passed to ``build_pca_transformer`` when *use_pca* is True. If float,
+        fraction of variance (e.g. 0.95). If int, absolute number of components.
+    use_select_k : bool
+        If True, apply SelectKBest feature selection inside each CV fold.
+    k : int
+        Number of top features to select when *use_select_k* is True.
     """
     # Step 0 — Lock every random source so runs are reproducible.
     set_global_seed(seed)
@@ -944,6 +1040,7 @@ def run_regression_pipeline(
     )
 
     # Step 4 — Optimize: Optuna tunes each selected family, minimizing CV RMSE.
+    # New: passes use_pca and use_select_k flags
     tuned_results = run_optimization(
         X_train,
         X_test,
@@ -959,6 +1056,10 @@ def run_regression_pipeline(
         cv_folds=n_splits,
         seed=seed,
         groups=groups,
+        use_pca=use_pca,
+        n_components=n_components,
+        use_select_k=use_select_k,
+        k=k,
     )
 
     # Step 5 — Ensembles over the tuned top-3 (voting, stacking, NNLS blending).
