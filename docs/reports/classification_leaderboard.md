@@ -1,15 +1,15 @@
 # Classification Leaderboard
 
 Primary metric: **roc_auc**
-Generated: 2026-12-04 02:53 UTC
+Generated: 2026-12-04 22:27 UTC
 
 ## Stage Comparison Summary
 
 | Stage | Model | Primary Metric | Secondary Metrics | % Gain over Baseline | Train Time | Inference Time |
 |-------|-------|----------------|--------------------|----------------------|------------|----------------|
-| baseline | XGBClassifier | 0.9395 | accuracy=0.858, f1=0.833, inference_time_sec=0.225 | +0.00% | 35.64s | 0.225s |
-| optimized | XGBClassifier | 0.9409 | accuracy=0.854, f1=0.831, inference_time_sec=0.366 | +0.14% | 1493.29s | 0.366s |
-| ensemble | StackingClassifier | 0.9417 | accuracy=0.859, f1=0.834, inference_time_sec=1.259 | +0.23% | 1872.13s | 1.259s |
+| baseline | XGBClassifier | 0.9395 | accuracy=0.858, f1=0.833, log_loss=0.297, pr_auc=0.928, precision=0.818, recall=0.849, roc_auc_cv=0.937 ± 0.002 | +0.00% | 35.64s | 0.225s |
+| optimized | XGBClassifier | 0.9409 | accuracy=0.854, f1=0.831, log_loss=0.295, pr_auc=0.930, precision=0.803, recall=0.862, study_best_roc_auc=0.936, roc_auc_cv=0.936 ± 0.003 | +0.14% | 1493.29s | 0.366s |
+| ensemble | StackingClassifier | 0.9417 | accuracy=0.859, f1=0.834, log_loss=0.311, pr_auc=0.931, precision=0.823, recall=0.845, roc_auc_cv=0.939 ± 0.002 | +0.23% | 1872.13s | 1.259s |
 
 ## Top 10 Overall Leaderboard
 
