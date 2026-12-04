@@ -41,6 +41,8 @@ artifacts/*
 
 # Generated figures and metrics; commit selected report deliverables deliberately.
 outputs/eda/
+# Deduplicated sensitivity-run artifacts (reports live in docs/reports)
+outputs/dedup/
 outputs/*.csv
 
 # MLflow tracking store and Optuna studies

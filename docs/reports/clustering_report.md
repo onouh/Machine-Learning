@@ -3,7 +3,8 @@
 **Generated:** 2026-12-02 22:45 UTC (HEAD `9b4263a`, working tree with the pipeline refactor)  
 **Task:** Booking-level segmentation (unsupervised)  
 **Selection score:** composite = 0.4·silhouette + 0.4·Calinski-Harabasz − 0.2·Davies-Bouldin, each min-max normalised across runs (the same score ranks the leaderboard and promotes the model)  
-**Data:** 79,330 rows; deterministic 8,000-row analysis sample (10.1%); 28 features
+**Data:** 79,330 rows; deterministic 8,000-row analysis sample (10.1%); 28 features  
+**Deduplicated sensitivity run:** 2026-12-02 23:11 UTC (HEAD `1dff925`), 53,428 unique rows
 
 ---
 
@@ -20,8 +21,15 @@ promoted partition**: composite 0.994, silhouette 0.911, Calinski-Harabasz
 40,059, Davies-Bouldin 0.406, bootstrap ARI 0.988 ± 0.006.
 
 The partition is dominated by one mainstream-booking cluster (96.6%) with four
-small tail clusters. This dominance is a property of the data, not of the ranking
-rule — see [Cluster balance](#cluster-balance-is-inherent-to-the-data).
+small tail clusters. This dominance is mostly a property of the data, amplified
+by exact duplicate rows: after deduplication the main cluster still holds 90.1%
+at k = 5 — see [Cluster balance](#cluster-balance-is-mostly-inherent-amplified-by-duplicates).
+
+A deduplicated sensitivity run (53,428 unique rows, same seed/sample/budget) is
+included below. Removing duplicates lowers the dominant share but changes the
+winner: HDBSCAN takes rank 1 there by labelling 19% of rows as noise, which the
+current composite does not penalise — see
+[Deduplicated sensitivity run](#deduplicated-sensitivity-run).
 
 ---
 
@@ -135,22 +143,96 @@ Reading the table conservatively:
 These descriptions are feature summaries only. No cancellation or revenue
 outcome is used to form or interpret the clusters.
 
-### Cluster balance is inherent to the data
+### Cluster balance is mostly inherent, amplified by duplicates
 
-Checked directly on the same sample and embedding:
+Measured on the raw-file sample and on the deduplicated sample, same embedding
+and seeds:
 
-| k | Largest cluster share | Remaining shares |
+| k | Raw: largest share | Dedup: largest share | Dedup: full distribution |
+| --- | --- | --- | --- |
+| 3 | 96.9% | 94.1% | 94.1 / 4.0 / 1.9 |
+| 5 | 96.6% | 90.1% | 90.1 / 4.9 / 2.5 / 1.9 / 0.6 |
+| 8 | 96.4% | 89.0% | 89.0 / 3.9 / 2.1 / 2.0 / 1.4 / 0.6 / 0.5 / 0.4 |
+
+Every k produces a dominant main cluster on both versions of the data;
+switching the ranking metric to silhouette would promote k=3 and still yield a
+96.9% (raw) / 94.1% (deduplicated) dominant cluster. Duplicate rows inflate the
+raw share by 2.8–7.4 points depending on k, but removing them does not create
+balanced segments: at k = 5 one cluster still holds 90.1%. The honest claim is
+"one mainstream profile plus small behaviourally distinct tails", not "five
+balanced customer segments".
+
+## Deduplicated sensitivity run
+
+32.65% of the rows are exact duplicates (25,902 of 79,330) and they densify the
+mainstream cluster. The pipeline was re-run on `data/processed/H2_dedup.csv`
+(53,428 unique rows) with the same seed, sample size (8,000; 15.0% of the pool),
+trial budget and ranking rule, in an isolated MLflow store so the primary run
+was untouched. The only change is duplicate removal.
+
+| | Raw file | Deduplicated |
 | --- | --- | --- |
-| 3 | 96.9% | 2.7%, 0.4% |
-| 5 | 96.6% | 2.3%, 0.7%, 0.3%, 0.1% |
-| 8 | 96.4% | 1.7%, 0.9%, 0.4%, 0.2%, 0.2%, 0.1%, 0.1% |
+| Rows available | 79,330 | 53,428 |
+| Analysis sample | 8,000 (10.1%) | 8,000 (15.0%) |
+| PCA explained variance | 98.6% | 99.8% |
+| Promoted model | KMeans_k5 | HDBSCAN |
+| Champion composite | 0.9939 | 0.8171 |
+| Champion silhouette | 0.9114 | 0.5754 |
+| Champion noise share | 0% | 19.0% |
 
-Every k produces a ~96–97% main cluster; switching the ranking metric to
-silhouette would promote k=3 and still yield a 96.9% dominant cluster. The
-dominance therefore reflects the data (a large mainstream booking population
-plus thin, distinctive tails), not a quirk of the composite score. The honest
-claim is "one mainstream profile plus four small behaviourally distinct tails",
-not "five balanced customer segments".
+Composite values are min-max normalised inside each run set, so 0.9939 and
+0.8171 are not on one scale; compare ranks and component metrics instead.
+
+### Ranking comparison
+
+| Model | Raw rank (composite) | Dedup rank (composite) | Dedup silhouette | Dedup CH | Dedup DB | Dedup ARI | Dedup noise |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| KMeans_k5 | 1 (0.9939) | 5 (0.6349) | 0.8477 | 10,774 | 0.432 | 0.984 | 0% |
+| Agglomerative_ward_k5 | 2 (0.9603) | 6 (0.6244) | 0.8393 | 9,776 | 0.424 | 0.946 | 0% |
+| KMeans_k8 | 3 (0.9601) | 2 (0.6762) | 0.8567 | 16,984 | 0.455 | 0.983 | 0% |
+| KMeans_k3 (= tuned KMeans) | 4 (0.8694) | 3 (0.6438) | 0.8850 | 9,034 | 0.467 | 0.991 | 0% |
+| Agglomerative_ward_k3 | 6 (0.8396) | 7 (0.6169) | 0.8657 | 7,697 | 0.582 | 0.911 | 0% |
+| GaussianMixture_k3 | 7 (0.4918) | 9 (0.4486) | 0.7453 | 2,507 | 1.597 | 0.556 | 0% |
+| GaussianMixture (tuned) | 8 (0.4015) | 10 (0.3464) | 0.6125 | 1,386 | 1.869 | 0.490 | 0% |
+| HDBSCAN | 9 (0.3656) | **1 (0.8171)** | 0.5754 | 66,536 | 0.371 | 0.722 | 19.0% |
+| GaussianMixture_k5 | 10 (0.1666) | 12 (0.0633) | 0.3084 | 405 | 3.389 | 0.255 | 0% |
+| DBSCAN | skipped (1 cluster) | 8 (0.5489) | 0.5718 | 22,190 | 0.339 | 0.658 | 26.7% |
+| ConsensusKMeans | 11 (0.0000) | 11 (0.1465) | 0.2000 | 1,393 | 1.246 | — | 0% |
+
+Removing duplicates changes the winner: KMeans_k5 falls from 1st to 5th, while
+KMeans_k8 rises to 2nd and HDBSCAN to 1st. The KMeans family's silhouette drops
+(0.911 → 0.848 at k = 5) because duplicate rows were inflating separation.
+
+### The HDBSCAN promotion is a metric artifact, not a better segmentation
+
+HDBSCAN ranks 1st on deduplicated data because it labels 19.0% of the sample as
+noise and is then scored only on the remaining 81%. Silhouette, CH and
+Davies-Bouldin all ignore noise rows; CH in particular rewards dropping hard
+points (66,536 versus 9,034–16,984 for full-coverage partitions). The composite
+has no coverage or noise penalty, so a density method can raise its score by
+discarding ambiguous bookings. DBSCAN shows the same effect (26.7% noise, CH
+22,190, rank 8). The 6-cluster HDBSCAN partition is therefore not comparable
+with the full-coverage partitions and is not adopted as a deduplicated winner.
+
+Among 0%-noise partitions on deduplicated data the composite order is
+KMeans_k8 (0.6762) > KMeans_k3 (0.6438) > KMeans_k5 (0.6349), all stable
+(ARI ≥ 0.983). KMeans_k8 splits the mainstream cluster into smaller tails
+(89.0% main, seven tails of 0.4–3.9%) rather than producing balanced segments.
+
+### Deduplicated segment structure
+
+For reference, the deduplicated full-coverage KMeans_k5 partition has a 90.1%
+Online TA / no-deposit main cluster (ADR ≈ 112, lead time ≈ 76 days) and four
+tails: Offline TA/TO no-deposit (4.9%, ADR ≈ 92), long-lead Offline TA/TO
+(2.5%, lead ≈ 117 days), Corporate (1.9%, lead ≈ 38 days) and a small
+weekday-heavy Offline TA/TO group (0.6%). The raw partition's non-refundable
+tails (clusters 2 and 4) do not reappear; the deduplicated tails are all
+no-deposit, so that tail structure does not survive duplicate removal.
+
+The generated deduplicated segment table keeps the top 5 groups by size
+(`segment_profiles(top_n=5)`), so HDBSCAN's two smallest clusters (166 and 154
+bookings, 2.1% and 1.9%) are absent from that file; all figures above use the
+complete label vector.
 
 ## Consensus check (negative result)
 
@@ -170,15 +252,25 @@ method needs the co-association construction revisited before it is trusted.
 
 ## Caveats
 
-- **One dominant cluster inflates silhouette.** 96.6% of the sample falls in
-  cluster 0; silhouette ≈ 0.91 mostly measures separation of the small tail
-  groups. See the balance table above.
-- **Duplicates retained.** The H2 file contains 25,902 exact duplicate rows
-  ([MEMORY.md](../../MEMORY.md)); they densify cluster 0. Deduplicated
-  re-clustering was not run, so cluster sizes reflect the raw file.
-- **10% subsample.** Quadratic methods (Ward, HDBSCAN, consensus) are not
-  practical on 79k rows; results come from a deterministic 8,000-row sample and
-  are not expanded to the full dataset.
+- **One dominant cluster inflates silhouette.** 96.6% of the raw sample (90.1%
+  deduplicated) falls in one cluster; silhouette ≈ 0.91 mostly measures
+  separation of the small tail groups. See the balance table above.
+- **Duplicates in the primary run.** The H2 file contains 25,902 exact duplicate
+  rows (32.65%); the primary run keeps them, which densifies cluster 0. The
+  [deduplicated sensitivity run](#deduplicated-sensitivity-run) removes them
+  (53,428 unique rows) and is reported separately.
+- **No noise penalty in the composite.** Silhouette/CH/DB are computed on
+  labelled rows only, so partitions that discard points as noise (HDBSCAN,
+  DBSCAN) are scored on an easier subset. This is why HDBSCAN wins the
+  deduplicated run with 19% noise while every full-coverage partition scores
+  lower; add a coverage term before trusting a density winner.
+- **Top-5 profile truncation.** `segment_profiles` keeps the five largest
+  groups, so the deduplicated HDBSCAN segment file omits two clusters (166 and
+  154 bookings).
+- **8,000-row subsample.** Quadratic methods (Ward, HDBSCAN, consensus) are not
+  practical on the full data; results come from a deterministic 8,000-row sample
+  (10.1% of the raw file, 15.0% of the deduplicated file) and are not expanded to
+  the full dataset.
 - **No ground truth.** Internal validity and bootstrap ARI are the only
   evidence; there is no business-outcome validation.
 - **DBSCAN/HDBSCAN fail here.** DBSCAN yields one cluster; HDBSCAN marks 89% of
@@ -193,7 +285,15 @@ method needs the co-association construction revisited before it is trusted.
 ## Reproduce
 
 ```bash
+# Primary run (raw file, duplicates retained)
 python main.py run --task clustering --n-trials 6 --timeout 120
+
+# Deduplicated sensitivity run (isolated store and outputs)
+python -c "from hotel_booking.data.load import load_dataset; load_dataset('data/raw/H2.csv').drop_duplicates().to_csv('data/processed/H2_dedup.csv', index=False)"
+python main.py run --task clustering --data data/processed/H2_dedup.csv \
+  --uri sqlite:///artifacts/dedup_metrics.db --artifact-root artifacts/dedup \
+  --output-dir outputs/dedup --report-dir outputs/dedup/reports \
+  --n-trials 6 --timeout 120
 ```
 
 The default budget (`--n-trials 20 --timeout 900`) explores the same search
@@ -208,3 +308,5 @@ unchanged.
 - `outputs/clustering_all_runs.csv` — raw run table (includes `composite`)
 - `outputs/clustering_composite_scores.csv` — composite ranking used for promotion
 - `outputs/clustering_segment_profiles.csv` — segment table as CSV
+- `data/processed/H2_dedup.csv` — deduplicated input, 53,428 unique rows (generated, ignored)
+- `outputs/dedup/` — deduplicated run: leaderboard, summary, segments and composite scores (generated, ignored)
