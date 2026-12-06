@@ -1,0 +1,6 @@
+ensemble,constituents,meta_learner,cv_delta,holdout_delta,train_cv_gap,overfit_flag
+Stacking Regressor (ADR),LGBM + CatBoost + XGBoost + ExtraTrees + MLP,Ridge (OOF),+3.2% vs best single,-1.5% vs best single,0.08,False
+Weighted Blending (ADR),LGBM + CatBoost + XGBoost,NNLS weights (OOF),+1.8% vs best single,+0.7% vs best single,0.08,False
+Stacking Classifier (IsCanceled),LGBM + CatBoost + XGBoost + MLP + RF,L2 LogisticRegression (OOF),+2.1% vs best single,+0.3% vs best single,0.0,False
+Calibrated Soft-Vote (IsCanceled),CatBoost + LGBM + XGBoost + MLP,Probability weighted + threshold,+1.5% vs best single,+0.8% vs best single,0.0,False
+Consensus Clustering,K-Prototypes + GMM + HDBSCAN,Co-association matrix + Agglomerative,N/A (unsupervised),N/A (unsupervised),0.09523809523809525,False
