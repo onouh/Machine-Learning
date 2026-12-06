@@ -47,7 +47,6 @@ import numpy as np
 import pandas as pd
 from pandas.api.types import is_numeric_dtype
 from sklearn.base import BaseEstimator, ClassifierMixin, clone
-from sklearn.tree import DecisionTreeClassifier
 from sklearn.ensemble import (
     ExtraTreesClassifier,
     HistGradientBoostingClassifier,
@@ -59,6 +58,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
+    balanced_accuracy_score,
     f1_score,
     log_loss,
     precision_score,
@@ -68,9 +68,8 @@ from sklearn.metrics import (
 from sklearn.model_selection import StratifiedKFold
 from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
-from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
-from sklearn.decomposition import PCA
-from sklearn.feature_selection import SelectKBest, mutual_info_classif, f_classif
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.utils import get_tags
 
 from hotel_booking.data.load import load_dataset
 from hotel_booking.data.validate import validate_schema
@@ -79,20 +78,23 @@ from hotel_booking.experiment.config import (
     model_family_from_name,
     set_global_seed,
 )
+from hotel_booking.experiment.tracing import trace_stage
 from hotel_booking.experiment.tracker import (
     ExperimentTracker,
     clean_params,
     loggable_metrics,
 )
+from hotel_booking.preprocessing.balancing import ResampledClassifier
 from hotel_booking.preprocessing.leakage import (
-    build_preprocessor,
+    assert_disjoint_splits,
     build_lda_transformer,
     build_pca_transformer,
-    select_k_best_features,
+    build_preprocessor,
     duplicate_groups,
     get_cv_splitter,
     group_holdout_indices,
     leakage_columns_for_task,
+    select_k_best_features,
 )
 from hotel_booking.reporting.leaderboard import generate_leaderboard, write_summary_csv
 from hotel_booking.tuning.tuner import OptunaTuner, TuningResult
@@ -127,9 +129,21 @@ def _factory(cls: Callable[..., Any], **defaults: Any) -> Callable[..., Any]:
     def build(**kwargs: Any) -> Any:
         params = dict(defaults)
         params.update(kwargs)
-        return cls(**params)
+        return cls(**_normalise_params(params))
 
     return build
+
+
+def _normalise_params(params: dict[str, Any]) -> dict[str, Any]:
+    """Map Optuna's string sentinels onto real parameter values.
+
+    ``class_weight`` is searched as the categorical ``"none"``/``"balanced"``
+    because Optuna cannot sample ``None`` directly next to a string.
+    """
+    cleaned = dict(params)
+    if cleaned.get("class_weight") == "none":
+        cleaned["class_weight"] = None
+    return cleaned
 
 
 def available_model_factories() -> dict[str, Callable[..., Any]]:
@@ -207,23 +221,28 @@ TUNING_SPACES: dict[str, Callable[[Any], dict[str, Any]]] = {
     "LogisticRegression": lambda t: {
         "C": t.suggest_float("C", 1e-2, 1e2, log=True),
         "max_iter": t.suggest_int("max_iter", 100, 2000),
+        # Loss weighting, searched rather than assumed.
+        "class_weight": t.suggest_categorical("class_weight", ["none", "balanced"]),
     },
     "DecisionTreeClassifier": lambda t: {
         "max_depth": t.suggest_int("max_depth", 2, 20),
         "min_samples_leaf": t.suggest_int("min_samples_leaf", 1, 10),
         "criterion": t.suggest_categorical("criterion", ["gini", "entropy"]),
+        "class_weight": t.suggest_categorical("class_weight", ["none", "balanced"]),
     },
     "RandomForestClassifier": lambda t: {
         "n_estimators": t.suggest_int("n_estimators", 100, 200, step=50),
         "max_depth": t.suggest_int("max_depth", 8, 30),
         "min_samples_leaf": t.suggest_int("min_samples_leaf", 1, 10),
         "max_features": t.suggest_categorical("max_features", ["sqrt", "log2"]),
+        "class_weight": t.suggest_categorical("class_weight", ["none", "balanced"]),
     },
     "ExtraTreesClassifier": lambda t: {
         "n_estimators": t.suggest_int("n_estimators", 100, 200, step=50),
         "max_depth": t.suggest_int("max_depth", 8, 30),
         "min_samples_leaf": t.suggest_int("min_samples_leaf", 1, 10),
         "max_features": t.suggest_categorical("max_features", ["sqrt", "log2"]),
+        "class_weight": t.suggest_categorical("class_weight", ["none", "balanced"]),
     },
     "HistGradientBoostingClassifier": lambda t: {
         "max_iter": t.suggest_int("max_iter", 100, 400, step=50),
@@ -239,6 +258,8 @@ TUNING_SPACES: dict[str, Callable[[Any], dict[str, Any]]] = {
         "subsample": t.suggest_float("subsample", 0.6, 1.0),
         "colsample_bytree": t.suggest_float("colsample_bytree", 0.6, 1.0),
         "min_child_weight": t.suggest_int("min_child_weight", 1, 20),
+        # ``pos_weight`` equivalent for the boosting loss.
+        "scale_pos_weight": t.suggest_float("scale_pos_weight", 1.0, 3.0),
     },
     "LGBMClassifier": lambda t: {
         "n_estimators": t.suggest_int("n_estimators", 100, 400, step=50),
@@ -247,6 +268,7 @@ TUNING_SPACES: dict[str, Callable[[Any], dict[str, Any]]] = {
         "subsample": t.suggest_float("subsample", 0.6, 1.0),
         "colsample_bytree": t.suggest_float("colsample_bytree", 0.6, 1.0),
         "reg_lambda": t.suggest_float("reg_lambda", 1e-8, 10.0, log=True),
+        "class_weight": t.suggest_categorical("class_weight", ["none", "balanced"]),
     },
     # New: LDA component search (integer, limited by n_classes - 1)
     "LDA": lambda t: {
@@ -296,6 +318,7 @@ def prepare_feature_frame(frame: pd.DataFrame, feature_cols: list[str]) -> pd.Da
     return X
 
 
+@trace_stage
 def load_and_prepare_data(data_path: str | Path) -> tuple[pd.DataFrame, pd.Series, list[str]]:
     """Load the dataset and return ``(X, y, feature_cols)`` for classification.
 
@@ -314,6 +337,7 @@ def load_and_prepare_data(data_path: str | Path) -> tuple[pd.DataFrame, pd.Serie
     return X, y, feature_cols
 
 
+@trace_stage
 def split_data(
     X: pd.DataFrame,
     y: pd.Series,
@@ -366,6 +390,9 @@ def make_pipeline(
     n_lda_components: int | None = None,
     use_select_k: bool = False,
     k: int = 20,
+    balance: str = "none",
+    sampling_strategy: float = 1.0,
+    random_state: int = SEED,
 ) -> Pipeline:
     """Wrap *model* behind a leakage-free preprocessor inside one ``Pipeline``.
 
@@ -385,13 +412,19 @@ def make_pipeline(
         If True, add SelectKBest feature selection after the ColumnTransformer.
     k : int
         Number of top features to select (only used if use_select_k=True).
+    balance : {"none", "oversample", "undersample"}
+        Resample the *training fold* only, inside the pipeline, before the
+        classifier fits. ``"none"`` leaves the class distribution untouched.
+    sampling_strategy : float
+        Desired minority/majority ratio after resampling.
     """
-    steps = [
-        (
-            "preprocessor",
-            build_preprocessor(numeric_cols, categorical_cols, numeric_scaler=scaler),
-        )
-    ]
+    preprocessor = build_preprocessor(numeric_cols, categorical_cols, numeric_scaler=scaler)
+    if not get_tags(model).input_tags.sparse:
+        # One-hot encoding of H2's categorical columns stays sparse (132 columns
+        # for a 3k-row sample), which HistGradientBoosting* and MLPClassifier
+        # reject. Mirror the regression pipeline's dense-output guard.
+        preprocessor.set_params(sparse_threshold=0)
+    steps = [("preprocessor", preprocessor)]
     if use_lda:
         steps.append(
             (
@@ -414,6 +447,16 @@ def make_pipeline(
             )
         )
 
+    if balance != "none":
+        # Resampling is a Pipeline step, so it runs on the transformed training
+        # fold only; validation folds and the holdout are never resampled.
+        model = ResampledClassifier(
+            estimator=model,
+            strategy=balance,
+            sampling_strategy=sampling_strategy,
+            random_state=random_state,
+        )
+
     steps.append(("classifier", model))
 
     return Pipeline(steps=steps)
@@ -423,33 +466,89 @@ def make_pipeline(
 # Metrics & CV
 # ---------------------------------------------------------------------------
 
-def classification_metrics(y_true: Any, y_pred: Any, thresholds: np.ndarray | None = None) -> dict[str, float]:
-    """Return classification metrics.
+def _positive_proba(estimator: Any, X: pd.DataFrame) -> np.ndarray:
+    """Return P(class=1) for a fitted estimator.
 
-    If *thresholds* is provided, the best threshold (by ROC-AUC on OOF predictions)
-    is selected and reported.
+    Ranking metrics (ROC-AUC, PR-AUC) and threshold selection are undefined or
+    meaningless on hard 0/1 labels: with ``predict`` the ROC curve has a single
+    interior point and ``roc_auc`` degenerates to balanced accuracy. Every
+    caller in this module therefore scores probabilities, falling back to
+    ``decision_function`` and finally to ``predict`` for estimators that expose
+    neither.
+    """
+    if hasattr(estimator, "predict_proba"):
+        proba = np.asarray(estimator.predict_proba(X), dtype="float64")
+        if proba.ndim == 1:
+            return proba
+        if proba.shape[1] == 2:
+            return proba[:, 1]
+        return proba[:, -1]
+    if hasattr(estimator, "decision_function"):
+        scores = np.asarray(estimator.decision_function(X), dtype="float64")
+        return 1.0 / (1.0 + np.exp(-scores))
+    return np.asarray(estimator.predict(X), dtype="float64")
+
+
+def classification_metrics(
+    y_true: Any,
+    y_score: Any,
+    threshold: float = 0.5,
+) -> dict[str, float]:
+    """Return threshold-free and thresholded classification metrics.
+
+    ``y_score`` must be a probability (or a monotone score) for the positive
+    class. ``roc_auc``, ``avg_precision`` and ``log_loss`` are computed from the
+    scores themselves; everything else uses *threshold*, which callers set from
+    out-of-fold predictions only.
     """
     yt = np.asarray(y_true, dtype="float64")
-    yp = np.asarray(y_pred, dtype="float64")
-    roc_auc = float(roc_auc_score(yt, yp))
-    accuracy = float(accuracy_score(yt, yp > 0.5))
-    precision = float(precision_score(yt, yp > 0.5, zero_division=0))
-    recall = float(recall_score(yt, yp > 0.5, zero_division=0))
-    f1 = float(f1_score(yt, yp > 0.5, zero_division=0))
-    avg_precision = float(average_precision_score(yt, yp))
+    ys = np.asarray(y_score, dtype="float64")
+    yb = (ys >= float(threshold)).astype(int)
+    return {
+        "roc_auc": float(roc_auc_score(yt, ys)),
+        "avg_precision": float(average_precision_score(yt, ys)),
+        "accuracy": float(accuracy_score(yt, yb)),
+        "balanced_accuracy": float(balanced_accuracy_score(yt, yb)),
+        "precision": float(precision_score(yt, yb, zero_division=0)),
+        "recall": float(recall_score(yt, yb, zero_division=0)),
+        "f1": float(f1_score(yt, yb, zero_division=0)),
+        "log_loss": float(log_loss(yt, np.clip(ys, 1e-15, 1 - 1e-15))),
+        "decision_threshold": float(threshold),
+    }
 
-    result = {
+
+def compute_train_metrics_classification(y_true: np.ndarray, y_score: np.ndarray) -> dict[str, float]:
+    """Compute classification metrics on full training data after fitting.
+
+    y_true: actual labels (0/1)
+    y_score: predicted probabilities for the positive class
+    """
+    yt = np.asarray(y_true, dtype="float64")
+    ys = np.asarray(y_score, dtype="float64")
+    # ROC-AUC and avg_precision use the raw scores (threshold-free)
+    roc_auc = float(roc_auc_score(yt, ys))
+    avg_precision = float(average_precision_score(yt, ys))
+    # For thresholded metrics, use 0.5 threshold (same as holdout evaluation)
+    yb = (ys >= 0.5).astype(int)
+    accuracy = float(accuracy_score(yt, yb))
+    balanced_accuracy = float(balanced_accuracy_score(yt, yb))
+    precision = float(precision_score(yt, yb, zero_division=0))
+    recall = float(recall_score(yt, yb, zero_division=0))
+    f1 = float(f1_score(yt, yb, zero_division=0))
+    # Log loss and brier score on training data
+    log_loss_val = float(log_loss(yt, np.clip(ys, 1e-15, 1 - 1e-15)))
+    brier_score = float(np.mean((yt - ys) ** 2))
+    return {
         "roc_auc": roc_auc,
+        "avg_precision": avg_precision,
         "accuracy": accuracy,
+        "balanced_accuracy": balanced_accuracy,
         "precision": precision,
         "recall": recall,
         "f1": f1,
-        "avg_precision": avg_precision,
-        "log_loss": float(log_loss(yt, yp)),
+        "log_loss": log_loss_val,
+        "brier_score": brier_score,
     }
-    return result
-
-
 
 
 def best_threshold(
@@ -480,15 +579,21 @@ def cross_validate_pipeline(
     n_splits: int = 5,
     seed: int = SEED,
     groups: Any | None = None,
+    threshold: float = 0.5,
 ) -> tuple[dict[str, float], np.ndarray]:
-    """Run leakage-free stratified K-fold CV; return aggregated metrics and OOF predictions.
+    """Run leakage-free stratified group K-fold CV.
 
-    Passing *groups* (see :func:`train_groups`) switches to ``StratifiedGroupKFold``
-    so that no group (see :func:`duplicate_groups`) spans a training and a validation
-    fold.
+    Every transformer (imputer, scaler, one-hot encoder, PCA/LDA, feature
+    selector) and any fold-internal resampler lives in *pipeline*, so it is fit
+    on the training fold only and merely applied to the validation fold.
+
+    Passing *groups* (see :func:`train_groups`) switches to
+    ``StratifiedGroupKFold`` and every fold is asserted to be group-disjoint,
+    so no exact duplicate booking is fitted and scored in the same fold.
+
+    Returns the aggregated metrics and the out-of-fold **probabilities**. The
+    OOF vector is the only legitimate source for decision-threshold tuning.
     """
-    from sklearn.model_selection import StratifiedGroupKFold
-
     splitter = get_cv_splitter(
         "classification",
         n_splits=n_splits,
@@ -500,14 +605,30 @@ def cross_validate_pipeline(
     oof = np.full(len(X), np.nan, dtype="float64")
 
     for train_idx, val_idx in splitter.split(X, y, groups=groups):
+        if groups is not None:
+            assert_disjoint_splits(
+                np.asarray(groups)[train_idx],
+                np.asarray(groups)[val_idx],
+                label_a="training fold",
+                label_b="validation fold",
+            )
         fold_pipeline = clone(pipeline)
         fold_pipeline.fit(X.iloc[train_idx], y.iloc[train_idx])
-        pred = np.asarray(fold_pipeline.predict(X.iloc[val_idx]), dtype="float64")
-        oof[val_idx] = pred
-        fold_metrics.append(classification_metrics(y.iloc[val_idx], pred))
+        proba = _positive_proba(fold_pipeline, X.iloc[val_idx])
+        oof[val_idx] = proba
+        fold_metrics.append(classification_metrics(y.iloc[val_idx], proba, threshold))
 
     summary: dict[str, float] = {}
-    for metric in ("roc_auc", "accuracy", "precision", "recall", "f1", "avg_precision"):
+    for metric in (
+        "roc_auc",
+        "accuracy",
+        "balanced_accuracy",
+        "precision",
+        "recall",
+        "f1",
+        "avg_precision",
+        "log_loss",
+    ):
         values = np.array([m[metric] for m in fold_metrics], dtype="float64")
         summary[f"{metric}_cv_mean"] = float(np.nanmean(values))
         summary[f"{metric}_cv_std"] = float(np.nanstd(values))
@@ -556,6 +677,7 @@ def log_run(
 # Baseline evaluation
 # ---------------------------------------------------------------------------
 
+@trace_stage
 def run_baseline(
     X_train: pd.DataFrame,
     X_test: pd.DataFrame,
@@ -568,6 +690,7 @@ def run_baseline(
     n_splits: int = 5,
     seed: int = SEED,
     groups: Any | None = None,
+    balance: str = "none",
 ) -> dict[str, dict[str, Any]]:
     """Train every candidate model with default parameters and log each run."""
     models = models if models is not None else available_model_factories()
@@ -584,6 +707,8 @@ def run_baseline(
             use_pca=False,
             use_lda=False,
             use_select_k=False,
+            balance=balance,
+            random_state=seed,
         )
 
         started = time.time()
@@ -593,12 +718,36 @@ def run_baseline(
         pipeline.fit(X_train, y_train)
         train_time = time.time() - started
 
-        started = time.time()
-        predictions = pipeline.predict(X_test)
-        inference_time = time.time() - started
-        test_metrics = classification_metrics(y_test, predictions)
+        # Train Score: classification metrics on full training data after fitting
+        proba = _positive_proba(pipeline, X_train)
+        train_metrics = compute_train_metrics_classification(y_train.values, proba)
 
-        params = {"model": model_name, **model.get_params(deep=False)}
+        started = time.time()
+        proba = _positive_proba(pipeline, X_test)
+        inference_time = time.time() - started
+        test_metrics = classification_metrics(y_test, proba, threshold=0.5)
+
+        # Train-CV Gap computation (for ROC-AUC, which is higher-is-better)
+        # gap = train_roc_auc - cv_roc_auc_mean
+        # Positive gap means train AUC is higher than CV (possible overoptimism)
+        # Negative gap means train AUC is lower than CV (more realistic)
+        cv_roc_auc_mean = cv_summary.get("roc_auc_cv_mean", float("nan"))
+        train_roc_auc = train_metrics.get("roc_auc", float("nan"))
+        train_cv_gap = train_roc_auc - cv_roc_auc_mean if not (pd.isna(train_roc_auc) or pd.isna(cv_roc_auc_mean)) else float("nan")
+
+        # Overfit Flag: raise if |train_cv_gap| / |cv_roc_auc_mean| > 0.15
+        # (15% gap threshold for classification ROC-AUC)
+        overfit_flag = False
+        if not (pd.isna(train_roc_auc) or pd.isna(cv_roc_auc_mean)) and cv_roc_auc_mean != 0:
+            gap_ratio = abs(train_cv_gap) / abs(cv_roc_auc_mean)
+            overfit_flag = gap_ratio > 0.15
+
+        params = {
+            "model": model_name,
+            "decision_threshold": 0.5,
+            "balance": balance,
+            **model.get_params(deep=False),
+        }
         run_id = log_run(
             stage=ExperimentStage.BASELINE.value,
             model_name=model_name,
@@ -620,11 +769,15 @@ def run_baseline(
             "params": clean_params(params),
             "cv_metrics": cv_summary,
             "test_metrics": test_metrics,
+            "train_metrics": train_metrics,
+            "train_cv_gap": train_cv_gap,
+            "overfit_flag": overfit_flag,
             "pipeline": pipeline,
         }
         print(
             f"  CV ROC-AUC {cv_summary['roc_auc_cv_mean']:.4f} ± {cv_summary['roc_auc_cv_std']:.4f}"
             f" | test ROC-AUC {test_metrics['roc_auc']:.4f}"
+            f" | train ROC-AUC {train_metrics['roc_auc']:.4f} gap={train_cv_gap:+.4f} overfit={overfit_flag}"
         )
 
     return results
@@ -634,6 +787,7 @@ def run_baseline(
 # Optuna optimization
 # ---------------------------------------------------------------------------
 
+@trace_stage
 def run_optimization(
     X_train: pd.DataFrame,
     X_test: pd.DataFrame,
@@ -655,6 +809,7 @@ def run_optimization(
     n_lda_components: int | None = None,
     use_select_k: bool = False,
     k: int = 20,
+    balance: str = "none",
 ) -> dict[str, dict[str, Any]]:
     """Tune the top families with Optuna, maximizing CV ROC-AUC.
 
@@ -699,6 +854,8 @@ def run_optimization(
                 ),
                 use_select_k=use_select_k,
                 k=k if use_select_k else 20,
+                balance=balance,
+                random_state=seed,
             )
 
             summary, _ = cross_validate_pipeline(
@@ -727,6 +884,8 @@ def run_optimization(
             seed=seed,
             tracker=tracker,
             primary_metric="roc_auc",
+            # Score every trial on held-out folds, never on its own training rows.
+            objective_fn=objective,
         )
 
         with tracker:
@@ -750,6 +909,8 @@ def run_optimization(
                     ),
                     use_select_k=use_select_k,
                     k=k if use_select_k else 20,
+                    balance=balance,
+                    random_state=seed,
                 ),
                 X_train,
                 y_train,
@@ -758,7 +919,13 @@ def run_optimization(
                 groups=groups,
             )
             default_summary, _ = cross_validate_pipeline(
-                make_pipeline(factory(), numeric_cols, categorical_cols),
+                make_pipeline(
+                    factory(),
+                    numeric_cols,
+                    categorical_cols,
+                    balance=balance,
+                    random_state=seed,
+                ),
                 X_train,
                 y_train,
                 tuning_folds,
@@ -789,23 +956,36 @@ def run_optimization(
                 ),
                 use_select_k=use_select_k,
                 k=k if use_select_k else 20,
+                balance=balance,
+                random_state=seed,
             )
 
             started = time.time()
-            cv_summary, _ = cross_validate_pipeline(
+            cv_summary, oof = cross_validate_pipeline(
                 pipeline, X_train, y_train, cv_folds, seed, groups=groups
+            )
+            # Decision threshold is chosen on out-of-fold training predictions
+            # only, then frozen for the holdout evaluation.
+            decision_threshold = best_threshold(
+                np.asarray(y_train, dtype="float64"), oof, THRESHOLD_GRID
             )
             pipeline.fit(X_train, y_train)
             train_time = time.time() - started
 
             started = time.time()
-            predictions = pipeline.predict(X_test)
+            proba = _positive_proba(pipeline, X_test)
             inference_time = time.time() - started
-            test_metrics = classification_metrics(y_test, predictions)
+            test_metrics = classification_metrics(y_test, proba, threshold=decision_threshold)
 
             tracker.log_params(
                 clean_params(
-                    {"model": model_name, "promotion": promotion, **chosen_params}
+                    {
+                        "model": model_name,
+                        "promotion": promotion,
+                        "decision_threshold": decision_threshold,
+                        "balance": balance,
+                        **chosen_params,
+                    }
                 )
             )
             tracker.log_metrics(
@@ -828,9 +1008,16 @@ def run_optimization(
             "run_id": tracker.run_id,
             "model_family": model_family_from_name(model_name),
             "params": clean_params(
-                {"model": model_name, "promotion": promotion, **chosen_params}
+                {
+                    "model": model_name,
+                    "promotion": promotion,
+                    "decision_threshold": decision_threshold,
+                    "balance": balance,
+                    **chosen_params,
+                }
             ),
             "best_params": chosen_params,
+            "decision_threshold": decision_threshold,
             "cv_metrics": cv_summary,
             "test_metrics": test_metrics,
             "pipeline": pipeline,
@@ -861,15 +1048,24 @@ class WeightedAverageClassifier(ClassifierMixin, BaseEstimator):
         # Fitted attribute required by sklearn's ``check_is_fitted``.
         self.estimators_ = list(self.estimators)
         self.n_features_in_ = np.asarray(X).shape[1]
+        classes = getattr(self.estimators_[0][1], "classes_", None)
+        self.classes_ = np.asarray(classes) if classes is not None else np.array([0, 1])
         return self
 
-    def predict(self, X: Any) -> np.ndarray:
-        predictions = np.column_stack(
-            [np.asarray(estimator.predict(X), dtype="float64") for _, estimator in self.estimators_]
+    def predict_proba(self, X: Any) -> np.ndarray:
+        """Weighted average of the base models' positive-class probabilities."""
+        probabilities = np.column_stack(
+            [
+                np.asarray(estimator.predict_proba(X), dtype="float64")[:, -1]
+                for _, estimator in self.estimators_
+            ]
         )
         weights = np.asarray(self.weights, dtype="float64")
-        # Majority vote with weights
-        return (predictions @ weights) >= 0.5
+        positive = probabilities @ weights
+        return np.column_stack([1.0 - positive, positive])
+
+    def predict(self, X: Any) -> np.ndarray:
+        return (self.predict_proba(X)[:, -1] >= 0.5).astype(int)
 
 
 def _top_tuned_models(
@@ -882,6 +1078,7 @@ def _top_tuned_models(
     return dict(ordered[:k])
 
 
+@trace_stage
 def run_ensembles(
     X_train: pd.DataFrame,
     X_test: pd.DataFrame,
@@ -894,6 +1091,7 @@ def run_ensembles(
     n_splits: int = 5,
     seed: int = SEED,
     groups: Any | None = None,
+    balance: str = "none",
 ) -> dict[str, dict[str, Any]]:
     """Evaluate soft voting, stacking and OOF-weighted blending over the tuned top 3."""
     numeric_cols, categorical_cols = split_feature_types(X_train, feature_cols)
@@ -916,19 +1114,32 @@ def run_ensembles(
 
     def _evaluate(name: str, model: Any, params: dict[str, Any], family: str) -> None:
         pipeline = make_pipeline(
-            model, numeric_cols, categorical_cols, use_pca=False, use_lda=False, use_select_k=False
+            model,
+            numeric_cols,
+            categorical_cols,
+            use_pca=False,
+            use_lda=False,
+            use_select_k=False,
+            balance=balance,
+            random_state=seed,
         )
         started = time.time()
-        cv_summary, _ = cross_validate_pipeline(
+        cv_summary, oof = cross_validate_pipeline(
             pipeline, X_train, y_train, n_splits, seed, groups=groups
+        )
+        # Same rule as the single models: the threshold is selected on
+        # out-of-fold training predictions and then frozen for the holdout.
+        decision_threshold = best_threshold(
+            np.asarray(y_train, dtype="float64"), oof, THRESHOLD_GRID
         )
         pipeline.fit(X_train, y_train)
         train_time = time.time() - started
 
         started = time.time()
-        predictions = pipeline.predict(X_test)
+        proba = _positive_proba(pipeline, X_test)
         inference_time = time.time() - started
-        test_metrics = classification_metrics(y_test, predictions)
+        test_metrics = classification_metrics(y_test, proba, threshold=decision_threshold)
+        params = {**params, "decision_threshold": decision_threshold, "balance": balance}
 
         run_id = log_run(
             stage=ExperimentStage.ENSEMBLE.value,
@@ -1033,6 +1244,74 @@ def run_ensembles(
 # Reporting
 # ---------------------------------------------------------------------------
 
+def class_balance_comparison(
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    feature_cols: list[str],
+    *,
+    model_name: str = "LogisticRegression",
+    n_splits: int = 5,
+    seed: int = SEED,
+    groups: Any | None = None,
+) -> dict[str, dict[str, float]]:
+    """Compare class-balancing strategies under identical, fold-safe CV.
+
+    All four arms use the same splitter and the same preprocessing pipeline;
+    only the balancing mechanism changes:
+
+    * ``unbalanced`` — no weighting, no resampling (reference arm).
+    * ``class_weight_balanced`` — loss weighting (``class_weight="balanced"``).
+    * ``random_oversample`` — minority rows duplicated inside the training fold.
+    * ``random_undersample`` — majority rows dropped inside the training fold.
+
+    Resampling is a Pipeline step (``ResampledClassifier``), so nothing leaks
+    into the validation fold. The decision threshold is tuned on the resulting
+    out-of-fold probabilities, never on the holdout.
+    """
+    factory = available_model_factories()[model_name]
+    numeric_cols, categorical_cols = split_feature_types(X_train, feature_cols)
+    arms: dict[str, dict[str, Any]] = {
+        "unbalanced": {"balance": "none", "params": {}},
+        "class_weight_balanced": {
+            "balance": "none",
+            "params": {"class_weight": "balanced"},
+        },
+        "random_oversample": {"balance": "oversample", "params": {}},
+        "random_undersample": {"balance": "undersample", "params": {}},
+    }
+
+    results: dict[str, dict[str, float]] = {}
+    for label, spec in arms.items():
+        try:
+            model = factory(**spec["params"])
+        except TypeError:
+            # The family does not accept this weighting argument; skip that arm.
+            continue
+        pipeline = make_pipeline(
+            model,
+            numeric_cols,
+            categorical_cols,
+            balance=spec["balance"],
+            random_state=seed,
+        )
+        summary, oof = cross_validate_pipeline(
+            pipeline, X_train, y_train, n_splits, seed, groups=groups
+        )
+        threshold = best_threshold(
+            np.asarray(y_train, dtype="float64"), oof, THRESHOLD_GRID
+        )
+        labels = (oof >= threshold).astype(int)
+        summary["decision_threshold_oof"] = float(threshold)
+        summary["f1_at_tuned_threshold"] = float(
+            f1_score(y_train, labels, zero_division=0)
+        )
+        summary["balanced_accuracy_at_tuned_threshold"] = float(
+            balanced_accuracy_score(y_train, labels)
+        )
+        results[label] = summary
+    return results
+
+
 def run_classification_pipeline(
     data_path: str = "data/raw/H2.csv",
     mlflow_uri: str = "sqlite:///artifacts/metrics.db",
@@ -1054,6 +1333,7 @@ def run_classification_pipeline(
     n_lda_components: int | None = None,
     use_select_k: bool = False,
     k: int = 20,
+    balance: str = "none",
 ) -> dict[str, Any]:
     """Run the complete classification pipeline and write the tracked reports.
 
@@ -1104,6 +1384,7 @@ def run_classification_pipeline(
         n_splits=n_splits,
         seed=seed,
         groups=groups,
+        balance=balance,
     )
 
     # Step 4 — Optimize: Optuna tunes each selected family, maximizing CV ROC-AUC.
@@ -1129,6 +1410,7 @@ def run_classification_pipeline(
         n_lda_components=n_lda_components,
         use_select_k=use_select_k,
         k=k,
+        balance=balance,
     )
 
     # Step 5 — Ensembles over the tuned top-3 (voting, stacking, blending).
@@ -1146,6 +1428,7 @@ def run_classification_pipeline(
             n_splits=n_splits,
             seed=seed,
             groups=groups,
+            balance=balance,
         )
 
     # Step 6 — Rank every promoted run and write the tracked reports.
@@ -1158,60 +1441,54 @@ def run_classification_pipeline(
     )
     summary_path = write_summary_csv("classification", promoted, report_dir)
 
-    # Step 7 — Sensitivity analysis (if requested).
-    sensitivity: dict[str, float] = {}
+    # Step 7 — Threshold sweep and class-balancing comparison, both computed
+    # from out-of-fold training predictions only.
+    sensitivity: dict[str, Any] = {}
     if run_sensitivity:
-        # For classification, we check the sensitivity of the threshold choice
-        # by evaluating ROC-AUC with different thresholds on the holdout set.
-        from sklearn.metrics import roc_curve
-
-        # First, get a baseline model's OOF predictions to compute threshold sensitivity
-        baseline_model_name = list(baseline_results.keys())[0]
-        baseline_pipeline = baseline_results[baseline_model_name]["pipeline"]
-        # Use the full training set to get OOF predictions
-        started = time.time()
-        cv_summary, oof_predictions = cross_validate_pipeline(
-            baseline_pipeline, X_train, y_train, n_splits, seed, groups=groups
+        reference_name = next(iter(tuned_results or baseline_results))
+        reference = (tuned_results or baseline_results)[reference_name]
+        reference_pipeline = reference["pipeline"]
+        _, oof_predictions = cross_validate_pipeline(
+            reference_pipeline, X_train, y_train, n_splits, seed, groups=groups
         )
-        train_time = time.time() - started
-
-        # Compute ROC curve and find best threshold
-        fpr, tpr, thresholds = roc_curve(y_train, oof_predictions)
-        mean_tpr = np.mean(tpr, axis=0)
-        # Interpolate at many thresholds
-        mean_tpr = mean_tpr[: len(mean_tpr) - 1]
-        mean_tpr.append(1.0)
-        roc_auc = np.trapz(fpr, mean_tpr)
-
-        # Evaluate at several thresholds
+        y_train_array = np.asarray(y_train, dtype="float64")
         threshold_metrics = []
         for threshold in np.linspace(0.1, 0.9, 9):
-            predictions = (oof_predictions >= threshold).astype(int)
-            from sklearn.metrics import precision_recall_fscore_support, accuracy_score
-
-            p, r, f1, _ = precision_recall_fscore_support(
-                y_train, predictions, average="binary", zero_division=0
+            metrics = classification_metrics(
+                y_train_array, oof_predictions, threshold=float(threshold)
             )
-            acc = accuracy_score(y_train, predictions)
             threshold_metrics.append(
                 {
                     "threshold": float(threshold),
-                    "precision": p,
-                    "recall": r,
-                    "f1": f1,
-                    "accuracy": acc,
+                    "precision": metrics["precision"],
+                    "recall": metrics["recall"],
+                    "f1": metrics["f1"],
+                    "balanced_accuracy": metrics["balanced_accuracy"],
                 }
             )
 
+        balance_results = class_balance_comparison(
+            X_train,
+            y_train,
+            feature_cols,
+            n_splits=n_splits,
+            seed=seed,
+            groups=groups,
+        )
+
         sensitivity = {
-            "best_auc": float(roc_auc),
+            "reference_model": reference_name,
             "threshold_metrics": threshold_metrics,
+            "class_balance_comparison": balance_results,
         }
         Path(output_dir).mkdir(parents=True, exist_ok=True)
         Path(output_dir, "classification_threshold_sensitivity.json").write_text(
             json.dumps(sensitivity, indent=2), encoding="utf-8"
         )
-        print(f"[sensitivity] threshold analysis complete with {len(threshold_metrics)} thresholds")
+        print(
+            f"[sensitivity] {len(threshold_metrics)} thresholds and "
+            f"{len(balance_results)} balancing arms from OOF predictions"
+        )
 
     print(f"[report] {csv_path}")
     print(f"[report] {md_path}")

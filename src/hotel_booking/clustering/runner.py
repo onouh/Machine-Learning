@@ -55,6 +55,7 @@ import pandas as pd
 from pandas.api.types import is_numeric_dtype
 from sklearn.cluster import DBSCAN, AgglomerativeClustering, KMeans
 from sklearn.decomposition import PCA
+from sklearn.feature_selection import mutual_info_classif
 from sklearn.metrics import (
     adjusted_rand_score,
     calinski_harabasz_score,
@@ -71,13 +72,17 @@ from hotel_booking.experiment.config import (
     model_family_from_name,
     set_global_seed,
 )
+from hotel_booking.experiment.tracing import trace_stage
 from hotel_booking.experiment.tracker import (
     ExperimentTracker,
     clean_params,
     loggable_metrics,
 )
 from hotel_booking.preprocessing.leakage import (
+    assert_disjoint_splits,
     build_preprocessor,
+    duplicate_groups,
+    group_holdout_indices,
     leakage_columns_for_task,
 )
 from hotel_booking.reporting.leaderboard import (
@@ -106,6 +111,10 @@ SILHOUETTE_SAMPLE = 4000
 PCA_COMPONENTS = 10
 N_BOOTSTRAP = 5
 N_CONSENSUS_RUNS = 10
+# Share of the analysis sample held out to test cluster generalisation.
+CLUSTER_TEST_SIZE = 0.25
+# A partition earns full balance credit once every cluster holds >= this share.
+MIN_CLUSTER_SHARE_FOR_FULL_CREDIT = 0.10
 
 
 # ---------------------------------------------------------------------------
@@ -133,6 +142,7 @@ def _coerce_feature_dtypes(X: pd.DataFrame) -> pd.DataFrame:
     return coerced
 
 
+@trace_stage
 def load_and_prepare_data(
     data_path: str | Path,
     n_rows: int = ANALYSIS_SAMPLE,
@@ -172,19 +182,45 @@ def split_feature_types(
 def make_preprocessor(
     numeric_cols: list[str],
     categorical_cols: list[str],
-    scaler: str = "robust",
+    scaler: str = "quantile",
+    *,
+    clip_quantile: float | None = 0.001,
+    min_frequency: float | None = 0.01,
+    block_balance: bool = True,
 ) -> Pipeline:
-    """Mixed-type preprocessing: impute, scale numerics, one-hot categoricals."""
+    """Mixed-type preprocessing for distance-based clustering.
+
+    Defaults are chosen so no single block hijacks the distance metric:
+
+    * numerics are clipped to training quantiles and mapped to a normal shape
+      (``QuantileTransformer``), so ``LeadTime``'s long tail cannot dominate;
+    * rare one-hot levels are folded into an infrequent bucket
+      (``min_frequency``), so hundreds of country dummies cannot outvote the
+      booking-behaviour columns;
+    * numeric and categorical blocks are rescaled to equal total variance
+      (``block_balance``).
+
+    All three statistics are learned in ``fit``, so the preprocessor is fit on
+    the clustering training split only.
+    """
     return Pipeline(
         steps=[
             (
                 "preprocessor",
-                build_preprocessor(numeric_cols, categorical_cols, numeric_scaler=scaler),
+                build_preprocessor(
+                    numeric_cols,
+                    categorical_cols,
+                    numeric_scaler=scaler,
+                    clip_quantile=clip_quantile,
+                    min_frequency=min_frequency,
+                    block_balance=block_balance,
+                ),
             )
         ]
     )
 
 
+@trace_stage
 def embed(
     X: pd.DataFrame,
     feature_cols: list[str],
@@ -230,6 +266,16 @@ def clustering_metrics(
         "n_clusters": float(labelled.size),
         "noise_share": float(1.0 - finite.mean()),
     }
+    if labelled.size >= 1 and finite.any():
+        assigned_all = labels[finite]
+        shares = np.array(
+            [float(np.mean(assigned_all == label)) for label in labelled], dtype="float64"
+        )
+        out["min_cluster_share"] = float(shares.min())
+        out["max_cluster_share"] = float(shares.max())
+    else:
+        out["min_cluster_share"] = float("nan")
+        out["max_cluster_share"] = float("nan")
     if labelled.size < 2 or finite.sum() < 10:
         out.update(
             {
@@ -252,6 +298,199 @@ def clustering_metrics(
     out["calinski_harabasz"] = float(calinski_harabasz_score(points, assigned))
     out["davies_bouldin"] = float(davies_bouldin_score(points, assigned))
     return out
+
+
+def prepare_embeddings(
+    X: pd.DataFrame,
+    feature_cols: list[str],
+    n_components: int = PCA_COMPONENTS,
+    test_size: float = CLUSTER_TEST_SIZE,
+    seed: int = SEED,
+) -> dict[str, Any]:
+    """Split the analysis sample, then fit preprocessing + PCA on train only.
+
+    The holdout is never used to fit the imputer, scaler, encoder or PCA, so the
+    train-vs-test cluster comparison in Phase 3 is an honest generalisation
+    check rather than an in-sample re-score.
+    """
+    groups = duplicate_groups(X)
+    train_idx, test_idx = group_holdout_indices(
+        groups, test_size=test_size, seed=seed
+    )
+    assert_disjoint_splits(
+        groups[train_idx],
+        groups[test_idx],
+        label_a="clustering train",
+        label_b="clustering holdout",
+    )
+
+    X_train = X.iloc[train_idx]
+    X_test = X.iloc[test_idx]
+    numeric_cols, categorical_cols = split_feature_types(X_train, feature_cols)
+    preprocessor = make_preprocessor(numeric_cols, categorical_cols)
+    train_matrix = np.asarray(preprocessor.fit_transform(X_train), dtype="float64")
+    test_matrix = np.asarray(preprocessor.transform(X_test), dtype="float64")
+
+    n_components = int(min(n_components, train_matrix.shape[0] - 1, train_matrix.shape[1]))
+    pca = PCA(n_components=n_components, random_state=seed)
+    embedding_train = np.asarray(pca.fit_transform(train_matrix), dtype="float64")
+    embedding_test = np.asarray(pca.transform(test_matrix), dtype="float64")
+    explained = {
+        "pca_components": float(n_components),
+        "pca_explained_variance": float(pca.explained_variance_ratio_.sum()),
+    }
+    return {
+        "train": embedding_train,
+        "test": embedding_test,
+        "train_idx": train_idx,
+        "test_idx": test_idx,
+        "explained": explained,
+        "preprocessor": preprocessor,
+        "pca": pca,
+        "X_train": X_train,
+        "X_test": X_test,
+        "n_features": int(train_matrix.shape[1]),
+    }
+
+
+def assign_to_clusters(
+    labels_train: np.ndarray,
+    embedding_train: np.ndarray,
+    embedding_test: np.ndarray,
+) -> np.ndarray:
+    """Assign held-out rows to existing clusters by nearest train centroid.
+
+    One rule for every family (KMeans, GaussianMixture, Agglomerative, HDBSCAN,
+    DBSCAN): centroids come from the train partition only, so the test labels
+    measure how well the fitted structure extends to unseen bookings.
+    """
+    labels_train = np.asarray(labels_train)
+    keys = np.unique(labels_train[labels_train >= 0])
+    if keys.size == 0:
+        return np.full(embedding_test.shape[0], -1, dtype=int)
+    centroids = np.vstack(
+        [embedding_train[labels_train == key].mean(axis=0) for key in keys]
+    )
+    distances = ((embedding_test[:, None, :] - centroids[None, :, :]) ** 2).sum(axis=2)
+    return np.asarray(keys)[distances.argmin(axis=1)]
+
+
+@trace_stage
+def feature_dominance_audit(
+    X_train: pd.DataFrame,
+    labels: np.ndarray,
+    preprocessor: Any,
+    feature_cols: list[str],
+    *,
+    sample_rows: int = 4000,
+    seed: int = SEED,
+) -> pd.DataFrame:
+    """Quantify how much each original feature drives the cluster partition.
+
+    Three signals per feature, all computed on the **training** rows only:
+
+    * ``mutual_info`` — mutual information between the encoded columns of that
+      feature and the cluster label (summed over one-hot dummies).
+    * ``binary_ari`` — adjusted Rand index between a binary dummy and the
+      cluster label. Values near 1 mean the partition *is* that single flag,
+      i.e. a trivial binary split rather than multi-feature structure.
+    * ``single_feature_reproduction_ari`` — ARI between the full partition and a
+      k-means fit on that one feature alone. Near 1 means the feature alone
+      reproduces the clustering.
+
+    The returned frame is sorted by ``mutual_info`` (descending).
+    """
+    labels = np.asarray(labels)
+    n_rows = len(X_train)
+    rng = np.random.default_rng(seed)
+    if n_rows > sample_rows:
+        index = np.sort(rng.choice(n_rows, sample_rows, replace=False))
+    else:
+        index = np.arange(n_rows)
+
+    frame = X_train.iloc[index]
+    sampled_labels = labels[index]
+    columns = (
+        preprocessor.named_steps["preprocessor"]
+        if isinstance(preprocessor, Pipeline)
+        else preprocessor
+    )
+    matrix = np.asarray(columns.transform(frame), dtype="float64")
+    encoded_names = [str(name) for name in columns.get_feature_names_out()]
+
+    binary_mask = np.array(
+        [np.unique(matrix[:, j]).size <= 2 for j in range(matrix.shape[1])]
+    )
+    mi = np.asarray(
+        mutual_info_classif(
+            matrix, sampled_labels, discrete_features=binary_mask, random_state=seed
+        ),
+        dtype="float64",
+    )
+
+    # Map every encoded column back to its source column.
+    def source_of(encoded: str) -> str:
+        body = encoded.split("__", 1)[1] if "__" in encoded else encoded
+        return body.split("_", 1)[0]
+
+    k = int(np.unique(sampled_labels[sampled_labels >= 0]).size)
+    single_feature_ari: dict[str, float] = {}
+    for feature in feature_cols:
+        if feature not in frame.columns or k < 2:
+            continue
+        raw = frame[feature].to_numpy(dtype="float64") if is_numeric_dtype(frame[feature]) else None
+        if raw is None:
+            continue
+        if np.unique(raw[~np.isnan(raw)]).size < 2:
+            continue
+        candidate = np.nan_to_num(raw, nan=float(np.nanmedian(raw))).reshape(-1, 1)
+        try:
+            reproduced = KMeans(n_clusters=k, random_state=seed, n_init=5).fit_predict(candidate)
+            single_feature_ari[feature] = float(adjusted_rand_score(sampled_labels, reproduced))
+        except Exception:
+            continue
+
+    records: list[dict[str, Any]] = []
+    for position, encoded in enumerate(encoded_names):
+        if position >= matrix.shape[1]:
+            break
+        original = source_of(encoded)
+        value = float(mi[position]) if position < mi.size else 0.0
+        binary_ari = float("nan")
+        if binary_mask[position]:
+            try:
+                binary_ari = float(adjusted_rand_score(sampled_labels, matrix[:, position] > 0))
+            except Exception:
+                binary_ari = float("nan")
+        records.append(
+            {
+                "feature": original,
+                "encoded_column": encoded,
+                "is_binary": bool(binary_mask[position]),
+                "mutual_info": value,
+                "binary_ari": binary_ari,
+            }
+        )
+
+    detail = pd.DataFrame(records)
+    grouped = (
+        detail.groupby("feature", as_index=False)
+        .agg(
+            mutual_info=("mutual_info", "sum"),
+            binary_ari=("binary_ari", "max"),
+            n_encoded_columns=("encoded_column", "size"),
+        )
+        .sort_values("mutual_info", ascending=False)
+        .reset_index(drop=True)
+    )
+    grouped["single_feature_reproduction_ari"] = grouped["feature"].map(
+        lambda name: single_feature_ari.get(name, float("nan"))
+    )
+    total = float(grouped["mutual_info"].sum())
+    grouped["mutual_info_share"] = (
+        grouped["mutual_info"] / total if total > 0 else 0.0
+    )
+    return grouped
 
 
 def bootstrap_stability(
@@ -372,6 +611,7 @@ def _fit_predict(
     return np.asarray(factory(**kwargs).fit_predict(embedding))
 
 
+@trace_stage
 def run_baseline(
     embedding: np.ndarray,
     mlflow_uri: str,
@@ -409,6 +649,24 @@ def run_baseline(
         metrics["ari_stability_std"] = ari_std
         metrics["train_time_sec"] = float(time.time() - started)
 
+        # Train Score: internal geometry metrics on the training embedding
+        # (these are the same metrics clustering_metrics computes, but we label them as "train")
+        train_metrics = dict(metrics)
+
+        # Train-CV Gap: for clustering, CV is represented by bootstrap ARI stability.
+        # We compare the silhouette score (train) against the ARI stability (CV proxy).
+        # A large gap suggests the partition is overfitting to the particular sample.
+        cv_ari_mean = metrics.get("ari_stability", float("nan"))
+        train_silhouette = train_metrics.get("silhouette", float("nan"))
+        train_cv_gap = train_silhouette - cv_ari_mean if not (pd.isna(train_silhouette) or pd.isna(cv_ari_mean)) else float("nan")
+
+        # Overfit Flag: raise if silhouette drops significantly under bootstrap resampling
+        # i.e., |train_cv_gap| / |train_silhouette| > 0.20 (20% threshold)
+        overfit_flag = False
+        if not (pd.isna(train_silhouette) or pd.isna(cv_ari_mean)) and train_silhouette != 0:
+            gap_ratio = abs(train_cv_gap) / abs(train_silhouette)
+            overfit_flag = gap_ratio > 0.20
+
         run_id = log_run(
             stage=ExperimentStage.BASELINE.value,
             model_name=name,
@@ -425,11 +683,14 @@ def run_baseline(
             "model_family": model_family_from_name(name),
             "params": clean_params({"model": name, **params}),
             "metrics": metrics,
+            "train_metrics": train_metrics,
+            "train_cv_gap": train_cv_gap,
+            "overfit_flag": overfit_flag,
             "labels": labels,
         }
         print(
             f"  k={metrics['n_clusters']:.0f} silhouette {metrics['silhouette']:.4f} "
-            f"| ARI stability {ari_mean:.3f}"
+            f"| ARI stability {ari_mean:.3f} gap={train_cv_gap:+.4f} overfit={overfit_flag}"
         )
 
     return results
@@ -439,6 +700,7 @@ def run_baseline(
 # Optuna optimization
 # ---------------------------------------------------------------------------
 
+@trace_stage
 def run_optimization(
     embedding: np.ndarray,
     mlflow_uri: str,
@@ -524,6 +786,20 @@ def run_optimization(
             metrics["ari_stability"] = ari_mean
             metrics["ari_stability_std"] = ari_std
 
+            # Train Score: internal geometry on the full embedding
+            train_metrics = dict(metrics)
+
+            # Train-CV Gap: compare silhouette (train) vs ARI stability (CV proxy)
+            cv_ari_mean = metrics.get("ari_stability", float("nan"))
+            train_silhouette = train_metrics.get("silhouette", float("nan"))
+            train_cv_gap = train_silhouette - cv_ari_mean if not (pd.isna(train_silhouette) or pd.isna(cv_ari_mean)) else float("nan")
+
+            # Overfit Flag: silhouette drop beyond 20% of the train value
+            overfit_flag = False
+            if not (pd.isna(train_silhouette) or pd.isna(cv_ari_mean)) and train_silhouette != 0:
+                gap_ratio = abs(train_cv_gap) / abs(train_silhouette)
+                overfit_flag = gap_ratio > 0.20
+
             params = clean_params(
                 {
                     "model": model_name,
@@ -542,12 +818,15 @@ def run_optimization(
             "params": params,
             "best_params": dict(tuning.best_params),
             "metrics": metrics,
+            "train_metrics": train_metrics,
+            "train_cv_gap": train_cv_gap,
+            "overfit_flag": overfit_flag,
             "labels": labels,
             "n_trials": tuning.n_completed_trials,
         }
         print(
             f"  best silhouette {tuning.best_score:.4f} | k="
-            f"{metrics['n_clusters']:.0f} | ARI stability {ari_mean:.3f}"
+            f"{metrics['n_clusters']:.0f} | ARI stability {ari_mean:.3f} gap={train_cv_gap:+.4f} overfit={overfit_flag}"
         )
 
     return results
@@ -557,6 +836,7 @@ def run_optimization(
 # Consensus ensemble
 # ---------------------------------------------------------------------------
 
+@trace_stage
 def run_consensus_ensemble(
     embedding: np.ndarray,
     tuned_models: dict[str, dict[str, Any]],
@@ -672,6 +952,101 @@ def _expand_labels(
 # ---------------------------------------------------------------------------
 # Segment profiles
 # ---------------------------------------------------------------------------
+
+@trace_stage
+def _cluster_stability_table(
+    train_metrics: dict[str, float],
+    test_metrics: dict[str, float],
+    labels_train: np.ndarray,
+    labels_test: np.ndarray,
+) -> pd.DataFrame:
+    """Train-vs-holdout metric table plus per-cluster size shares and drift."""
+    rows: list[dict[str, Any]] = []
+    for metric in (
+        "n_clusters",
+        "silhouette",
+        "calinski_harabasz",
+        "davies_bouldin",
+        "min_cluster_share",
+        "max_cluster_share",
+        "noise_share",
+    ):
+        train_value = train_metrics.get(metric, float("nan"))
+        test_value = test_metrics.get(metric, float("nan"))
+        rows.append(
+            {
+                "metric": metric,
+                "train": train_value,
+                "holdout": test_value,
+                "delta": test_value - train_value
+                if np.isfinite(train_value) and np.isfinite(test_value)
+                else float("nan"),
+            }
+        )
+
+    train_labels = np.asarray(labels_train)
+    test_labels = np.asarray(labels_test)
+    clusters = sorted(
+        set(np.unique(train_labels[train_labels >= 0]).tolist())
+        | set(np.unique(test_labels[test_labels >= 0]).tolist())
+    )
+    train_shares = []
+    test_shares = []
+    for cluster in clusters:
+        train_share = float(np.mean(train_labels == cluster))
+        test_share = float(np.mean(test_labels == cluster))
+        train_shares.append(train_share)
+        test_shares.append(test_share)
+        rows.append(
+            {
+                "metric": f"cluster_{cluster}_share",
+                "train": train_share,
+                "holdout": test_share,
+                "delta": test_share - train_share,
+            }
+        )
+    if train_shares and test_shares:
+        # Total variation distance between the two size distributions.
+        tvd = 0.5 * float(np.abs(np.asarray(train_shares) - np.asarray(test_shares)).sum())
+        rows.append(
+            {"metric": "size_distribution_tvd", "train": 0.0, "holdout": tvd, "delta": tvd}
+        )
+    return pd.DataFrame(rows)
+
+
+def write_dominance_report(
+    dominance: pd.DataFrame,
+    model_name: str,
+    report_dir: str | Path,
+) -> Path:
+    """Write the per-feature dominance audit for the promoted partition."""
+    report_dir = Path(report_dir)
+    report_dir.mkdir(parents=True, exist_ok=True)
+    target = report_dir / "clustering_feature_dominance.md"
+    lines = [
+        "# Clustering Feature-Dominance Audit",
+        "",
+        f"Promoted partition: **{model_name}**. All statistics are computed on "
+        "the clustering **training** split; no supervised label is used.",
+        "",
+        "A feature is flagged as dominant when it alone carries a large share of "
+        "the total mutual information with the cluster label, or when its binary "
+        "split reproduces the partition (ARI → 1).",
+        "",
+        "| Feature | Mutual info | MI share | Binary ARI | Single-feature ARI | Encoded columns |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for _, row in dominance.head(15).iterrows():
+        lines.append(
+            f"| {row['feature']} | {row['mutual_info']:.4f} | "
+            f"{row['mutual_info_share']:.3f} | "
+            f"{row['binary_ari']:.3f} | "
+            f"{row['single_feature_reproduction_ari']:.3f} | "
+            f"{int(row['n_encoded_columns'])} |"
+        )
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return target
+
 
 def segment_profiles(
     frame: pd.DataFrame,
@@ -802,11 +1177,16 @@ def run_clustering_pipeline(
     X, frame, feature_cols = load_and_prepare_data(data_path, n_rows=n_rows, seed=seed)
     print(f"[data] analysis rows={len(X)} (of {len(frame)}) features={len(feature_cols)}")
 
-    # Step 2 — One-hot/scale the mixed features, then compress them with PCA.
-    embedding, explained, _ = embed(X, feature_cols, pca_components, seed)
+    # Step 2 — Split first, then fit preprocessing + PCA on the training part
+    # only. The holdout is used exactly once, to assign and score clusters.
+    prepared = prepare_embeddings(X, feature_cols, pca_components, seed=seed)
+    embedding = prepared["train"]
+    embedding_test = prepared["test"]
+    explained = prepared["explained"]
     print(
         f"[embed] PCA components={explained['pca_components']:.0f} "
-        f"explained variance={explained['pca_explained_variance']:.3f}"
+        f"explained variance={explained['pca_explained_variance']:.3f} | "
+        f"train={embedding.shape[0]} holdout={embedding_test.shape[0]}"
     )
 
     # Step 3 — Baseline: every candidate clusterer with sensible defaults.
@@ -858,16 +1238,44 @@ def run_clustering_pipeline(
     ).T
     metrics_frame["composite"] = composite_scores(metrics_frame)
 
-    # Labels are ordered like the analysis subsample, so profile that same slice
-    # of the full frame rather than all 79k rows.
-    sample_frame = frame.loc[X.index]
-    profiles = segment_profiles(sample_frame, best["labels"], feature_cols)
+    # Labels are ordered like the training split, so profile exactly those rows.
+    profiles = segment_profiles(prepared["X_train"], best["labels"], feature_cols)
     segments_path = write_segment_report(
         profiles, best["metrics"], best_name, report_dir
     )
     Path(output_dir).mkdir(parents=True, exist_ok=True)
     profiles.to_csv(Path(output_dir) / "clustering_segment_profiles.csv", index=False)
     metrics_frame.to_csv(Path(output_dir) / "clustering_composite_scores.csv")
+
+    # Step 8 — Generalisation check: assign the untouched holdout to the promoted
+    # train partition and compare quality + size distribution.
+    labels_test = assign_to_clusters(best["labels"], embedding, embedding_test)
+    train_metrics = clustering_metrics(embedding, best["labels"], seed=seed)
+    test_metrics = clustering_metrics(embedding_test, labels_test, seed=seed)
+    stability = _cluster_stability_table(
+        train_metrics, test_metrics, best["labels"], labels_test
+    )
+    stability_path = Path(output_dir) / "clustering_cluster_stability.csv"
+    stability.to_csv(stability_path, index=False)
+    print(
+        f"[stability] train silhouette {train_metrics['silhouette']:.4f} | "
+        f"holdout silhouette {test_metrics['silhouette']:.4f}"
+    )
+
+    # Step 9 — Feature-dominance audit: is the partition genuine multi-feature
+    # structure, or one binary column in disguise?
+    dominance = feature_dominance_audit(
+        prepared["X_train"],
+        best["labels"],
+        prepared["preprocessor"],
+        feature_cols,
+        seed=seed,
+    )
+    dominance_path = Path(output_dir) / "clustering_feature_dominance.csv"
+    dominance.to_csv(dominance_path, index=False)
+    dominance_md = write_dominance_report(dominance, best_name, report_dir)
+    print(f"[dominance] top feature: {dominance.iloc[0]['feature']} "
+          f"(share {dominance.iloc[0]['mutual_info_share']:.3f})")
 
     print(f"[report] {csv_path}")
     print(f"[report] {md_path}")
@@ -883,10 +1291,17 @@ def run_clustering_pipeline(
         "profiles": profiles,
         "explained": explained,
         "promoted_model": best_name,
+        "cluster_stability": stability,
+        "train_metrics": train_metrics,
+        "test_metrics": test_metrics,
+        "feature_dominance": dominance,
         "paths": {
             "raw_csv": str(csv_path),
             "leaderboard": str(md_path),
             "summary_csv": str(summary_path),
             "segments": str(segments_path),
+            "cluster_stability": str(stability_path),
+            "feature_dominance": str(dominance_path),
+            "dominance_report": str(dominance_md),
         },
     }

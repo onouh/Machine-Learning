@@ -58,28 +58,28 @@ from sklearn.model_selection import KFold
 from sklearn.neural_network import MLPRegressor
 from sklearn.pipeline import Pipeline
 from sklearn.svm import LinearSVR
-from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
-from sklearn.decomposition import PCA
-from sklearn.feature_selection import SelectKBest, f_regression, mutual_info_classif
+from sklearn.utils import get_tags
 
 from hotel_booking.experiment.config import (
     ExperimentStage,
     model_family_from_name,
     set_global_seed,
 )
+from hotel_booking.experiment.tracing import trace_stage
 from hotel_booking.experiment.tracker import (
     ExperimentTracker,
     clean_params,
     loggable_metrics,
 )
 from hotel_booking.preprocessing.leakage import (
-    build_preprocessor,
+    assert_disjoint_splits,
     build_pca_transformer,
-    select_k_best_features,
+    build_preprocessor,
     duplicate_groups,
     get_cv_splitter,
     group_holdout_indices,
     leakage_columns_for_task,
+    select_k_best_features,
 )
 from hotel_booking.reporting.leaderboard import generate_leaderboard, write_summary_csv
 from hotel_booking.tuning.tuner import OptunaTuner, TuningResult
@@ -261,6 +261,7 @@ def prepare_feature_frame(frame: pd.DataFrame, feature_cols: list[str]) -> pd.Da
     return X
 
 
+@trace_stage
 def load_and_prepare_data(
     data_path: str | Path,
     drop_zero_adr: bool = True,
@@ -292,6 +293,7 @@ def load_and_prepare_data(
     return X, y, feature_cols
 
 
+@trace_stage
 def split_data(
     X: pd.DataFrame,
     y: pd.Series,
@@ -306,9 +308,13 @@ def split_data(
     """
     set_global_seed(seed)
     from hotel_booking.preprocessing.leakage import duplicate_groups as _dg
+    groups = _dg(X)
     train_idx, test_idx = group_holdout_indices(
-        _dg(X), test_size=test_size, seed=seed, y=y
+        groups, test_size=test_size, seed=seed, y=y
     )
+    # Automated split-first guarantee: no duplicate group may straddle the
+    # training set and the holdout.
+    assert_disjoint_splits(groups[train_idx], groups[test_idx], label_a="train", label_b="holdout")
     return X.iloc[train_idx], X.iloc[test_idx], y.iloc[train_idx], y.iloc[test_idx]
 
 
@@ -357,12 +363,11 @@ def make_pipeline(
     k : int
         Number of top features to select (only used if use_select_k=True).
     """
-    steps = [
-        (
-            "preprocessor",
-            build_preprocessor(numeric_cols, categorical_cols, numeric_scaler=scaler),
-        )
-    ]
+    preprocessor = build_preprocessor(numeric_cols, categorical_cols, numeric_scaler=scaler)
+    if not get_tags(model).input_tags.sparse:
+        # One-hot encoding can produce sparse output on real H2 data.
+        preprocessor.set_params(sparse_threshold=0)
+    steps = [("preprocessor", preprocessor)]
     if use_pca:
         steps.append(("pca", build_pca_transformer(n_components=n_components)))
     if use_select_k:
@@ -405,6 +410,19 @@ def regression_metrics(y_true: Any, y_pred: Any) -> dict[str, float]:
     }
 
 
+def compute_train_metrics(pipeline: Any, X: pd.DataFrame, y: pd.Series) -> dict[str, float]:
+    """Compute regression metrics on the full training data after fitting."""
+    yt = np.asarray(y, dtype="float64")
+    yp = np.asarray(pipeline.predict(X), dtype="float64")
+    non_zero = yt != 0
+    return {
+        "rmse": float(root_mean_squared_error(yt, yp)),
+        "mae": float(mean_absolute_error(yt, yp)),
+        "r2": float(r2_score(yt, yp)),
+        "mape": float(np.mean(np.abs((yt[non_zero] - yp[non_zero]) / yt[non_zero])) * 100.0) if non_zero.any() else float("nan"),
+    }
+
+
 def cross_validate_pipeline(
     pipeline: Pipeline,
     X: pd.DataFrame,
@@ -418,7 +436,6 @@ def cross_validate_pipeline(
     Passing *groups* (see :func:`train_groups`) switches to ``GroupKFold`` so
     duplicate bookings never straddle two folds.
     """
-    from sklearn.model_selection import GroupKFold
 
     splitter = get_cv_splitter(
         "regression", n_splits=n_splits, seed=seed, group_aware=groups is not None
@@ -427,6 +444,13 @@ def cross_validate_pipeline(
     oof = np.full(len(X), np.nan, dtype="float64")
 
     for train_idx, val_idx in splitter.split(X, groups=groups):
+        if groups is not None:
+            assert_disjoint_splits(
+                np.asarray(groups)[train_idx],
+                np.asarray(groups)[val_idx],
+                label_a="training fold",
+                label_b="validation fold",
+            )
         fold_pipeline = clone(pipeline)
         fold_pipeline.fit(X.iloc[train_idx], y.iloc[train_idx])
         pred = np.asarray(fold_pipeline.predict(X.iloc[val_idx]), dtype="float64")
@@ -483,6 +507,7 @@ def log_run(
 # Baseline evaluation
 # ---------------------------------------------------------------------------
 
+@trace_stage
 def run_baseline(
     X_train: pd.DataFrame,
     X_test: pd.DataFrame,
@@ -515,10 +540,28 @@ def run_baseline(
         pipeline.fit(X_train, y_train)
         train_time = time.time() - started
 
+        # Train Score: metrics on full training data after fitting
+        train_metrics = compute_train_metrics(pipeline, X_train, y_train)
+
         started = time.time()
         predictions = pipeline.predict(X_test)
         inference_time = time.time() - started
         test_metrics = regression_metrics(y_test, predictions)
+
+        # Train-CV Gap computation
+        # For RMSE (lower is better): gap = train_rmse - cv_rmse_mean
+        # Positive gap means train error is higher than CV (unusual but possible)
+        # Negative gap means train error is lower than CV (overfitting risk)
+        cv_rmse_mean = cv_summary.get("rmse_cv_mean", float("nan"))
+        train_rmse = train_metrics.get("rmse", float("nan"))
+        train_cv_gap = train_rmse - cv_rmse_mean if not (pd.isna(train_rmse) or pd.isna(cv_rmse_mean)) else float("nan")
+
+        # Overfit Flag: raise if train CV gap magnitude exceeds 25% of CV RMSE
+        # i.e., |train_rmse - cv_rmse_mean| / |cv_rmse_mean| > 0.25
+        overfit_flag = False
+        if not (pd.isna(train_rmse) or pd.isna(cv_rmse_mean)) and cv_rmse_mean != 0:
+            gap_ratio = abs(train_cv_gap) / abs(cv_rmse_mean)
+            overfit_flag = gap_ratio > 0.25
 
         params = {"model": model_name, **model.get_params(deep=False)}
         run_id = log_run(
@@ -542,11 +585,15 @@ def run_baseline(
             "params": clean_params(params),
             "cv_metrics": cv_summary,
             "test_metrics": test_metrics,
+            "train_metrics": train_metrics,
+            "train_cv_gap": train_cv_gap,
+            "overfit_flag": overfit_flag,
             "pipeline": pipeline,
         }
         print(
             f"  CV RMSE {cv_summary['rmse_cv_mean']:.3f} ± {cv_summary['rmse_cv_std']:.3f}"
             f" | test RMSE {test_metrics['rmse']:.3f} | R2 {test_metrics['r2']:.4f}"
+            f" | train RMSE {train_metrics['rmse']:.3f} gap={train_cv_gap:+.3f} overfit={overfit_flag}"
         )
 
     return results
@@ -556,6 +603,7 @@ def run_baseline(
 # Optuna optimization
 # ---------------------------------------------------------------------------
 
+@trace_stage
 def run_optimization(
     X_train: pd.DataFrame,
     X_test: pd.DataFrame,
@@ -642,6 +690,8 @@ def run_optimization(
             seed=seed,
             tracker=tracker,
             primary_metric="rmse",
+            # Score every trial on held-out folds, never on its own training rows.
+            objective_fn=objective,
         )
 
         with tracker:
@@ -788,6 +838,7 @@ def _top_tuned_models(
     return dict(ordered[:k])
 
 
+@trace_stage
 def run_ensembles(
     X_train: pd.DataFrame,
     X_test: pd.DataFrame,
@@ -938,34 +989,85 @@ def run_ensembles(
 # Reporting
 # ---------------------------------------------------------------------------
 
+@trace_stage
+def adr_zero_ablation(
+    data_path: str | Path,
+    n_splits: int = 5,
+    seed: int = SEED,
+    test_size: float = 0.2,
+) -> dict[str, dict[str, float]]:
+    """Compare the two clean ADR iterations side by side.
+
+    Iteration A excludes ``ADR == 0`` rows; iteration B keeps them. Both arms
+    get their own group-aware holdout split (duplicate groups never straddle
+    train/test), their own fold-fitted preprocessing, and the same two baseline
+    families, so the comparison isolates the effect of the zero rows.
+
+    Returns ``{arm: {model: {metric: value}}}`` with CV mean/std and holdout
+    metrics for RMSE, MAE and R².
+    """
+    X_all, y_all, feature_cols = load_and_prepare_data(data_path, drop_zero_adr=False)
+    groups_all = duplicate_groups(X_all)
+    families = {
+        "Ridge": lambda: Ridge(random_state=seed),
+        "HistGradientBoostingRegressor": lambda: HistGradientBoostingRegressor(
+            random_state=seed
+        ),
+    }
+
+    out: dict[str, dict[str, float]] = {
+        "metadata": {
+            "n_rows_all": float(len(y_all)),
+            "n_zero_adr": float(int((y_all == 0).sum())),
+        }
+    }
+    for arm, mask in (("A_zero_excluded", y_all > 0), ("B_zero_included", y_all >= 0)):
+        X = X_all.loc[mask].reset_index(drop=True)
+        y = y_all.loc[mask].reset_index(drop=True)
+        groups = groups_all[mask.to_numpy()]
+        numeric_cols, categorical_cols = split_feature_types(X, feature_cols)
+        train_idx, test_idx = group_holdout_indices(
+            groups, test_size=test_size, seed=seed, y=y
+        )
+        assert_disjoint_splits(groups[train_idx], groups[test_idx])
+        X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
+        y_train, y_test = y.iloc[train_idx], y.iloc[test_idx]
+        train_groups = groups[train_idx]
+
+        out[arm] = {"n_train": float(len(X_train)), "n_test": float(len(X_test))}
+        for name, factory in families.items():
+            pipeline = make_pipeline(factory(), numeric_cols, categorical_cols)
+            cv_summary, _ = cross_validate_pipeline(
+                pipeline, X_train, y_train, n_splits, seed, groups=train_groups
+            )
+            pipeline.fit(X_train, y_train)
+            test_metrics = regression_metrics(y_test, pipeline.predict(X_test))
+            out[arm].update(
+                {
+                    f"{name}_rmse_cv_mean": cv_summary["rmse_cv_mean"],
+                    f"{name}_rmse_cv_std": cv_summary["rmse_cv_std"],
+                    f"{name}_rmse_holdout": test_metrics["rmse"],
+                    f"{name}_mae_cv_mean": cv_summary["mae_cv_mean"],
+                    f"{name}_mae_holdout": test_metrics["mae"],
+                    f"{name}_r2_cv_mean": cv_summary["r2_cv_mean"],
+                    f"{name}_r2_holdout": test_metrics["r2"],
+                }
+            )
+    return out
+
+
 def adr_zero_sensitivity(
     data_path: str | Path,
     n_splits: int = 3,
     seed: int = SEED,
 ) -> dict[str, float]:
-    """Compare Ridge CV RMSE with ADR=0 rows included vs. excluded."""
-    from hotel_booking.data.load import load_dataset
-    from hotel_booking.data.validate import validate_schema
-
-    X_all, y_all, feature_cols = load_and_prepare_data(data_path, drop_zero_adr=False)
-    numeric_cols, categorical_cols = split_feature_types(X_all, feature_cols)
-    n_zero = int((y_all == 0).sum())
-    out: dict[str, float] = {"n_rows": float(len(y_all)), "n_zero_adr": float(n_zero)}
-
-    groups_all = duplicate_groups(X_all)
-    for label, mask in (("excluded", y_all > 0), ("included", y_all >= 0)):
-        X = X_all.loc[mask]
-        y = y_all.loc[mask]
-        summary, _ = cross_validate_pipeline(
-            make_pipeline(Ridge(random_state=seed), numeric_cols, categorical_cols),
-            X,
-            y,
-            n_splits,
-            seed,
-            groups=groups_all[mask.to_numpy()],
-        )
-        out[f"rmse_zero_{label}"] = summary["rmse_cv_mean"]
-    return out
+    """Backwards-compatible flat view of :func:`adr_zero_ablation`."""
+    ablation = adr_zero_ablation(data_path, n_splits=n_splits, seed=seed)
+    flat: dict[str, float] = dict(ablation.get("metadata", {}))
+    for arm in ("A_zero_excluded", "B_zero_included"):
+        for key, value in ablation.get(arm, {}).items():
+            flat[f"{key}_{arm}"] = value
+    return flat
 
 
 # ---------------------------------------------------------------------------
@@ -991,6 +1093,7 @@ def run_regression_pipeline(
     n_components: float | int = 0.95,
     use_select_k: bool = False,
     k: int = 20,
+    drop_zero_adr: bool = True,
 ) -> dict[str, Any]:
     """Run the complete regression pipeline and write the tracked reports.
 
@@ -1014,8 +1117,9 @@ def run_regression_pipeline(
     print("=" * 70)
 
     # Step 1 — Load H2, validate the schema, drop the target/leakage columns and
-    # the zero-ADR rows (their impact is measured by the sensitivity step).
-    X, y, feature_cols = load_and_prepare_data(data_path)
+    # (iteration A) the zero-ADR rows. ``drop_zero_adr=False`` runs iteration B;
+    # the ablation below always evaluates both arms side by side.
+    X, y, feature_cols = load_and_prepare_data(data_path, drop_zero_adr=drop_zero_adr)
     print(f"[data] rows={len(X)} features={len(feature_cols)} "
           f"ADR mean={y.mean():.2f} median={y.median():.2f} max={y.max():.2f}")
 
@@ -1089,15 +1193,16 @@ def run_regression_pipeline(
     )
     summary_path = write_summary_csv("regression", promoted, report_dir)
 
-    # Step 7 — ADR=0 sensitivity analysis (rows included vs. excluded).
-    sensitivity: dict[str, float] = {}
+    # Step 7 — ADR=0 ablation (excluded vs. included), both with their own
+    # group-aware holdout so the comparison never reuses the pipeline's test rows.
+    sensitivity: dict[str, Any] = {}
     if run_sensitivity:
-        sensitivity = adr_zero_sensitivity(data_path, seed=seed)
+        sensitivity = adr_zero_ablation(data_path, seed=seed)
         Path(output_dir).mkdir(parents=True, exist_ok=True)
         Path(output_dir, "regression_adr_zero_sensitivity.json").write_text(
             json.dumps(sensitivity, indent=2), encoding="utf-8"
         )
-        print(f"[sensitivity] {sensitivity}")
+        print(f"[sensitivity] {json.dumps(sensitivity, indent=2)[:600]}")
 
     print(f"[report] {csv_path}")
     print(f"[report] {md_path}")

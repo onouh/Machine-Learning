@@ -12,8 +12,10 @@ fallback) and produces:
 
 Ranking logic is task-aware:
 
-* **Classification & Regression**: rank by primary metric (tie-break by lower CV
-  std, then lower inference_time_sec).
+* **Classification & Regression**: rank by the **cross-validated mean** of the
+  primary metric (tie-break by lower CV std, then lower inference_time_sec).
+  The holdout metric is reported in its own column and never ranks a run, so the
+  untouched test set cannot influence model selection.
 * **Clustering**: composite rank across silhouette (higher), calinski_harabasz
   (higher), davies_bouldin (lower), then mean composite rank; degenerate runs
   (single cluster / excessive noise) are flagged.
@@ -28,6 +30,7 @@ from typing import Any
 import pandas as pd
 
 from hotel_booking.experiment.config import TaskType
+from hotel_booking.experiment.tracing import trace_stage
 from hotel_booking.experiment.tracker import ExperimentTracker
 
 # Metrics that already have their own column or are tuning bookkeeping, so they
@@ -77,6 +80,11 @@ def composite_scores(metrics_frame: pd.DataFrame) -> pd.Series:
     with each component min-max normalised across the candidate runs (NaN is
     treated as the worst value). This is the *only* clustering ranking rule:
     the leaderboard rank and the promoted partition both come from it.
+
+    When a run reports ``min_cluster_share``, the score is additionally scaled
+    by ``min(1, min_cluster_share / 0.10)``. Without that factor a partition
+    that puts almost every row in one cluster can win on Calinski-Harabasz, which
+    is the degenerate "trivial split" the audit is meant to prevent.
     """
 
     def _norm(series: pd.Series, higher_is_better: bool) -> pd.Series:
@@ -91,11 +99,16 @@ def composite_scores(metrics_frame: pd.DataFrame) -> pd.Series:
         scaled = (values - values.min()) / span
         return scaled if higher_is_better else 1.0 - scaled
 
-    return (
+    score = (
         0.4 * _norm(metrics_frame["silhouette"], True)
         + 0.4 * _norm(metrics_frame["calinski_harabasz"], True)
         + 0.2 * _norm(metrics_frame["davies_bouldin"], False)
     )
+    if "min_cluster_share" in metrics_frame.columns:
+        shares = metrics_frame["min_cluster_share"].astype("float64").fillna(0.0)
+        penalty = (shares / 0.10).clip(upper=1.0).clip(lower=0.0)
+        score = score * penalty
+    return score
 
 
 # ---------------------------------------------------------------------------
@@ -103,6 +116,7 @@ def composite_scores(metrics_frame: pd.DataFrame) -> pd.Series:
 # ---------------------------------------------------------------------------
 
 
+@trace_stage
 def generate_leaderboard(
     task: TaskType | str,
     primary_metric: str | None = None,
@@ -169,9 +183,17 @@ def generate_leaderboard(
             ]
         )
 
-    # Parse metrics column into per-run dicts
+    # Parse metrics column into per-run dicts.
+    #
+    # Selection value = the cross-validated mean, never the holdout metric.
+    # Ranking on the holdout would make the "untouched" test set the model
+    # selector, which is exactly the split-first rule this project enforces.
+    # The holdout value is kept in ``holdout_value`` for reporting only.
     df["_metrics"] = df["metrics"].apply(_parse_metrics)
     df["_primary_value"] = df["_metrics"].apply(
+        lambda m: m.get(f"{primary_metric}_cv_mean") if m else None
+    )
+    df["_holdout_value"] = df["_metrics"].apply(
         lambda m: m.get(primary_metric) if m else None
     )
     df["_cv_mean"] = df["_metrics"].apply(
@@ -256,12 +278,24 @@ def write_summary_csv(task: str, df: pd.DataFrame, report_dir: str | Path) -> Pa
     rows: list[dict[str, Any]] = []
     for _, row in df.sort_values("rank").iterrows():
         metrics = row.get("_metrics") or {}
+        # Pull new regression/training columns from the run's artifacts
+        train_metrics = metrics.get("train_metrics") or {}
+        train_cv_gap = metrics.get("train_cv_gap")
+        overfit_flag = metrics.get("overfit_flag")
         record: dict[str, Any] = {
             "rank": row.get("rank"),
             "stage": row.get("stage"),
             "model_family": row.get("model_family"),
             "model_name": row.get("model_name"),
+            # primary_value is the CV mean used for ranking; holdout_value is
+            # reported for the final generalisation check only.
             "primary_value": row.get("_primary_value"),
+            "holdout_value": row.get("_holdout_value"),
+            "train_rmse": train_metrics.get("rmse") if train_metrics else None,
+            "train_mae": train_metrics.get("mae") if train_metrics else None,
+            "train_r2": train_metrics.get("r2") if train_metrics else None,
+            "train_cv_gap": train_cv_gap,
+            "overfit_flag": overfit_flag,
             "delta_vs_best_baseline": row.get("delta_vs_best_baseline"),
             "run_id": row.get("run_id"),
             "timestamp": row.get("timestamp"),
@@ -269,7 +303,8 @@ def write_summary_csv(task: str, df: pd.DataFrame, report_dir: str | Path) -> Pa
             "branch": row.get("branch"),
         }
         for key, value in sorted(metrics.items()):
-            record[key] = value
+            if key not in ("train_metrics", "train_cv_gap", "overfit_flag"):
+                record[key] = value
         record["params"] = row.get("params")
         rows.append(record)
 
@@ -364,6 +399,7 @@ def _compute_clustering_ranks(df: pd.DataFrame) -> pd.DataFrame:
 
     # Higher composite is better; the rank-1 row is the promoted partition.
     df["_primary_value"] = df["composite"]
+    df["_holdout_value"] = df["_metrics"].apply(lambda m: m.get("silhouette_test") if m else None)
     df["rank"] = df["composite"].rank(ascending=False, method="min").astype(int)
     df.loc[degenerate_mask, "rank"] = 999999
     return df
@@ -385,7 +421,7 @@ def _compute_baseline_deltas(
         return df
 
     best_baseline_row = baselines.sort_values("rank").iloc[0]
-    best_baseline_value = best_baseline_row["_primary_value"]
+    best_baseline_value = best_baseline_row["_primary_value"]  # CV mean
     if best_baseline_value is None or pd.isna(best_baseline_value):
         df["best_baseline_value"] = float("nan")
         df["delta_vs_best_baseline"] = float("nan")
@@ -422,6 +458,12 @@ def _build_markdown_report(
     lines.append(f"# {task.title()} Leaderboard")
     lines.append("")
     lines.append(f"Primary metric: **{primary_metric}**")
+    lines.append("")
+    lines.append(
+        "Selection metric: **cross-validated mean** of the primary metric. "
+        "The holdout column is reported for the final generalisation check and "
+        "never ranks a run."
+    )
     if task == TaskType.CLUSTERING.value:
         lines.append(
             "Ranking score: composite = 0.4·silhouette + 0.4·Calinski-Harabasz "
@@ -434,10 +476,10 @@ def _build_markdown_report(
     lines.append("## Stage Comparison Summary")
     lines.append("")
     lines.append(
-        "| Stage | Model | Primary Metric | Secondary Metrics | "
+        "| Stage | Model | CV Mean (selection) | Holdout | Secondary Metrics | "
         "% Gain over Baseline | Train Time | Inference Time |"
     )
-    lines.append("|-------|-------|----------------|--------------------|----------------------|------------|----------------|")
+    lines.append("|-------|-------|---------------------|---------|--------------------|----------------------|------------|----------------|")
 
     for stage in ["baseline", "optimized", "ensemble"]:
         stage_df = df[df["stage"] == stage].sort_values("rank")
@@ -452,6 +494,11 @@ def _build_markdown_report(
             primary_str = "—"
         else:
             primary_str = f"{primary_val:.4f}"
+        holdout_val = best.get("_holdout_value")
+        if holdout_val is None or pd.isna(holdout_val):
+            holdout_str = "—"
+        else:
+            holdout_str = f"{holdout_val:.4f}"
 
         # Secondary metrics: every metric except the primary, its CV variants,
         # the timing columns and tuning bookkeeping. The primary metric's CV
@@ -489,7 +536,7 @@ def _build_markdown_report(
         )
 
         lines.append(
-            f"| {stage} | {model_name} | {primary_str} | {secondary_str} | "
+            f"| {stage} | {model_name} | {primary_str} | {holdout_str} | {secondary_str} | "
             f"{delta_str} | {train_str} | {inference_str} |"
         )
 
@@ -499,9 +546,9 @@ def _build_markdown_report(
     lines.append("## Top 10 Overall Leaderboard")
     lines.append("")
     lines.append(
-        "| Rank | Run ID | Commit | Stage | Model | Primary Metric | CV Mean | CV Std | Inference |"
+        "| Rank | Run ID | Commit | Stage | Model | CV Mean | CV Std | Holdout | Inference |"
     )
-    lines.append("|------|--------|--------|-------|-------|----------------|---------|--------|-----------|")
+    lines.append("|------|--------|--------|-------|-------|---------|--------|---------|-----------|")
 
     top10 = df.sort_values("rank").head(10)
     for _, row in top10.iterrows():
@@ -515,8 +562,12 @@ def _build_markdown_report(
             primary_str = "—"
         else:
             primary_str = f"{primary_val:.4f}"
-        cv_mean = row["_cv_mean"]
-        cv_mean_str = f"{cv_mean:.4f}" if cv_mean and not pd.isna(cv_mean) else "—"
+        holdout_val = row.get("_holdout_value")
+        holdout_cell = (
+            f"{holdout_val:.4f}"
+            if holdout_val is not None and not pd.isna(holdout_val)
+            else "—"
+        )
         cv_std = row["_cv_std"]
         cv_std_str = f"{cv_std:.4f}" if cv_std and not pd.isna(cv_std) else "—"
         inference = row["_inference_time"]
@@ -524,7 +575,7 @@ def _build_markdown_report(
 
         lines.append(
             f"| {rank} | {run_id} | {commit} | {stage} | {model} | "
-            f"{primary_str} | {cv_mean_str} | {cv_std_str} | {inference_str} |"
+            f"{primary_str} | {cv_std_str} | {holdout_cell} | {inference_str} |"
         )
 
     lines.append("")
