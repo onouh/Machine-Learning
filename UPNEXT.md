@@ -9,75 +9,65 @@ Status legend: `[ ]` open, `[x]` done, `[~]` partially done.
 
 ## P0 — Correctness (do first)
 
-- [x] **Declare the runtime dependencies.** `src/` imports `mlflow`, `optuna`
-  and `scipy` unconditionally on the pipeline paths, and `xgboost` /
-  `lightgbm` optionally in the model zoo, but `pyproject.toml` listed none of
-  them. `requirements.txt` is `-e .[dev]`, so CI (`pip install -r
-  requirements.txt`) could not import the package it just installed. Fixed by
-  adding `mlflow`, `optuna`, `scipy` to `[project].dependencies` and a
-  `boosting` extra for `xgboost`/`lightgbm`.
-- [x] **Fix the stale reproduce command** in `docs/reports/regression_report.md`
-  (`python main.py regression ...` is not a subcommand; the CLI only accepts
-  `analyze | validate | run | leaderboard | eda | verify`). Now
-  `python main.py run --task regression --n-trials 8 --timeout 120`. Grepped
-  `docs/` for other stale invocations — the clustering report already uses the
-  unified `run --task` form.
-- [x] **Document the optional boosting install** in `README.md` so a fresh clone
-  knows how to reproduce the leaderboards that contain XGBoost/LightGBM rows.
+- [x] **Declare the runtime dependencies.** `mlflow`, `optuna` and `scipy` are now
+  in `[project].dependencies`, with a `boosting` extra for `xgboost` /
+  `lightgbm`.
+- [x] **Fix the stale reproduce command** in the reports. The CLI accepts
+  `analyze | validate | run | leaderboard | eda | verify`, and the reports use
+  `python main.py run --task <task>`.
+- [x] **Document the optional boosting install** in `README.md`.
+- [x] **Commit the imports the runners need.** `hotel_booking.experiment.tracing`
+  and the `utils` helpers were untracked, so a fresh clone could not import the
+  pipeline. Committed, and the import is now checked against `git archive HEAD`.
+- [x] **Commit the remediation code itself.** The chronological splitter, the
+  MAE/PR-AUC selection and the coverage-gated clustering score were only in the
+  working tree while the committed reports described them.
 
 ## P1 — Missing deliverables and untrustworthy measurements
 
-- [x] **Duplicate-aware CV.** `H2.csv` has 25,902 exact duplicate rows out of
-  79,330, and plain `StratifiedKFold`/`KFold` put identical rows on both sides
-  of a fold, making every CV score optimistic. `leakage.duplicate_groups` now
-  hashes rows into groups, `get_cv_splitter(..., group_aware=True)` returns
-  `StratifiedGroupKFold`/`GroupKFold`, and both supervised runners compute the
-  training-row groups once and thread them through baseline, tuning, promotion
-  guard, ensembles and the ADR sensitivity run. `tests/test_duplicate_cv.py`
-  asserts no group spans two folds. Follow-up done: the 20% holdout is now also
-  group-aware (`group_holdout_indices`), i.e. one fold of a stratified group
-  K-fold split, so duplicates cannot cross train/holdout either.
-- [ ] **Make deduplication a pipeline option.** Today dedup exists only in
-  `scripts/clean_data.py` and as an ad-hoc `--data data/processed/H2_dedup.csv`
-  run. Add `deduplicate: bool` to `PipelineConfig` (+ CLI flag) so the
-  sensitivity study is a documented switch instead of a manual side script.
+- [x] **Duplicate-aware CV and holdout.** Duplicate rows are hashed into groups,
+  the CV splitter is group-aware, and the holdout uses `near_duplicate_groups`,
+  so no duplicate group spans two sides.
+- [x] **Make duplicate handling a pipeline option.** `--duplicate-handling`
+  selects `group_folds` (default), `deduplicate_train` or
+  `deduplicate_and_group`; the sensitivity study needs no side script.
+- [x] **Stop swallowing pipeline errors.** `cli._handle_run` prints the traceback
+  for an unexpected failure and still exits non-zero.
+- [x] **Refresh `TASK.md`.** It now records the three modelling tracks and the
+  applied remediation.
 - [ ] **Inference bundle.** Persist the fitted pipeline, feature list, decision
-  threshold, task and a dataset hash via `joblib`; add `python main.py predict`
-  for a single JSON record and a batch CSV; round-trip test that a saved model
-  reproduces the holdout predictions.
-- [ ] **Stop swallowing pipeline errors.** `cli._handle_run` catches bare
-  `Exception` and reports success-shaped output; unexpected failures should
-  surface a non-zero exit code.
-- [ ] **Refresh `TASK.md` / `MEMORY.md`.** Both still describe modelling and
-  experiments as future work although three leaderboards and reports exist.
+  threshold, task and a dataset hash with `joblib`; add `python main.py predict`
+  for a single JSON record and a batch CSV; test that a saved model reproduces
+  the holdout predictions.
+- [ ] **Record the run inputs next to the numbers.** `docs/reports/*_summary.csv`
+  are committed, but the seed, trial count and data hash that produced them are
+  only in the untracked run store. Write them into the report contract table.
+- [ ] **One holdout block, no interval.** Every holdout number is a single
+  chronological block with no confidence interval. Bootstrap the holdout metric,
+  and add a second later block once more data arrives.
 
 ## P2 — Modelling upside
 
-- [ ] **Fix the clustering promotion result.** The promoted `KMeans_k5` puts
-  96.6% of rows in one cluster; the composite score (0.4·silhouette + 0.4·CH −
-  0.2·DB, min-max normalised per run set) rewards that degenerate split. Add a
-  minimum cluster-size / balance penalty and prefer `k` by elbow + stability.
-- [ ] **Report HDBSCAN noise honestly.** HDBSCAN ranks first partly because 19%
-  of rows are labelled noise and excluded from scoring. Score noise as its own
-  segment or report coverage alongside the metric.
-- [ ] **Collapse duplicate leaderboard rows.** Classification ranks 4 and 5 are
-  the same RandomForest metrics, because a tuned config promoted as
-  `default_params` is logged twice.
-- [ ] **Explain the CV/holdout gap for ADR.** CV RMSE ≈ 20 vs holdout ≈ 11.7 with
-  std ≈ 14.4. The heavy tail (max ADR 5,400) needs either a log target, a
-  quantile/robust objective, or a per-fold tail diagnostic, not just a caveat.
-- [ ] **Widen the tuning budgets** once the metric is trustworthy (currently 8
-  trials / 120 s per family) and re-check the promotion guard.
+- [x] **Clustering promotion.** The coverage gate now rejects a partition with
+  more than 20% noise or any cluster under 5% of the sample; tuned `KMeans`
+  ranks first (composite 0.6463).
+- [ ] **Say that clustering runs on a sample.** `clustering/runner.py` analyses
+  `ANALYSIS_SAMPLE = 8000` rows (train 5,999). The segment report describes about
+  a tenth of the data and scores no holdout. State the limit in the report, or
+  run the promoted model on all rows.
+- [ ] **Explain the CV/holdout gap for ADR.** CV MAE 16.60 against holdout MAE
+  20.68. Diagnose the forward drift (seasonality, rate level) rather than only
+  caveat it.
+- [ ] **Widen the tuning budgets.** Each family got 8 trials with a 300 s cap, so
+  a tuned model is not its best fit; the ranking between close models may change.
 
 ## P3 — Engineering
 
-- [ ] **`app.py` is a bare scaffold** (row counts, one bar chart, column
-  profile). Wire it to `services/analysis.py` with caching and add prediction
-  views once the inference bundle exists. `use_container_width` is deprecated
-  in current Streamlit.
-- [ ] **`set_global_seed` sets `PYTHONHASHSEED` at runtime**, which has no effect
-  on the current process; set it in the launcher/CI instead. The LightGBM seed
-  hook swallows failures silently.
-- [ ] **Track report inputs.** `docs/reports/*_summary.csv` are committed but the
-  configs that produced them are only in the gitignored `artifacts/`; record
-  seed, n_trials and data hash next to the numbers.
+- [ ] **`app.py` is a bare scaffold.** It shows row counts, one bar chart and the
+  column profile. Wire it to `services/analysis.py` with caching, and add
+  comparison and prediction views once the inference bundle exists.
+  `use_container_width` is deprecated in current Streamlit.
+- [ ] **`set_global_seed` sets `PYTHONHASHSEED` at runtime**, which cannot affect
+  the running process; set it in the launcher or CI instead.
+- [x] **Run CI on the working branch.** `.github/workflows/ci.yml` now triggers on
+  pushes to any branch.
