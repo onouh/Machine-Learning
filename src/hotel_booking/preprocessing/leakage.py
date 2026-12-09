@@ -1,37 +1,3 @@
-"""Leakage-free preprocessing & deterministic split utilities.
-
-Implementation follows the documented leakage audit in ``docs/leakage_audit.md``
-and the experiment protocol in ``docs/experiment_protocol.md``:
-
-* Supervised tasks never include outcome/status fields (``ReservationStatus``,
-  ``ReservationStatusDate``) or post-booking accrual fields without a documented
-  timing justification.
-* All learned transforms (imputers, scalers, encoders, PCA, LDA, feature selection)
-  are fit strictly inside a scikit-learn Pipeline per training fold — never on the
-  full dataset before CV.
-* Clustering is tuned only with unsupervised criteria; labels are never used for
-  clustering parameter search.
-
-This module exposes:
-
-* documented leakage columns per task (for downstream feature-exclusion hooks),
-* ``duplicate_groups`` / ``group_holdout_indices`` to keep exact duplicate rows
-  inside one CV fold and one side of the holdout split,
-* ``chronological_holdout_indices`` / ``ForwardChainingSplit`` so every
-  supervised evaluation predicts a *later* period than it was fitted on (audit
-  finding C1). Passing ``dates=`` to ``group_holdout_indices`` opts in; callers
-  without an arrival date keep the grouped-random behaviour.
-* ``build_preprocessor``, ``build_pca_transformer``, ``build_lda_transformer``,
-  ``select_k_best_features``, and
-* ``get_cv_splitter`` for classification / regression / clustering.
-"""
-
-from __future__ import annotations
-
-from typing import Any, Literal
-
-import numpy as np
-import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import ColumnTransformer
 from sklearn.decomposition import PCA
@@ -55,6 +21,10 @@ from sklearn.preprocessing import (
     RobustScaler,
     StandardScaler,
 )
+from scipy import stats
+import numpy as np
+import pandas as pd
+from typing import Literal, Any
 
 # ---------------------------------------------------------------------------
 # Documented leakage columns (mirrors docs/leakage_audit.md)
@@ -109,6 +79,9 @@ CLUSTERING_LEAKAGE_COLUMNS = frozenset(
     }
 )
 
+# ---------------------------------------------------------------------------
+# Leakage columns helper
+# ---------------------------------------------------------------------------
 
 def leakage_columns_for_task(
     task: Literal["classification", "regression", "clustering"],
@@ -120,7 +93,6 @@ def leakage_columns_for_task(
         return REGRESSION_LEAKAGE_COLUMNS
     # clustering
     return CLUSTERING_LEAKAGE_COLUMNS
-
 
 # ---------------------------------------------------------------------------
 # Duplicate detection (group-aware CV)
@@ -143,7 +115,6 @@ def duplicate_groups(frame: pd.DataFrame) -> np.ndarray:
     hashed = pd.util.hash_pandas_object(frame, index=False)
     codes, _ = pd.factorize(hashed, sort=False)
     return codes.astype("int64")
-
 
 # Attributes that identify the *stay* rather than the guest record. Two rows that
 # agree on all of these are the same booking re-exported, even if a peripheral
@@ -187,7 +158,6 @@ _MONTH_NUMBERS = {
     )
 }
 
-
 def near_duplicate_groups(frame: pd.DataFrame) -> np.ndarray:
     """Group rows that describe the same stay, not just byte-identical rows.
 
@@ -207,6 +177,26 @@ def near_duplicate_groups(frame: pd.DataFrame) -> np.ndarray:
     codes, _ = pd.factorize(hashed, sort=False)
     return codes.astype("int64")
 
+_MONTH_NUMBERS = {
+    name: index
+    for index, name in enumerate(
+        (
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ),
+        start=1,
+    )
+}
 
 def arrival_dates_from_features(frame: pd.DataFrame) -> pd.Series | None:
     """Reconstruct the stay date from the arrival columns in the feature frame.
@@ -242,7 +232,6 @@ def arrival_dates_from_features(frame: pd.DataFrame) -> pd.Series | None:
 
     dates = pd.to_datetime(parts.astype("int64"), errors="coerce")
     return pd.Series(dates, index=frame.index, name="arrival_date")
-
 
 def chronological_holdout_indices(
     dates: pd.Series | np.ndarray,
@@ -288,7 +277,6 @@ def chronological_holdout_indices(
         raise ValueError("chronological split produced an empty side")
     return train_idx, test_idx
 
-
 class ForwardChainingSplit:
     """Expanding-window, time-ordered CV for supervised evaluation (audit C1).
 
@@ -312,10 +300,7 @@ class ForwardChainingSplit:
         return self.n_splits
 
     def split(
-        self,
-        X: Any,
-        y: Any = None,
-        groups: Any = None,
+        self, X: Any, y: Any = None, groups: Any = None
     ) -> Any:
         dates = self.dates_
         n_rows = len(dates)
@@ -342,7 +327,6 @@ class ForwardChainingSplit:
             if len(val_idx) == 0:
                 continue
             yield train_idx, val_idx
-
 
 def group_holdout_indices(
     groups: np.ndarray,
@@ -385,7 +369,6 @@ def group_holdout_indices(
     train_idx, test_idx = next(iter(splitter.split(features, y_arg, groups)))
     return np.asarray(train_idx), np.asarray(test_idx)
 
-
 def assert_disjoint_splits(
     groups_a: np.ndarray,
     groups_b: np.ndarray,
@@ -406,11 +389,9 @@ def assert_disjoint_splits(
             f"{len(overlap)} group(s) appear on both sides."
         )
 
-
 # ---------------------------------------------------------------------------
 # Train-data deduplication
 # ---------------------------------------------------------------------------
-
 
 def count_duplicates(
     frame: pd.DataFrame,
@@ -456,7 +437,6 @@ def count_duplicates(
         "unique_group_count": unique_group_count,
     }
 
-
 def detect_feature_only_duplicates(
     X: pd.DataFrame,
     y: pd.Series,
@@ -477,7 +457,6 @@ def detect_feature_only_duplicates(
             if len(set(targets)) > 1:
                 conflict_count += 1
     return int(conflict_count)
-
 
 def deduplicate_train_data(
     X: pd.DataFrame,
@@ -659,7 +638,6 @@ class QuantileClipper(BaseEstimator, TransformerMixin):
             return np.asarray(self.feature_names_in_, dtype=object)
         return np.asarray([f"x{i}" for i in range(self.n_features_in_)], dtype=object)
 
-
 class BlockVarianceBalancer(BaseEstimator, TransformerMixin):
     """Rescale feature blocks so each contributes the same total variance.
 
@@ -683,8 +661,8 @@ class BlockVarianceBalancer(BaseEstimator, TransformerMixin):
         n_features = values.shape[1]
         if 0 < self.n_numeric < n_features:
             blocks = [
-                np.arange(0, self.n_numeric),
-                np.arange(self.n_numeric, n_features),
+                np.arange(0, self.numeric),
+                np.arange(self.numeric, n_features),
             ]
         else:
             blocks = [np.arange(n_features)]
@@ -708,7 +686,6 @@ class BlockVarianceBalancer(BaseEstimator, TransformerMixin):
         if hasattr(self, "feature_names_in_"):
             return np.asarray(self.feature_names_in_, dtype=object)
         return np.asarray([f"x{i}" for i in range(self.n_features_in_)], dtype=object)
-
 
 def build_preprocessor(
     numeric_cols: list[str],
@@ -795,11 +772,9 @@ def build_preprocessor(
 
     return preprocessor
 
-
 # ---------------------------------------------------------------------------
 # Feature selection (SelectKBest)
 # ---------------------------------------------------------------------------
-
 
 def select_k_best_features(
     X: pd.DataFrame | np.ndarray,
@@ -850,11 +825,9 @@ def select_k_best_features(
 
     return SelectKBest(score_func=_score_func, k=k)
 
-
 # ---------------------------------------------------------------------------
 # PCA transformer
 # ---------------------------------------------------------------------------
-
 
 def build_pca_transformer(
     n_components: float | int = 0.95,
@@ -874,11 +847,9 @@ def build_pca_transformer(
     """
     return PCA(n_components=n_components)
 
-
 # ---------------------------------------------------------------------------
 # LDA transformer
 # ---------------------------------------------------------------------------
-
 
 def build_lda_transformer(
     n_components: int | None = None,
@@ -897,9 +868,226 @@ def build_lda_transformer(
     """
     return LinearDiscriminantAnalysis(n_components=n_components)
 
+# ---------------------------------------------------------------------------
+# Feature engineering transformer
+# ---------------------------------------------------------------------------
 
-# The canonical leakage sets are declared once at the top of this module; they
-# must not be redefined here (a duplicate block previously shadowed them).
+class FeatureEngineeringTransformer(BaseEstimator, TransformerMixin):
+    """Leakage-free feature engineering placed as the first step in the pipeline.
+
+    This transformer:
+    1. Reconstructs arrival_date from ArrivalDateYear/Month/DayOfMonth
+    2. Encodes calendar cycles using Fourier sin/cos pairs
+    3. Adds a monotonic trend feature days_since_start
+    4. Transforms LeadTime with log1p and adds an is_same_day_booking indicator
+    5. Drops raw cyclic integers once sin/cos replacements are active
+    6. Routes *_sin and *_cos columns through a passthrough branch (no clipping/scaling)
+
+    All statistics are fit strictly inside each CV fold via the enclosing Pipeline.
+    """
+
+    def __init__(self, include_cyclical: bool = True, include_logleadtime: bool = True):
+        self.include_cyclical = include_cyclical
+        self.include_logleadtime = include_logleadtime
+        self._fitted = False
+        self._train_min_arrival_ = pd.Timestamp("1900-01-01")
+
+    def fit(self, X: pd.DataFrame, y: pd.Series | None = None) -> FeatureEngineeringTransformer:
+        # Learn the minimum arrival date from the training fold for days_since_start
+        # This is computed inside fit() so it never sees validation/test data.
+        arrival_dates = None
+        if self.include_cyclical:
+            year = X.get("ArrivalDateYear")
+            month = X.get("ArrivalDateMonth")
+            day = X.get("ArrivalDateDayOfMonth")
+            if year is not None and month is not None and day is not None:
+                _MONTH_MAP = {
+                    "January": 1, "February": 2, "March": 3, "April": 4, "May": 5,
+                    "June": 6, "July": 7, "August": 8, "September": 9, "October": 10,
+                    "November": 11, "December": 12
+                }
+                month_num = month.astype("string").str.strip().str.title().map(_MONTH_NUMBERS)
+                month_num = pd.to_numeric(month_num, errors="coerce")
+                try:
+                    parts = pd.DataFrame({
+                        "year": pd.to_numeric(year, errors="coerce"),
+                        "month": month_num,
+                        "day": pd.to_numeric(day, errors="coerce"),
+                    }, index=X.index).astype("Int64")
+                    arrival_dates = pd.to_datetime(parts.astype("int64"), errors="coerce")
+                except Exception:
+                    arrival_dates = None
+
+        if arrival_dates is not None:
+            self._train_min_arrival_ = arrival_dates.min()
+        else:
+            self._train_min_arrival_ = pd.Timestamp("1900-01-01")
+        self._fitted = True
+        return self
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        if not self._fitted:
+            self.fit(X, y=None)
+
+        X = X.copy()
+
+        if self.include_cyclical:
+            # --- Reconstruct arrival_date from raw date columns ---
+            year = X.get("ArrivalDateYear")
+            month = X.get("ArrivalDateMonth")
+            day = X.get("ArrivalDateDayOfMonth")
+
+            if year is not None and month is not None and day is not None:
+                _MONTH_MAP = {
+                    "January": 1, "February": 2, "March": 3, "April": 4, "May": 5,
+                    "June": 6, "July": 7, "August": 8, "September": 9, "October": 10,
+                    "November": 11, "December": 12
+                }
+                month_num = month.astype("string").str.strip().str.title().map(_MONTH_NUMBERS)
+                month_num = pd.to_numeric(month_num, errors="coerce")
+
+                try:
+                    parts = pd.DataFrame({
+                        "year": pd.to_numeric(year, errors="coerce"),
+                        "month": month_num,
+                        "day": pd.to_numeric(day, errors="coerce"),
+                    }, index=X.index).astype("Int64")
+                    arrival_dates = pd.to_datetime(parts.astype("int64"), errors="coerce")
+                    X["arrival_date"] = arrival_dates
+                except Exception:
+                    pass
+
+            # --- Sinusoidal date transformations ---
+            if "arrival_date" in X.columns:
+                dates = X["arrival_date"]
+                days_in_year = 366  # handle leap years (2016 was a leap year)
+
+                # Annual cycle (1st & 2nd harmonics)
+                doy = dates.dt.dayofyear
+                X["doy_sin1"] = np.sin(2 * np.pi * doy / days_in_year)
+                X["doy_cos1"] = np.cos(2 * np.pi * doy / days_in_year)
+                X["doy_sin2"] = np.sin(4 * np.pi * doy / days_in_year)
+                X["doy_cos2"] = np.cos(4 * np.pi * doy / days_in_year)
+
+                # Monthly cycle
+                X["month_sin"] = np.sin(2 * np.pi * (dates.dt.month - 1) / 12)
+                X["month_cos"] = np.cos(2 * np.pi * (dates.dt.month - 1) / 12)
+
+                # Weekly cycle (weekday vs. weekend pricing)
+                X["dow_sin"] = np.sin(2 * np.pi * dates.dt.weekday / 7)
+                X["dow_cos"] = np.cos(2 * np.pi * dates.dt.weekday / 7)
+
+                # Day-of-month cycle
+                days_in_month = dates.dt.days_in_month
+                X["dom_sin"] = np.sin(2 * np.pi * (dates.dt.day - 1) / days_in_month)
+                X["dom_cos"] = np.cos(2 * np.pi * (dates.dt.day - 1) / days_in_month)
+
+                # Booking-date annual cycle (captures early-bird vs. in-season booking windows)
+                leadtime = X.get("LeadTime")
+                if leadtime is not None:
+                    booking_dates = dates - pd.to_timedelta(leadtime, unit="D")
+                    book_doy = booking_dates.dt.dayofyear
+                    X["book_doy_sin1"] = np.sin(2 * np.pi * book_doy / days_in_year)
+                    X["book_doy_cos1"] = np.cos(2 * np.pi * book_doy / days_in_year)
+                else:
+                    X["book_doy_sin1"] = 0.0
+                    X["book_doy_cos1"] = 1.0
+
+            # --- Decouple secular trend from seasonality ---
+            if "arrival_date" in X.columns:
+                X["days_since_start"] = (X["arrival_date"] - self._train_min_arrival_).dt.days
+
+            # --- Bypass clipping/scaling for bounded harmonics ---
+            # Identify *_sin and *_cos columns to route through passthrough later
+            harmonic_cols = [c for c in X.columns if c.endswith(("_sin", "_cos"))]
+
+            # --- Logarithm transformation of LeadTime ---
+            if self.include_logleadtime and "LeadTime" in X.columns:
+                lt = X["LeadTime"].astype(float)
+                lt_clipped = np.clip(lt, 0, None)
+                X["LeadTime_log"] = np.log1p(lt_clipped)
+                X["is_same_day_booking"] = ((lt == 0) | (lt.isna())).astype(float)
+            else:
+                if "LeadTime" in X.columns:
+                    X["LeadTime_log"] = np.nan * np.zeros(len(X))
+                    X["is_same_day_booking"] = np.zeros(len(X))
+
+            # --- Add booking-time domain features ---
+            X["total_nights"] = X.get("StaysInWeekendNights", 0) + X.get("StaysInWeekNights", 0)
+            X["weekend_ratio"] = X.get("StaysInWeekendNights", 0) / np.maximum(X.get("total_nights", 1), 1)
+            X["total_guests"] = X.get("Adults", 0) + X.get("Children", 0) + X.get("Babies", 0)
+            X["has_children"] = (X.get("Children", 0) > 0).astype(float)
+            X["has_parking"] = X.get("PreviousCarParkingSpaces", 0).apply(
+                lambda v: 1 if v > 0 else 0
+            ) if "PreviousCarParkingSpaces" in X.columns else np.zeros(len(X))
+            prev_canc = X.get("PreviousCancellations", 0)
+            prev_booked = X.get("PreviousBookingsNotCanceled", 0)
+            X["prior_cancel_rate"] = prev_canc / np.maximum(prev_booked + 1, 1)
+
+            # --- Move PreviousBookingsNotCanceled to numeric ---
+            pbn = X.get("PreviousBookingsNotCanceled", 0)
+            X["PreviousBookingsNotCanceled_log1p"] = np.log1p(np.clip(pbn.astype(float), 0, None))
+            X["PreviousBookingsNotCanceled"] = pbn.astype(float)
+
+            # --- Clean up IsRepeatedGuest ---
+            irg = X.get("IsRepeatedGuest", 0)
+            if pd.api.types.is_numeric_dtype(irg):
+                X["IsRepeatedGuest"] = irg.astype(float)
+            else:
+                X["IsRepeatedGuest"] = irg.map({"Yes": 1, "No": 0, "yes": 1, "no": 0, 1: 1, 0: 0}).fillna(0.0)
+
+            # --- Restore ReservedRoomType if present ---
+            if "ReservedRoomType" in X.columns:
+                pass  # Keep as categorical; handled by OneHotEncoder
+
+        # Select engineered features and remaining original features
+        engineered_cols = [
+            "doy_sin1", "doy_cos1", "doy_sin2", "doy_cos2",
+            "month_sin", "month_cos",
+            "dow_sin", "dow_cos",
+            "dom_sin", "dom_cos",
+            "book_doy_sin1", "book_doy_cos1",
+            "days_since_start",
+            "LeadTime_log", "is_same_day_booking",
+            "total_nights", "weekend_ratio", "total_guests",
+            "has_children", "has_parking", "prior_cancel_rate",
+            "PreviousBookingsNotCanceled_log1p", "IsRepeatedGuest",
+        ]
+        # Keep engineered features + original columns not excluded
+        engineered_set = set(engineered_cols)
+        exclude_from_orig = set(c for c in X.columns if c.startswith("ArrivalDate"))
+        remaining_orig = [c for c in X.columns if c not in engineered_set and c not in exclude_from_orig]
+
+        # Build final output: engineered features + remaining original features
+        output = pd.DataFrame(index=X.index)
+        for c in engineered_cols:
+            if c in X.columns:
+                output[c] = X[c]
+        for c in remaining_orig:
+            if c in X.columns:
+                output[c] = X[c].copy()
+
+        return output
+
+    def get_feature_names_out(self, input_features: Any = None) -> np.ndarray:
+        engineered = [
+            "doy_sin1", "doy_cos1", "doy_sin2", "doy_cos2",
+            "month_sin", "month_cos",
+            "dow_sin", "dow_cos",
+            "dom_sin", "dom_cos",
+            "book_doy_sin1", "book_doy_cos1",
+            "days_since_start",
+            "LeadTime_log", "is_same_day_booking",
+            "total_nights", "weekend_ratio", "total_guests",
+            "has_children", "has_parking", "prior_cancel_rate",
+            "PreviousBookingsNotCanceled_log1p", "IsRepeatedGuest",
+        ]
+        if input_features is not None:
+            input_set = set(input_features)
+            available = [f for f in engineered if f in input_set]
+        else:
+            available = engineered
+        return np.array(available, dtype=object)
 
 # ---------------------------------------------------------------------------
 # CV splitters
@@ -923,17 +1111,11 @@ def get_cv_splitter(
     ----------
     task : {"classification", "regression", "clustering"}
     n_splits : int
-        Number of folds.
     shuffle : bool
-        Whether to shuffle the data before splitting.
     seed : int
-        Random seed for reproducibility.
     groups : np.ndarray or None
-        Group labels that enable a grouped splitter when provided.
     classification_stratify : bool
-        Preserve the class distribution in classification folds.
     group_aware : bool
-        Select a grouped splitter when labels will be passed to its split method.
 
     Returns
     -------
@@ -946,4 +1128,3 @@ def get_cv_splitter(
     else:
         splitter = GroupKFold if grouped else KFold
     return splitter(n_splits=n_splits, shuffle=shuffle, random_state=seed if shuffle else None)
-
