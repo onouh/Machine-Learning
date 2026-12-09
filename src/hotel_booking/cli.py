@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
+import traceback
 from pathlib import Path
 
 from hotel_booking.experiment.config import TaskType
@@ -48,6 +50,15 @@ def _add_pipeline_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--output-dir", type=str, default="outputs", help="Raw run dir.")
     parser.add_argument("--report-dir", type=str, default="docs/reports", help="Report dir.")
     parser.add_argument("--seed", type=int, default=42, help="Global random seed.")
+    parser.add_argument(
+        "--duplicate-handling",
+        choices=["group_folds", "deduplicate_train", "deduplicate_and_group"],
+        default="group_folds",
+        help=(
+            "Duplicate-handling mode: group_folds (default), deduplicate_train, "
+            "deduplicate_and_group."
+        ),
+    )
     parser.add_argument(
         "--no-ensemble",
         action="store_true",
@@ -155,6 +166,7 @@ def _handle_run(args: argparse.Namespace) -> int:
         timeout_sec=args.timeout,
         seed=args.seed,
         run_ensemble=not args.no_ensemble,
+        duplicate_handling=args.duplicate_handling,
     )
 
     # A missing dataset is a user error (exit 2), not a crash.
@@ -163,8 +175,12 @@ def _handle_run(args: argparse.Namespace) -> int:
     except FileNotFoundError as exc:
         print(exc)
         return 2
-    except Exception as exc:  # keep the CLI contract: report, do not traceback
-        print(f"{args.task} pipeline failed: {exc}")
+    except RuntimeError as exc:  # raised by pipeline when --task all and some tasks failed
+        print(exc)
+        return 1
+    except Exception as exc:  # unexpected: show the cause, still exit non-zero
+        print(f"{args.task} pipeline failed: {exc}", file=sys.stderr)
+        traceback.print_exc()
         return 1
 
     # ``all`` returns one result per task; single modes return their own dict.
