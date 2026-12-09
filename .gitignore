@@ -1,15 +1,24 @@
-# Python runtime/build files
+# ---------------------------------------------------------------------------
+# Python runtime and build noise
+# ---------------------------------------------------------------------------
 __pycache__/
 *.py[cod]
 *.egg-info/
-.pytest_cache/
-.ruff_cache/
-.coverage
-htmlcov/
 build/
 dist/
+.eggs/
 
+# Test, type-check and lint caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# ---------------------------------------------------------------------------
 # Local environments and secrets
+# ---------------------------------------------------------------------------
 .venv/
 venv/
 env/
@@ -17,43 +26,71 @@ env/
 .env.*
 !.env.example
 
-# Editors and notebooks
-.DS_Store
-.ipynb_checkpoints/
-.vscode/
-.idea/
+# ---------------------------------------------------------------------------
+# MLflow tracking store and experiment outputs
+# ---------------------------------------------------------------------------
+mlruns/
+mlartifacts/
+mlflow.db
+mlflow.db-*
+artifacts/mlruns/
+artifacts/mlflow.db
+artifacts/optuna_studies.db
 
-# Local source data: keep documentation/markers, never commit the raw CSV by default.
+# ---------------------------------------------------------------------------
+# Fitted models, checkpoints and serialized artifacts
+# ---------------------------------------------------------------------------
+# Model artifacts are ignored by default; force-add only a deliberately
+# selected artifact: git add -f artifacts/<file>
+artifacts/*
+!artifacts/README.md
+!artifacts/.gitkeep
+models/
+checkpoints/
+*.pkl
+*.joblib
+*.pt
+*.pth
+*.onnx
+*.h5
+*.ckpt
+*.parquet
+
+# ---------------------------------------------------------------------------
+# Generated run dumps, logs and figures
+# ---------------------------------------------------------------------------
+# Tracked report deliverables live in docs/reports/ and are committed
+# deliberately (see docs/experiment_protocol.md).
+outputs/*
+!outputs/README.md
+logs/
+# Phase-2 experiment outputs: keep the scripts and summaries, not row dumps.
+experiments/**/holdout_predictions.csv
+experiments/**/cluster_assignments.csv
+reports/figures/
+catboost_info/
+
+# Local source data: keep documentation/markers, never commit the raw CSV.
 data/raw/*
 !data/raw/README.md
 !data/raw/.gitkeep
 
-# Ignore generated processed data; keep the directory marker (negation must
-# come after the ignore rule to take effect).
+# Generated processed data; keep the directory marker (negation must come
+# after the ignore rule to take effect).
 data/processed/*
 !data/processed/.gitkeep
 
-# Generated models and fitted preprocessing pipelines are ignored by default.
-# To track a specifically selected artifact, use: git add -f artifacts/<file>
-artifacts/*
-!artifacts/README.md
-!artifacts/.gitkeep
+# ---------------------------------------------------------------------------
+# Notebooks, editors and operating systems
+# ---------------------------------------------------------------------------
+.ipynb_checkpoints/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
 
-# Generated figures and metrics; commit selected report deliverables deliberately.
-outputs/eda/
-# Deduplicated sensitivity-run artifacts (reports live in docs/reports)
-outputs/dedup/
-outputs/*.csv
-
-# MLflow tracking store and Optuna studies
-artifacts/mlruns/*
-artifacts/mlflow.db
-artifacts/optuna_studies.db
-
-# Generated leaderboards and reports under docs/reports/ ARE committed as PR
-# deliverables (see docs/experiment_protocol.md); only the raw run dumps in
-# outputs/ stay ignored.
-
-# Ignore generated recommendation and report files in outputs/
-outputs/*.md
-outputs/*.json
+# ---------------------------------------------------------------------------
+# Stray JavaScript tooling (this is a Python project)
+# ---------------------------------------------------------------------------
+node_modules/
+bun.lock

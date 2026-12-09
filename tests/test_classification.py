@@ -165,7 +165,8 @@ class TestPipelineEndToEnd:
 
         summary = pd.read_csv(result["paths"]["summary_csv"])
         assert not summary.empty
-        for column in ("rank", "stage", "model_name", "roc_auc_cv_mean", "params"):
+        # Audit §2.1: PR-AUC is the ranking metric; ROC-AUC is reported alongside.
+        for column in ("rank", "stage", "model_name", "avg_precision_cv_mean", "params"):
             assert column in summary.columns
         assert "decision_threshold" in summary["params"].iloc[0]
         assert set(summary["stage"]) >= {"baseline", "optimized", "ensemble"}
@@ -174,7 +175,7 @@ class TestPipelineEndToEnd:
             tmp_path / "docs" / "reports" / "classification_leaderboard.md"
         ).read_text()
         assert "Stage Comparison Summary" in leaderboard
-        assert "Primary metric: **roc_auc**" in leaderboard
+        assert "Primary metric: **avg_precision**" in leaderboard
 
         # Higher ROC-AUC is better, so the top rank must have the largest value.
         ordered = summary.sort_values("rank")

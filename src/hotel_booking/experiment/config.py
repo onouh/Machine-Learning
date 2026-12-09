@@ -42,41 +42,50 @@ class ExperimentStage(str, Enum):
 
 
 def set_global_seed(seed: int = 42, enable_boosting_seeds: bool = True) -> None:
-    """Lock all common RNG sources to *seed* for reproducible runs.
+    """Lock the RNGs this process actually uses to *seed*.
 
-    Covers stdlib ``random``, NumPy, and the ``PYTHONHASHSEED`` environment
-    variable. Optional boosting-library seed helpers are provided as no-op
-    hooks that downstream integrators can wire to XGBoost / LightGBM once those
-    libraries are available in the environment.
+    Seeds stdlib ``random`` and NumPy's legacy global RNG, and exports
+    ``PYTHONHASHSEED`` so that **child** processes (subprocess launches, repeated
+    CLI runs) inherit the same string-hash seed.
+
+    Setting ``PYTHONHASHSEED`` here cannot change the already-running
+    interpreter: CPython reads it once at startup. For hash-order reproducibility
+    set it in the launcher or CI environment before Python starts, e.g.
+    ``PYTHONHASHSEED=42 python main.py ...`` (audit L1).
+
+    Boosting libraries are seeded **per estimator** through their own
+    ``random_state`` parameter; there is no documented process-global seed for
+    them (audit L2).
     """
     random.seed(seed)
     np.random.seed(seed)
-    os.environ["PYTHONHASHSEED"] = str(seed)
+    # Inherited by child processes; has no effect on this interpreter (see above).
+    os.environ.setdefault("PYTHONHASHSEED", str(seed))
 
-    # Boosting-library seed hooks: safe no-ops until libraries are installed.
-    _set_xgboost_seed(seed) if enable_boosting_seeds else None
-    _set_lightgbm_seed(seed) if enable_boosting_seeds else None
+    if enable_boosting_seeds:
+        _set_xgboost_seed(seed)
+        _set_lightgbm_seed(seed)
 
 
 def _set_xgboost_seed(seed: int) -> None:
-    """Best-effort seed hook for XGBoost; silently ignored if unavailable."""
-    try:
-        import xgboost as xgb  # type: ignore[import-untyped]
+    """XGBoost exposes no documented global seed; seeding is per estimator.
 
-        xgb.random.set_seed(seed)  # type: ignore[attr-defined]
-    except Exception:
-        pass
+    Kept as an explicit no-op so callers do not believe a global seed was set.
+    Pass ``random_state=seed`` to each ``XGBRegressor`` / ``XGBClassifier``.
+    """
+    return None
 
 
 def _set_lightgbm_seed(seed: int) -> None:
-    """Best-effort seed hook for LightGBM; silently ignored if unavailable."""
-    try:
-        import lightgbm as lgb  # type: ignore[import-untyped]
+    """LightGBM has no documented global seed; seeding is per estimator.
 
-        _lgbm = lgb
-        _lgbm.global_setting("random_state", seed)  # type: ignore[attr-defined]
-    except Exception:
-        pass
+    The previous implementation called ``lgb.global_setting``, which is not a
+    public LightGBM API, and swallowed every exception, so it either did nothing
+    or failed silently (audit L2). Pass ``random_state=seed`` to each
+    ``LGBMRegressor`` / ``LGBMClassifier`` instead — every factory in the
+    runners does.
+    """
+    return None
 
 
 # ---------------------------------------------------------------------------

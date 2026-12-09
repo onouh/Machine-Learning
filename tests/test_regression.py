@@ -151,13 +151,14 @@ class TestPipelineEndToEnd:
 
         summary = pd.read_csv(result["paths"]["summary_csv"])
         assert not summary.empty
-        for column in ("rank", "stage", "model_name", "rmse_cv_mean", "rmse_cv_std", "params"):
+        # Audit C2: MAE is the ranking metric; RMSE is a reported diagnostic.
+        for column in ("rank", "stage", "model_name", "mae_cv_mean", "mae_cv_std", "params"):
             assert column in summary.columns
         assert set(summary["stage"]) >= {"baseline", "optimized", "ensemble"}
 
         leaderboard = (tmp_path / "docs" / "reports" / "regression_leaderboard.md").read_text()
         assert "Stage Comparison Summary" in leaderboard
-        assert "Primary metric: **rmse**" in leaderboard
+        assert "Primary metric: **mae**" in leaderboard
 
         # Ranking must put the lowest holdout RMSE first (primary metric).
         ordered = summary.sort_values("rank")

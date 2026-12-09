@@ -34,6 +34,20 @@ CLUSTERING = "clustering"
 TASKS: tuple[str, ...] = (CLASSIFICATION, REGRESSION, CLUSTERING)
 ALL_TASKS = "all"
 
+# ---------------------------------------------------------------------------
+# Duplicate-handling mode selection
+# ---------------------------------------------------------------------------
+
+DUPE_MODE_GROUP_FOLDS = "group_folds"  # existing: groups keep duplicates together in folds
+DUPE_MODE_DEDUPLICATE_TRAIN = "deduplicate_train"  # remove exact duplicates from training data
+DUPE_MODE_DEDUPLICATE_AND_GROUP = "deduplicate_and_group"  # both: deduplicate + group folds
+
+VALID_DUPE_MODES = (
+    DUPE_MODE_GROUP_FOLDS,
+    DUPE_MODE_DEDUPLICATE_TRAIN,
+    DUPE_MODE_DEDUPLICATE_AND_GROUP,
+)
+
 DEFAULT_DATA_PATH = Path("data/raw/H2.csv")
 DEFAULT_MLFLOW_URI = "sqlite:///artifacts/metrics.db"
 
@@ -53,6 +67,9 @@ class PipelineConfig:
     seed: int = 42
     # Supervised modes: voting/stacking ensembles. Clustering: consensus partition.
     run_ensemble: bool = True
+    # Duplicate handling mode: group_folds (existing behaviour), deduplicate_train,
+    # or deduplicate_and_group. Selectable without breaking backward compatibility.
+    duplicate_handling: str = "group_folds"
 
     def __post_init__(self) -> None:
         # Accept strings from argparse and normalise to a Path once.
@@ -61,6 +78,11 @@ class PipelineConfig:
         if self.task not in (*TASKS, ALL_TASKS):
             raise ValueError(
                 f"Unsupported task {self.task!r}; expected one of {(*TASKS, ALL_TASKS)}."
+            )
+        if self.duplicate_handling not in VALID_DUPE_MODES:
+            raise ValueError(
+                f"Unsupported duplicate_handling mode {self.duplicate_handling!r}; "
+                f"expected one of {VALID_DUPE_MODES}."
             )
 
     def for_task(self, task: str) -> PipelineConfig:
@@ -107,6 +129,7 @@ def _run_classification(config: PipelineConfig) -> dict[str, Any]:
         timeout_sec=config.timeout_sec,
         seed=config.seed,
         run_ensemble=config.run_ensemble,
+        duplicate_handling=config.duplicate_handling,
     )
 
 
@@ -124,6 +147,7 @@ def _run_regression(config: PipelineConfig) -> dict[str, Any]:
         timeout_sec=config.timeout_sec,
         seed=config.seed,
         run_ensemble=config.run_ensemble,
+        duplicate_handling=config.duplicate_handling,
     )
 
 
@@ -142,6 +166,7 @@ def _run_clustering(config: PipelineConfig) -> dict[str, Any]:
         timeout_sec=config.timeout_sec,
         seed=config.seed,
         run_consensus=config.run_ensemble,
+        duplicate_handling=config.duplicate_handling,
     )
 
 
@@ -189,7 +214,31 @@ def run_pipeline(config: PipelineConfig) -> dict[str, Any]:
     """
     # "all" is a convenience meta-task, not a pipeline of its own.
     if config.task == ALL_TASKS:
-        return {task: run_pipeline(config.for_task(task)) for task in TASKS}
+        results: dict[str, Any] = {}
+        task_status: dict[str, str] = {}
+        any_failed = False
+        for task in TASKS:
+            try:
+                results[task] = run_pipeline(config.for_task(task))
+                task_status[task] = "OK"
+            except Exception as exc:
+                import traceback as _tb
+                _tb.print_exc()
+                results[task] = {"status": "FAILED", "error": str(exc)}
+                task_status[task] = "FAILED"
+                any_failed = True
+        # Print per-task status table
+        print("=" * 70)
+        print("PER-TASK STATUS TABLE")
+        print("=" * 70)
+        print(f"{'Task':<20} {'Status':<10}")
+        print("-" * 30)
+        for task in TASKS:
+            print(f"{task:<20} {task_status[task]:<10}")
+        print("=" * 70)
+        if any_failed:
+            raise RuntimeError("One or more tasks failed during --task all")
+        return results
 
     pipeline = resolve_pipeline(config.task)
 

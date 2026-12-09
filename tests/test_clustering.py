@@ -184,6 +184,25 @@ class TestPipelineEndToEnd:
         profiles = pd.read_csv(tmp_path / "outputs" / "clustering_segment_profiles.csv")
         assert not profiles.empty
 
+        # Holdout evaluation and the dominance audit are first-class outputs.
+        stability = result["cluster_stability"]
+        assert {"metric", "train", "holdout", "delta"}.issubset(stability.columns)
+        assert "size_distribution_tvd" in set(stability["metric"])
+        assert np.isfinite(result["test_metrics"]["silhouette"])
+
+        dominance = result["feature_dominance"]
+        assert not dominance.empty
+        for column in (
+            "feature",
+            "mutual_info",
+            "mutual_info_share",
+            "binary_ari",
+            "single_feature_reproduction_ari",
+        ):
+            assert column in dominance.columns
+        assert dominance["mutual_info"].is_monotonic_decreasing
+        assert (tmp_path / "outputs" / "clustering_feature_dominance.csv").exists()
+
 
 def test_write_summary_csv_empty_frame(tmp_path):
     path = write_summary_csv("clustering", pd.DataFrame(), tmp_path)

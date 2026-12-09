@@ -396,10 +396,10 @@ def split_data(
     evaluation-only.
     """
     set_global_seed(seed)
-    from hotel_booking.preprocessing.leakage import assert_disjoint_splits as _ads
     from hotel_booking.preprocessing.leakage import (
         arrival_dates_from_features as _dates,
     )
+    from hotel_booking.preprocessing.leakage import assert_disjoint_splits as _ads
     from hotel_booking.preprocessing.leakage import near_duplicate_groups as _ndg
 
     groups = _ndg(X)
@@ -719,6 +719,8 @@ def cross_validate_pipeline(
     """
     from hotel_booking.preprocessing.leakage import (
         ForwardChainingSplit as _FCS,
+    )
+    from hotel_booking.preprocessing.leakage import (
         arrival_dates_from_features as _dates,
     )
 
@@ -1188,7 +1190,8 @@ def run_optimization(
         }
         print(
             f"  best CV ROC-AUC {tuning.best_score:.4f} | promoted CV "
-            f"{cv_summary['avg_precision_cv_mean']:.4f} | holdout PR-AUC {test_metrics['avg_precision']:.4f}"
+            f"{cv_summary['avg_precision_cv_mean']:.4f} | holdout PR-AUC "
+            f"{test_metrics['avg_precision']:.4f}"
         )
 
     return results

@@ -81,6 +81,7 @@ from hotel_booking.experiment.tracker import (
 from hotel_booking.preprocessing.leakage import (
     assert_disjoint_splits,
     build_preprocessor,
+    deduplicate_train_data,
     duplicate_groups,
     group_holdout_indices,
     leakage_columns_for_task,
@@ -91,6 +92,12 @@ from hotel_booking.reporting.leaderboard import (
     write_summary_csv,
 )
 from hotel_booking.tuning.tuner import OptunaTuner, TuningResult
+from hotel_booking.utils.mlflow_utils import DEFAULT_ARTIFACT_DIR, DEFAULT_TRACKING_URI
+from hotel_booking.utils.paths import (
+    default_data_path,
+    default_output_dir,
+    default_report_dir,
+)
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -115,6 +122,46 @@ N_CONSENSUS_RUNS = 10
 CLUSTER_TEST_SIZE = 0.25
 # A partition earns full balance credit once every cluster holds >= this share.
 MIN_CLUSTER_SHARE_FOR_FULL_CREDIT = 0.10
+# Coverage gates (audit C5). A partition that leaves more than 20% of rows
+# unassigned, or that isolates a cluster smaller than 5%, is not a usable
+# segmentation and cannot win on geometry alone.
+MAX_NOISE_SHARE = 0.20
+MIN_CLUSTER_SHARE = 0.05
+
+# Split provenance attached to every logged run so the tracked reports state the
+# protocol their numbers came from (audit M5).
+SPLIT_PROTOCOL: dict[str, Any] = {}
+
+
+def record_split_protocol(
+    n_rows: int,
+    n_train: int,
+    n_holdout: int,
+    train_frame: pd.DataFrame | None = None,
+    holdout_frame: pd.DataFrame | None = None,
+) -> None:
+    """Record how the analysis sample was split."""
+    from hotel_booking.preprocessing.leakage import (
+        arrival_dates_from_features as _dates,
+    )
+
+    SPLIT_PROTOCOL.clear()
+    SPLIT_PROTOCOL.update(
+        {
+            "split_policy": "chronological_holdout",
+            "cv_policy": "bootstrap_ari_stability",
+            "grouping": "exact_duplicate_groups",
+            "data_rows": int(n_rows),
+            "train_rows": int(n_train),
+            "holdout_rows": int(n_holdout),
+        }
+    )
+    for key, frame in (("train_window", train_frame), ("holdout_window", holdout_frame)):
+        if frame is None:
+            continue
+        values = _dates(frame)
+        if values is not None:
+            SPLIT_PROTOCOL[key] = f"{values.min():%Y-%m-%d}..{values.max():%Y-%m-%d}"
 
 
 # ---------------------------------------------------------------------------
@@ -313,9 +360,16 @@ def prepare_embeddings(
     train-vs-test cluster comparison in Phase 3 is an honest generalisation
     check rather than an in-sample re-score.
     """
+    from hotel_booking.preprocessing.leakage import (
+        arrival_dates_from_features as _dates,
+    )
+
     groups = duplicate_groups(X)
+    # Chronological, like the supervised tracks: the holdout is the latest
+    # quarter of stays, so the cluster comparison is a forward check rather than
+    # an interpolation across time (audit C1).
     train_idx, test_idx = group_holdout_indices(
-        groups, test_size=test_size, seed=seed
+        groups, test_size=test_size, seed=seed, dates=_dates(X)
     )
     assert_disjoint_splits(
         groups[train_idx],
@@ -447,7 +501,10 @@ def feature_dominance_audit(
         try:
             reproduced = KMeans(n_clusters=k, random_state=seed, n_init=5).fit_predict(candidate)
             single_feature_ari[feature] = float(adjusted_rand_score(sampled_labels, reproduced))
-        except Exception:
+        except Exception as exc:
+            # A single feature that cannot be clustered must not stop the
+            # dominance analysis: record nothing for it and carry on.
+            print(f"  single-feature ARI failed for {feature}: {exc}")
             continue
 
     records: list[dict[str, Any]] = []
@@ -550,7 +607,7 @@ def log_run(
         artifact_root=artifact_root,
     )
     with tracker:
-        tracker.log_params(clean_params(params))
+        tracker.log_params(clean_params({**SPLIT_PROTOCOL, **params}))
         tracker.log_metrics(loggable_metrics(metrics))
         if artifact is not None:
             tracker.log_model_artifact(artifact, artifact_name)
@@ -649,23 +706,11 @@ def run_baseline(
         metrics["ari_stability_std"] = ari_std
         metrics["train_time_sec"] = float(time.time() - started)
 
-        # Train Score: internal geometry metrics on the training embedding
-        # (these are the same metrics clustering_metrics computes, but we label them as "train")
-        train_metrics = dict(metrics)
-
-        # Train-CV Gap: for clustering, CV is represented by bootstrap ARI stability.
-        # We compare the silhouette score (train) against the ARI stability (CV proxy).
-        # A large gap suggests the partition is overfitting to the particular sample.
-        cv_ari_mean = metrics.get("ari_stability", float("nan"))
-        train_silhouette = train_metrics.get("silhouette", float("nan"))
-        train_cv_gap = train_silhouette - cv_ari_mean if not (pd.isna(train_silhouette) or pd.isna(cv_ari_mean)) else float("nan")
-
-        # Overfit Flag: raise if silhouette drops significantly under bootstrap resampling
-        # i.e., |train_cv_gap| / |train_silhouette| > 0.20 (20% threshold)
-        overfit_flag = False
-        if not (pd.isna(train_silhouette) or pd.isna(cv_ari_mean)) and train_silhouette != 0:
-            gap_ratio = abs(train_cv_gap) / abs(train_silhouette)
-            overfit_flag = gap_ratio > 0.20
+        # Geometry is reported, not re-labelled as a second "train" score: the
+        # previous version copied the same dict under a second name, which made an
+        # in-sample number look like an independent measurement (audit M8).
+        # Generalisation is carried by the bootstrap ARI stability above and by
+        # the nearest-centroid holdout check, both of which are separate samples.
 
         run_id = log_run(
             stage=ExperimentStage.BASELINE.value,
@@ -683,14 +728,13 @@ def run_baseline(
             "model_family": model_family_from_name(name),
             "params": clean_params({"model": name, **params}),
             "metrics": metrics,
-            "train_metrics": train_metrics,
-            "train_cv_gap": train_cv_gap,
-            "overfit_flag": overfit_flag,
             "labels": labels,
         }
         print(
             f"  k={metrics['n_clusters']:.0f} silhouette {metrics['silhouette']:.4f} "
-            f"| ARI stability {ari_mean:.3f} gap={train_cv_gap:+.4f} overfit={overfit_flag}"
+            f"| ARI stability {ari_mean:.3f}"
+            f" | noise {metrics.get('noise_share', 0.0):.3f}"
+            f" | min share {metrics.get('min_cluster_share', float('nan')):.3f}"
         )
 
     return results
@@ -730,14 +774,33 @@ def run_optimization(
         print(f"[tune] {model_name} ({n_trials} trials)")
 
         def objective(trial: Any, _X: Any = None, _y: Any = None) -> float:
+            # Fit on 80% of the rows and score on the held-out 20% (audit C5).
+            # The previous objective called ``fit_predict`` on the whole embedding
+            # and returned the silhouette of those same labels on those same rows,
+            # so every trial was rewarded for fitting its own evaluation set.
             estimator = estimator_fn(trial)
-            labels = np.asarray(estimator.fit_predict(embedding))
+            split_rng = np.random.default_rng(seed)
+            order = split_rng.permutation(len(embedding))
+            cut = int(0.8 * len(embedding))
+            fit_rows, score_rows = order[:cut], order[cut:]
+            estimator.fit(embedding[fit_rows])
+            labels = np.asarray(estimator.predict(embedding[score_rows]))
             if np.unique(labels).size < 2:
                 raise ValueError("degenerate partition")
-            metrics = clustering_metrics(embedding, labels, seed=seed)
+            metrics = clustering_metrics(
+                embedding[score_rows], labels, seed=seed
+            )
             if not np.isfinite(metrics["silhouette"]):
                 raise ValueError("undefined silhouette")
-            trial.set_user_attr("silhouette", metrics["silhouette"])
+            # Coverage gates: a partition that discards most rows, or leaves a
+            # sliver cluster, is not a usable segmentation however good its
+            # geometry looks on the rows it kept.
+            if metrics.get("noise_share", 0.0) > MAX_NOISE_SHARE:
+                raise ValueError("noise share exceeds the coverage gate")
+            if metrics.get("min_cluster_share", 1.0) < MIN_CLUSTER_SHARE:
+                raise ValueError("min cluster share below the coverage gate")
+            trial.set_user_attr("heldout_silhouette", metrics["silhouette"])
+            trial.set_user_attr("heldout_noise_share", metrics["noise_share"])
             return float(metrics["silhouette"])
 
         tracker = ExperimentTracker(
@@ -786,20 +849,6 @@ def run_optimization(
             metrics["ari_stability"] = ari_mean
             metrics["ari_stability_std"] = ari_std
 
-            # Train Score: internal geometry on the full embedding
-            train_metrics = dict(metrics)
-
-            # Train-CV Gap: compare silhouette (train) vs ARI stability (CV proxy)
-            cv_ari_mean = metrics.get("ari_stability", float("nan"))
-            train_silhouette = train_metrics.get("silhouette", float("nan"))
-            train_cv_gap = train_silhouette - cv_ari_mean if not (pd.isna(train_silhouette) or pd.isna(cv_ari_mean)) else float("nan")
-
-            # Overfit Flag: silhouette drop beyond 20% of the train value
-            overfit_flag = False
-            if not (pd.isna(train_silhouette) or pd.isna(cv_ari_mean)) and train_silhouette != 0:
-                gap_ratio = abs(train_cv_gap) / abs(train_silhouette)
-                overfit_flag = gap_ratio > 0.20
-
             params = clean_params(
                 {
                     "model": model_name,
@@ -807,7 +856,7 @@ def run_optimization(
                     "sample_rows": float(embedding.shape[0]),
                 }
             )
-            tracker.log_params(params)
+            tracker.log_params({**SPLIT_PROTOCOL, **params})
             tracker.log_metrics(
                 loggable_metrics({**metrics, "n_trials": float(tuning.n_completed_trials)})
             )
@@ -818,15 +867,13 @@ def run_optimization(
             "params": params,
             "best_params": dict(tuning.best_params),
             "metrics": metrics,
-            "train_metrics": train_metrics,
-            "train_cv_gap": train_cv_gap,
-            "overfit_flag": overfit_flag,
             "labels": labels,
             "n_trials": tuning.n_completed_trials,
         }
         print(
-            f"  best silhouette {tuning.best_score:.4f} | k="
-            f"{metrics['n_clusters']:.0f} | ARI stability {ari_mean:.3f} gap={train_cv_gap:+.4f} overfit={overfit_flag}"
+            f"  best held-out silhouette {tuning.best_score:.4f} | k="
+            f"{metrics['n_clusters']:.0f} | ARI stability {ari_mean:.3f}"
+            f" | noise {metrics.get('noise_share', 0.0):.3f}"
         )
 
     return results
@@ -1145,11 +1192,11 @@ def write_segment_report(
 # ---------------------------------------------------------------------------
 
 def run_clustering_pipeline(
-    data_path: str = "data/raw/H2.csv",
-    mlflow_uri: str = "sqlite:///artifacts/metrics.db",
-    artifact_root: str = "artifacts",
-    output_dir: str = "outputs",
-    report_dir: str = "docs/reports",
+    data_path: str | Path = str(default_data_path()),
+    mlflow_uri: str = DEFAULT_TRACKING_URI,
+    artifact_root: str = str(DEFAULT_ARTIFACT_DIR),
+    output_dir: str = str(default_output_dir()),
+    report_dir: str = str(default_report_dir()),
     n_trials: int = 20,
     timeout_sec: int = 900,
     seed: int = SEED,
@@ -1158,7 +1205,8 @@ def run_clustering_pipeline(
     baseline_candidates_override: list[
         tuple[str, dict[str, Any], Callable[..., Any]]
     ] | None = None,
-    run_consensus: bool = True,
+        run_consensus: bool = True,
+    duplicate_handling: str = "group_folds",
 ) -> dict[str, Any]:
     """Run the complete clustering pipeline and write the tracked reports.
 
@@ -1167,21 +1215,37 @@ def run_clustering_pipeline(
     """
     # Step 0 — Lock every random source so runs are reproducible.
     set_global_seed(seed)
-
     print("=" * 70)
     print("CLUSTERING PIPELINE — booking segments")
-    print("=" * 70)
-
     # Step 1 — Load, validate and draw the deterministic analysis subsample
     # (quadratic clustering methods make the full 79k rows impractical).
     X, frame, feature_cols = load_and_prepare_data(data_path, n_rows=n_rows, seed=seed)
     print(f"[data] analysis rows={len(X)} (of {len(frame)}) features={len(feature_cols)}")
-
     # Step 2 — Split first, then fit preprocessing + PCA on the training part
     # only. The holdout is used exactly once, to assign and score clusters.
     prepared = prepare_embeddings(X, feature_cols, pca_components, seed=seed)
     embedding = prepared["train"]
     embedding_test = prepared["test"]
+    record_split_protocol(
+        len(X),
+        int(embedding.shape[0]),
+        int(embedding_test.shape[0]),
+        prepared.get("X_train"),
+        prepared.get("X_test"),
+    )
+    # Step 2b — Optional train-only deduplication
+    if duplicate_handling in ("deduplicate_train", "deduplicate_and_group"):
+        groups = duplicate_groups(X)
+        X_dedup, _, groups_dedup, dedup_telemetry = deduplicate_train_data(
+            X, None, groups, duplicate_handling=duplicate_handling
+        )
+        print(
+            f"[dedup] mode={dedup_telemetry['mode']} "
+            f"raw={dedup_telemetry['raw_row_count']} "
+            f"dedup={dedup_telemetry['deduplicated_row_count']} "
+            f"removed={dedup_telemetry['exact_duplicates_removed']} "
+            f"conflicts={dedup_telemetry['conflicting_label_duplicates']}"
+        )
     explained = prepared["explained"]
     print(
         f"[embed] PCA components={explained['pca_components']:.0f} "
@@ -1273,6 +1337,15 @@ def run_clustering_pipeline(
     )
     dominance_path = Path(output_dir) / "clustering_feature_dominance.csv"
     dominance.to_csv(dominance_path, index=False)
+    # Gate promotion: reject if any feature's binary ARI indicates a trivial
+    # binary split that disguises classification (binary ARI close to 1.0).
+    max_binary_ari = float(dominance["binary_ari"].max())
+    if not np.isnan(max_binary_ari) and max_binary_ari >= 0.9:
+        raise RuntimeError(
+            f"Feature-dominance gate failed: max binary ARI {max_binary_ari:.3f} indicates "
+            f"a binary split that disguises classification. Feature: "
+            f"{dominance.loc[dominance['binary_ari'].idxmax(), 'feature']}."
+        )
     dominance_md = write_dominance_report(dominance, best_name, report_dir)
     print(f"[dominance] top feature: {dominance.iloc[0]['feature']} "
           f"(share {dominance.iloc[0]['mutual_info_share']:.3f})")

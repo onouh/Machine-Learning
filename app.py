@@ -5,13 +5,14 @@ from pathlib import Path
 import streamlit as st
 
 from hotel_booking.services.analysis import analyze_dataset
+from hotel_booking.utils.paths import default_data_path
 
 st.set_page_config(page_title="Hotel Booking ML", page_icon="🏨", layout="wide")
 st.title("City Hotel Booking ML")
 st.caption("Analysis UI scaffold — modeling and inference workflows are tracked in TASK.md.")
 
 with st.sidebar:
-    data_path = st.text_input("H2 CSV path", value="data/raw/H2.csv")
+    data_path = st.text_input("H2 CSV path", value=str(default_data_path()))
 
 path = Path(data_path)
 if not path.is_file():

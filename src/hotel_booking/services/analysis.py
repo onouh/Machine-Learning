@@ -1,6 +1,5 @@
 """Shared dataset analysis service."""
 
-from pathlib import Path
 from typing import Any
 
 import pandas as pd

@@ -34,6 +34,7 @@ from hotel_booking.experiment.config import (
 )
 from hotel_booking.experiment.tracker import ExperimentTracker
 from hotel_booking.preprocessing.leakage import (
+    assert_disjoint_splits,
     build_preprocessor,
     get_cv_splitter,
     leakage_columns_for_task,
@@ -218,6 +219,16 @@ class TestZeroLeakage:
         assert "ReservationStatusDate" in leakage_columns_for_task("classification")
         assert "IsCanceled" in leakage_columns_for_task("clustering")
         assert "ADR" in leakage_columns_for_task("regression")
+        # The cancellation outcome must not predict a booking-time ADR.
+        assert "IsCanceled" in leakage_columns_for_task("regression")
+        for task in ("classification", "clustering"):
+            for column in ("BookingChanges", "DaysInWaitingList", "AssignedRoomType"):
+                assert column in leakage_columns_for_task(task), (task, column)
+
+    def test_disjoint_split_assertion_catches_overlap(self):
+        assert_disjoint_splits(np.array([1, 2]), np.array([3, 4]))
+        with pytest.raises(AssertionError, match="Duplicate-group leakage"):
+            assert_disjoint_splits(np.array([1, 2, 3]), np.array([3, 4]))
 
 
 # ---------------------------------------------------------------------------
@@ -749,6 +760,57 @@ class TestLeaderboardGeneration:
         content = md.read_text(encoding="utf-8")
         assert "Primary metric:" in content
         assert "Stage Comparison Summary" in content
+
+    def test_leaderboard_ranks_on_cv_not_holdout(self, mlflow_uri, tmp_path):
+        """The holdout metric must never decide the rank.
+
+        Run A is better on CV and worse on the holdout; run B is the reverse.
+        Ranking must follow the CV mean, otherwise the "untouched" test set has
+        become the model selector.
+        """
+        db_path = tmp_path / "ranking.db"
+        uri = f"sqlite:///{db_path}"
+
+        good_cv = ExperimentTracker(
+            task="classification",
+            stage=ExperimentStage.BASELINE.value,
+            model_name="GoodCV",
+            model_family="forest",
+            uri=uri,
+            artifact_root=str(tmp_path / "artifacts"),
+        )
+        with good_cv:
+            good_cv.log_metrics({
+                "accuracy": 0.70,
+                "accuracy_cv_mean": 0.90,
+                "accuracy_cv_std": 0.01,
+            })
+
+        good_holdout = ExperimentTracker(
+            task="classification",
+            stage=ExperimentStage.BASELINE.value,
+            model_name="GoodHoldout",
+            model_family="forest",
+            uri=uri,
+            artifact_root=str(tmp_path / "artifacts"),
+        )
+        with good_holdout:
+            good_holdout.log_metrics({
+                "accuracy": 0.95,
+                "accuracy_cv_mean": 0.80,
+                "accuracy_cv_std": 0.01,
+            })
+
+        frame, _, _ = generate_leaderboard(
+            task="classification",
+            primary_metric="accuracy",
+            raw_output_dir=str(tmp_path / "outputs"),
+            report_dir=str(tmp_path / "docs" / "reports"),
+        )
+
+        assert frame.iloc[0]["model_name"] == "GoodCV"
+        assert frame.iloc[0]["_holdout_value"] == pytest.approx(0.70)
+        assert frame.iloc[0]["_primary_value"] == pytest.approx(0.90)
 
     def test_leaderboard_ranking_order(self, synthetic_classification, mlflow_uri, tmp_path):
         """Higher accuracy runs rank better (lower rank number)."""

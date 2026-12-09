@@ -480,7 +480,6 @@ def write_task_report(
     lower_better = metric == "mae"
     direction = "lower is better" if lower_better else "higher is better"
     std_col = f"{metric}_cv_std"
-    std = best.get(std_col)
     width = _encoded_width()
 
     rows: list[tuple[str, str]] = [
@@ -718,7 +717,8 @@ def write_final_recommendation(report_dir: str | Path = "docs/reports") -> Path 
         "Every value below is read back from those files. Do not edit by hand:",
         "re-run the pipeline to refresh this page.",
         "",
-        "| Mode | Winner | Stage | Ranking metric | CV mean (selection) | CV std | Holdout | Δ vs best baseline (metric units) |",
+        "| Mode | Winner | Stage | Ranking metric | CV mean (selection) | CV std | "
+        "Holdout | Δ vs best baseline (metric units) |",
         "|------|--------|-------|----------------|---------------------|--------|---------|------------------------------------|",
     ]
     for task, table in tables.items():
@@ -733,7 +733,8 @@ def write_final_recommendation(report_dir: str | Path = "docs/reports") -> Path 
         except (TypeError, ValueError):
             delta_text = "—"
         lines.append(
-            "| {mode} | {model} | {stage} | `{metric}` | {cv} | {std} | {holdout} | {delta} |".format(
+            "| {mode} | {model} | {stage} | `{metric}` | {cv} | {std} | {holdout} | "
+            "{delta} |".format(
                 mode=_TASK_TITLES[task],
                 model=best.get("model_name"),
                 stage=best.get("stage"),

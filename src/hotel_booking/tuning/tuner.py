@@ -23,6 +23,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+import numpy as np
+
 from hotel_booking.experiment.config import ExperimentStage, TaskType
 from hotel_booking.experiment.tracker import ExperimentTracker
 
@@ -120,6 +122,7 @@ class OptunaTuner:
         objective_fn: Callable[[Any, Any, Any], float] | None = None,
         primary_metric: str = "",
         secondary_metrics: dict[str, float] | None = None,
+        scoring: str | None = None,
     ) -> None:
         self.task = TaskType(task).value
         self.model_family = model_family
@@ -135,6 +138,8 @@ class OptunaTuner:
         self.objective_fn = objective_fn
         self.primary_metric = primary_metric
         self.secondary_metrics = secondary_metrics or {}
+        # Only used by the built-in supervised objective (no objective_fn).
+        self.scoring = scoring
 
         self._study = None
         self._result: TuningResult | None = None
@@ -249,13 +254,14 @@ class OptunaTuner:
                 if estimator is None:
                     raise ValueError("Estimator factory returned None")
 
-                # Supervised path: fit + score on train (CV would be injected by downstream)
                 if self.task in (TaskType.CLASSIFICATION.value, TaskType.REGRESSION.value):
-                    estimator.fit(X, y, **fit_params)
-                    if self.task == TaskType.CLASSIFICATION.value:
-                        score = float(estimator.score(X, y))
-                    else:
-                        score = float(estimator.score(X, y))
+                    # Fold-safe default: score the candidate on held-out folds.
+                    # The previous implementation fitted on the whole training
+                    # matrix and scored the same rows, which (a) measured
+                    # memorisation and (b) crashed on mixed-type frames, making
+                    # every trial return the degenerate sentinel. Callers that
+                    # need per-family pipelines inject ``objective_fn``.
+                    score = self._supervised_cv_objective(trial, estimator, X, y, fit_params)
                 else:
                     # Clustering: fit and compute unsupervised score; handle degenerate configs
                     score = self._clustering_objective(trial, estimator, X)
@@ -301,6 +307,31 @@ class OptunaTuner:
                     pass
             # Return a worst-case score so the study can continue.
             return self._degenerate_score()
+
+    def _supervised_cv_objective(self, trial, estimator, X, y, fit_params: dict[str, Any]) -> float:
+        """Mean CV score for a bare estimator, oriented for Optuna.
+
+        Classification uses stratified folds; regression uses shuffled K-fold.
+        The score is the estimator's own ``score`` (accuracy / R²), or the
+        injected scorer. For ``direction="minimize"`` the mean is negated so
+        Optuna still maximises.
+        """
+        from sklearn.model_selection import KFold, StratifiedKFold, cross_val_score
+
+        if y is None:
+            raise ValueError(
+                "Supervised tuning needs a target; pass objective_fn for custom metrics."
+            )
+        n_splits = 3
+        if self.task == TaskType.CLASSIFICATION.value:
+            cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=self.seed)
+        else:
+            cv = KFold(n_splits=n_splits, shuffle=True, random_state=self.seed)
+        scores = cross_val_score(
+            estimator, X, y, cv=cv, scoring=self.scoring, fit_params=fit_params or None
+        )
+        mean = float(np.mean(scores))
+        return mean if self.direction == "maximize" else -mean
 
     def _clustering_objective(self, trial, estimator, X) -> float:
         """Unsupervised clustering score with degenerate-config penalization."""

@@ -541,6 +541,8 @@ def cross_validate_pipeline(
     """
     from hotel_booking.preprocessing.leakage import (
         ForwardChainingSplit as _FCS,
+    )
+    from hotel_booking.preprocessing.leakage import (
         arrival_dates_from_features as _dates,
     )
 

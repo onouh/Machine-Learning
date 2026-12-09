@@ -6,6 +6,14 @@ Produces a small, reviewable set of figures plus a per-column summary table::
 
 Every figure is skipped (rather than failing) when the columns it needs are
 absent, so the report also works on partial datasets.
+
+.. warning::
+   These are **full-population diagnostics** (audit M11). They include rows the
+   models exclude — ``ADR = 0`` complimentary stays, and the leakage columns
+   (``ReservationStatus``, ``ReservationStatusDate``, ...). They describe the
+   raw export, not the analysis population. Every table written here carries a
+   ``population`` column saying so; do not cite these figures as evidence about
+   the modelling sample without recomputing them on that sample.
 """
 
 from __future__ import annotations
@@ -21,6 +29,7 @@ from pandas.api.types import is_numeric_dtype
 
 from hotel_booking.data.load import load_dataset
 from hotel_booking.data.validate import validate_schema
+from hotel_booking.utils.paths import default_data_path, default_output_dir
 
 TARGET = "IsCanceled"
 DPI = 140
@@ -236,6 +245,10 @@ def write_summary(frame: pd.DataFrame, path: Path) -> Path:
     for column in frame.columns:
         series = frame[column]
         row: dict[str, Any] = {
+            # Explicit provenance (audit M11): this is the raw export, including
+            # ADR=0 rows and leakage columns the models do not train on.
+            "population": "full_dataset_including_excluded_rows",
+            "population_rows": int(len(frame)),
             "column": column,
             "dtype": str(series.dtype),
             "missing": int(series.isna().sum()),
@@ -266,7 +279,7 @@ def write_summary(frame: pd.DataFrame, path: Path) -> Path:
 
 def run_eda(
     data_path: str | Path,
-    output_dir: str | Path = "outputs/eda",
+    output_dir: str | Path = default_output_dir() / "eda",
 ) -> dict[str, Path]:
     """Build the EDA report for *data_path* and return the written files."""
     frame = load_dataset(data_path)
@@ -299,8 +312,8 @@ def run_eda(
 def main() -> int:
     """CLI for ``python -m hotel_booking.data.eda``."""
     parser = argparse.ArgumentParser(description="Write EDA figures for the H2 dataset.")
-    parser.add_argument("--data", type=Path, default=Path("data/raw/H2.csv"))
-    parser.add_argument("--out", type=Path, default=Path("outputs/eda"))
+    parser.add_argument("--data", type=Path, default=default_data_path())
+    parser.add_argument("--out", type=Path, default=default_output_dir() / "eda")
     args = parser.parse_args()
 
     try:

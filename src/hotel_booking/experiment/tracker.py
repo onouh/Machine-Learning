@@ -33,23 +33,30 @@ from hotel_booking.experiment.config import (
     model_family_from_name,
     utc_now_iso,
 )
+from hotel_booking.utils.mlflow_utils import (
+    DEFAULT_TRACKING_URI,
+    MlflowSettings,
+    configure_mlflow,
+    ensure_experiment,
+    resolve_artifact_root,
+    resolve_tracking_uri,
+)
+from hotel_booking.utils.paths import default_output_dir
 
 # ---------------------------------------------------------------------------
 # Constants & defaults
 # ---------------------------------------------------------------------------
 
-DEFAULT_URI = "sqlite:///" + str(Path("artifacts/metrics.db").resolve())
+#: Kept for callers that imported the tracker-level constant; the single source
+#: of truth is ``hotel_booking.utils.mlflow_utils``.
+DEFAULT_URI = DEFAULT_TRACKING_URI
 # Fallback location for the raw run dump used when MLflow is unavailable.
-RAW_OUTPUT_DIR = Path("outputs")
+RAW_OUTPUT_DIR = default_output_dir()
 
 
-def _ensure_sqlite_uri(uri: str | Path) -> str:
-    """Coerce a URI to sqlite:/// format required by MLflow 3.x."""
-    raw = str(uri)
-    if raw.startswith("sqlite:"):
-        return raw
-    path = Path(raw).resolve()
-    return f"sqlite:///{path}"
+def normalize_tracking_uri(uri: str | Path | None = None) -> str:
+    """Accept MLflow tracking URIs and bare paths to local SQLite databases."""
+    return resolve_tracking_uri(uri)
 
 
 # ---------------------------------------------------------------------------
@@ -92,7 +99,7 @@ class ExperimentTracker:
             task="classification",
             stage="baseline",
             model_name="XGBClassifier",
-            uri="artifacts/metrics.db",
+            uri="mlflow.db",
         ) as tracker:
             tracker.log_param("n_estimators", 100)
             tracker.log_metric("accuracy", 0.85)
@@ -115,8 +122,8 @@ class ExperimentTracker:
         self.model_name = model_name
         self.model_family = model_family or model_family_from_name(model_name)
 
-        self.uri = _ensure_sqlite_uri(uri or DEFAULT_URI)
-        self.artifact_root = Path(artifact_root or "artifacts").resolve()
+        self.uri = resolve_tracking_uri(uri)
+        self.artifact_root = resolve_artifact_root(artifact_root)
         self.parent_run_id = parent_run_id
 
         self.run_id: str | None = None
@@ -133,20 +140,18 @@ class ExperimentTracker:
     def __enter__(self) -> ExperimentTracker:
         from mlflow.tracking import MlflowClient
 
-        os.environ["MLFLOW_TRACKING_URI"] = self.uri
-        self._client = MlflowClient()
+        configure_mlflow(self.uri, self.artifact_root)
+        self._client = MlflowClient(tracking_uri=self.uri)
 
-        experiment_name = self._experiment_name
-        try:
-            experiment = self._client.get_experiment_by_name(experiment_name)
-            if experiment is None:
-                experiment_id = self._client.create_experiment(
-                    experiment_name, artifact_location=str(self.artifact_root)
+        experiment_id = os.getenv("MLFLOW_EXPERIMENT_ID")
+        if not experiment_id:
+            try:
+                experiment_id = ensure_experiment(
+                    self._experiment_name,
+                    settings=MlflowSettings(self.uri, self.artifact_root),
                 )
-            else:
-                experiment_id = experiment.experiment_id
-        except Exception:
-            experiment_id = 0
+            except Exception:
+                experiment_id = "0"
 
         run_name = f"{self.task}-{self.stage}-{self.model_name}"
         run = self._client.create_run(experiment_id=experiment_id, run_name=run_name)
@@ -341,20 +346,25 @@ class ExperimentTracker:
         Falls back to reading ``outputs/<task>_all_runs.csv`` when the MLflow
         store is unavailable, so reporting works without a live server.
         """
-        uri = os.environ.get("MLFLOW_TRACKING_URI", DEFAULT_URI)
-        if not uri.startswith("sqlite:"):
-            uri = _ensure_sqlite_uri(uri)
+        task = TaskType(task).value
+        uri = normalize_tracking_uri(os.getenv("MLFLOW_TRACKING_URI", DEFAULT_URI))
 
         try:
             from mlflow.tracking import MlflowClient
 
             client = MlflowClient(tracking_uri=uri)
-            experiment = client.get_experiment_by_name(f"hotel-booking-{task}")
+            experiment_id = os.getenv("MLFLOW_EXPERIMENT_ID")
+            experiment = (
+                client.get_experiment(experiment_id)
+                if experiment_id
+                else client.get_experiment_by_name(f"hotel-booking-{task}")
+            )
             if experiment is None:
                 return pd.DataFrame()
 
             runs = client.search_runs(
                 experiment_ids=[experiment.experiment_id],
+                filter_string=f"tags.task = '{task}'" if experiment_id else "",
                 order_by=["start_time DESC"],
             )
             rows = []
