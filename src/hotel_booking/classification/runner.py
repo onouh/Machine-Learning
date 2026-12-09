@@ -90,6 +90,7 @@ from hotel_booking.preprocessing.leakage import (
     build_lda_transformer,
     build_pca_transformer,
     build_preprocessor,
+    deduplicate_train_data,
     duplicate_groups,
     get_cv_splitter,
     group_holdout_indices,
@@ -98,6 +99,12 @@ from hotel_booking.preprocessing.leakage import (
 )
 from hotel_booking.reporting.leaderboard import generate_leaderboard, write_summary_csv
 from hotel_booking.tuning.tuner import OptunaTuner, TuningResult
+from hotel_booking.utils.mlflow_utils import DEFAULT_ARTIFACT_DIR, DEFAULT_TRACKING_URI
+from hotel_booking.utils.paths import (
+    default_data_path,
+    default_output_dir,
+    default_report_dir,
+)
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -105,11 +112,47 @@ from hotel_booking.tuning.tuner import OptunaTuner, TuningResult
 
 TARGET_COLUMN = "IsCanceled"
 LEAKAGE_COLS = leakage_columns_for_task("classification")
-EXCLUDED_FEATURES = set(LEAKAGE_COLS)
+# ``Company`` is 95.34% missing and the remainder is an agent-company identifier
+# rather than a booking attribute (audit M6 / §3.3).
+EXCLUDED_FEATURES = set(LEAKAGE_COLS) | {"Company"}
 
 SEED = 42
-PRIMARY_METRIC = "roc_auc"
+# PR-AUC, not ROC-AUC: the positive class (cancellation) is the costly one and
+# ROC-AUC is prior-insensitive (audit §2.1).
+PRIMARY_METRIC = "avg_precision"
 THRESHOLD_GRID = np.linspace(0.05, 0.95, 91)
+
+# Split provenance attached to every logged run, so the tracked reports can
+# state the protocol their numbers were produced under instead of leaving the
+# reader to infer it (audit M5). Populated once per pipeline run.
+SPLIT_PROTOCOL: dict[str, Any] = {}
+
+
+def record_split_protocol(X_train: pd.DataFrame, X_test: pd.DataFrame) -> None:
+    """Record how rows were split, for the run log and the report headers."""
+    from hotel_booking.preprocessing.leakage import (
+        arrival_dates_from_features as _dates,
+    )
+
+    SPLIT_PROTOCOL.clear()
+    SPLIT_PROTOCOL.update(
+        {
+            "split_policy": "chronological_holdout",
+            "cv_policy": "forward_chaining_group_disjoint",
+            "grouping": "near_duplicate_booking_key",
+            "data_rows": int(len(X_train) + len(X_test)),
+            "train_rows": int(len(X_train)),
+            "holdout_rows": int(len(X_test)),
+        }
+    )
+    train_dates, test_dates = _dates(X_train), _dates(X_test)
+    if train_dates is not None and test_dates is not None:
+        SPLIT_PROTOCOL["train_window"] = (
+            f"{train_dates.min():%Y-%m-%d}..{train_dates.max():%Y-%m-%d}"
+        )
+        SPLIT_PROTOCOL["holdout_window"] = (
+            f"{test_dates.min():%Y-%m-%d}..{test_dates.max():%Y-%m-%d}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -201,15 +244,14 @@ def available_model_factories() -> dict[str, Callable[..., Any]]:
             random_state=SEED,
             verbose=-1,
         )
-    # New: QuadraticDiscriminantAnalysis
     from sklearn.discriminant_analysis import QuadraticDiscriminantAnalysis
 
-    factories["QDA"] = lambda **kw: QuadraticDiscriminantAnalysis(**kw)
-    # New: GaussianNB
+    factories["QDA"] = _factory(
+        QuadraticDiscriminantAnalysis, reg_param=0.1
+    )
     from sklearn.naive_bayes import GaussianNB
 
     factories["GaussianNB"] = lambda **kw: GaussianNB(**kw)
-    # New: SGDClassifier
     from sklearn.linear_model import SGDClassifier
 
     factories["SGDClassifier"] = lambda **kw: SGDClassifier(random_state=SEED, **kw)
@@ -270,15 +312,18 @@ TUNING_SPACES: dict[str, Callable[[Any], dict[str, Any]]] = {
         "reg_lambda": t.suggest_float("reg_lambda", 1e-8, 10.0, log=True),
         "class_weight": t.suggest_categorical("class_weight", ["none", "balanced"]),
     },
-    # New: LDA component search (integer, limited by n_classes - 1)
+    "QDA": lambda t: {
+        "reg_param": t.suggest_float("reg_param", 1e-3, 0.5),
+    },
+    # LDA component search (integer, limited by n_classes - 1)
     "LDA": lambda t: {
         "n_components": t.suggest_int("n_components", 1, 5),
     },
-    # New: PCA component search (float = fraction of variance)
+    # PCA component search (float = fraction of variance)
     "PCA": lambda t: {
         "n_components": t.suggest_float("n_components", 0.50, 0.99, step=0.05),
     },
-    # New: SelectKBest k selection
+    # SelectKBest k selection
     "SelectKBest": lambda t: {
         "k": t.suggest_int("k", 5, min(30, 100)),
     },
@@ -351,10 +396,20 @@ def split_data(
     evaluation-only.
     """
     set_global_seed(seed)
-    from hotel_booking.preprocessing.leakage import duplicate_groups as _dg
-    train_idx, test_idx = group_holdout_indices(
-        _dg(X), test_size=test_size, seed=seed, y=y
+    from hotel_booking.preprocessing.leakage import assert_disjoint_splits as _ads
+    from hotel_booking.preprocessing.leakage import (
+        arrival_dates_from_features as _dates,
     )
+    from hotel_booking.preprocessing.leakage import near_duplicate_groups as _ndg
+
+    groups = _ndg(X)
+    dates = _dates(X)
+    train_idx, test_idx = group_holdout_indices(
+        groups, test_size=test_size, seed=seed, y=y, dates=dates
+    )
+    # Automated split-first guarantee: no duplicate group may straddle the
+    # training set and the holdout.
+    _ads(groups[train_idx], groups[test_idx], label_a="train", label_b="holdout")
     return X.iloc[train_idx], X.iloc[test_idx], y.iloc[train_idx], y.iloc[test_idx]
 
 
@@ -418,13 +473,26 @@ def make_pipeline(
     sampling_strategy : float
         Desired minority/majority ratio after resampling.
     """
-    preprocessor = build_preprocessor(numeric_cols, categorical_cols, numeric_scaler=scaler)
+    # Rare ``Country`` / ``Agent`` levels are folded into one bucket instead of
+    # each getting its own memorisation-sized dummy (audit M6).
+    preprocessor = build_preprocessor(
+        numeric_cols, categorical_cols, numeric_scaler=scaler, min_frequency=50
+    )
     if not get_tags(model).input_tags.sparse:
         # One-hot encoding of H2's categorical columns stays sparse (132 columns
         # for a 3k-row sample), which HistGradientBoosting* and MLPClassifier
         # reject. Mirror the regression pipeline's dense-output guard.
         preprocessor.set_params(sparse_threshold=0)
     steps = [("preprocessor", preprocessor)]
+    # QDA requires full-rank covariance matrices. One-hot encoded features can
+    # produce collinear / rank-deficient columns; VarianceThreshold(0.0) drops
+    # zero-variance (constant) columns and reg_param>=0.1 regularises the
+    # remaining covariance. Only add this for QDA to avoid changing other
+    # models' behaviour.
+    if type(model).__name__ == "QuadraticDiscriminantAnalysis":
+        from sklearn.feature_selection import VarianceThreshold
+
+        steps.append(("variance_threshold", VarianceThreshold(threshold=0.0)))
     if use_lda:
         steps.append(
             (
@@ -503,6 +571,25 @@ def classification_metrics(
     """
     yt = np.asarray(y_true, dtype="float64")
     ys = np.asarray(y_score, dtype="float64")
+    # Rows the model never scored carry NaN. That happens legitimately: pooled
+    # out-of-fold vectors from forward-chaining CV leave the earliest block
+    # without a prediction. Score only the rows that have one.
+    finite = np.isfinite(yt) & np.isfinite(ys)
+    yt, ys = yt[finite], ys[finite]
+    if yt.size == 0:
+        return {
+            "roc_auc": float("nan"),
+            "avg_precision": float("nan"),
+            "accuracy": float("nan"),
+            "balanced_accuracy": float("nan"),
+            "precision": float("nan"),
+            "recall": float("nan"),
+            "f1": float("nan"),
+            "log_loss": float("nan"),
+            "brier_score": float("nan"),
+            "ece": float("nan"),
+            "decision_threshold": float(threshold),
+        }
     yb = (ys >= float(threshold)).astype(int)
     return {
         "roc_auc": float(roc_auc_score(yt, ys)),
@@ -513,11 +600,40 @@ def classification_metrics(
         "recall": float(recall_score(yt, yb, zero_division=0)),
         "f1": float(f1_score(yt, yb, zero_division=0)),
         "log_loss": float(log_loss(yt, np.clip(ys, 1e-15, 1 - 1e-15))),
+        # Calibration diagnostics: the repository previously reported none, so a
+        # probability output could not be checked for reliability (audit §2.1).
+        "brier_score": float(np.mean((yt - ys) ** 2)),
+        "ece": expected_calibration_error(yt, ys),
         "decision_threshold": float(threshold),
     }
 
 
-def compute_train_metrics_classification(y_true: np.ndarray, y_score: np.ndarray) -> dict[str, float]:
+def expected_calibration_error(
+    y_true: Any,
+    y_score: Any,
+    n_bins: int = 10,
+) -> float:
+    """Return the expected calibration error over *n_bins* equal-width bins."""
+    yt = np.asarray(y_true, dtype="float64")
+    ys = np.asarray(y_score, dtype="float64")
+    if yt.size == 0:
+        return float("nan")
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    bins = np.clip(np.digitize(ys, edges[1:-1]), 0, n_bins - 1)
+    error = 0.0
+    for index in range(n_bins):
+        mask = bins == index
+        if not mask.any():
+            continue
+        error += (mask.sum() / yt.size) * abs(
+            float(yt[mask].mean()) - float(ys[mask].mean())
+        )
+    return float(error)
+
+
+def compute_train_metrics_classification(
+    y_true: np.ndarray, y_score: np.ndarray
+) -> dict[str, float]:
     """Compute classification metrics on full training data after fitting.
 
     y_true: actual labels (0/1)
@@ -560,17 +676,24 @@ def best_threshold(
 
     Returns the threshold value itself (not an index).
     """
+    # Forward-chaining CV leaves the earliest block without an out-of-fold
+    # prediction, so the OOF vector can contain NaN. Drop those rows rather than
+    # letting them poison the F1 comparison.
+    yt = np.asarray(y_true, dtype="float64")
+    yp = np.asarray(y_proba, dtype="float64")
+    valid = np.isfinite(yt) & np.isfinite(yp)
+    yt, yp = yt[valid], yp[valid]
+    if yt.size == 0:
+        return float(grid[0])
+
     best_f1 = -1.0
-    best_thresh = grid[0]
+    best_thresh = float(grid[0])
     for t in grid:
-        y_pred = (y_proba >= t).astype(int)
-        try:
-            f1 = f1_score(y_true, y_pred, zero_division=0)
-        except Exception:
-            continue
+        y_pred = (yp >= t).astype(int)
+        f1 = f1_score(yt, y_pred, zero_division=0)
         if f1 > best_f1:
             best_f1 = f1
-            best_thresh = t
+            best_thresh = float(t)
     return best_thresh
 def cross_validate_pipeline(
     pipeline: Pipeline,
@@ -594,13 +717,24 @@ def cross_validate_pipeline(
     Returns the aggregated metrics and the out-of-fold **probabilities**. The
     OOF vector is the only legitimate source for decision-threshold tuning.
     """
-    splitter = get_cv_splitter(
-        "classification",
-        n_splits=n_splits,
-        seed=seed,
-        classification_stratify=True,
-        group_aware=groups is not None,
+    from hotel_booking.preprocessing.leakage import (
+        ForwardChainingSplit as _FCS,
+        arrival_dates_from_features as _dates,
     )
+
+    dates = _dates(X)
+    if dates is not None:
+        # Forward-chaining folds: every validation block is strictly later than
+        # the data its model was fitted on (audit C1).
+        splitter: Any = _FCS(dates, n_splits=n_splits)
+    else:
+        splitter = get_cv_splitter(
+            "classification",
+            n_splits=n_splits,
+            seed=seed,
+            classification_stratify=True,
+            group_aware=groups is not None,
+        )
     fold_metrics: list[dict[str, float]] = []
     oof = np.full(len(X), np.nan, dtype="float64")
 
@@ -619,16 +753,8 @@ def cross_validate_pipeline(
         fold_metrics.append(classification_metrics(y.iloc[val_idx], proba, threshold))
 
     summary: dict[str, float] = {}
-    for metric in (
-        "roc_auc",
-        "accuracy",
-        "balanced_accuracy",
-        "precision",
-        "recall",
-        "f1",
-        "avg_precision",
-        "log_loss",
-    ):
+    metric_names = list(fold_metrics[0]) if fold_metrics else []
+    for metric in metric_names:
         values = np.array([m[metric] for m in fold_metrics], dtype="float64")
         summary[f"{metric}_cv_mean"] = float(np.nanmean(values))
         summary[f"{metric}_cv_std"] = float(np.nanstd(values))
@@ -643,6 +769,7 @@ def log_run(
     params: dict[str, Any],
     cv_summary: dict[str, float],
     test_metrics: dict[str, float],
+    in_sample_metrics: dict[str, float] | None = None,
     train_time_sec: float,
     inference_time_sec: float,
     artifact: Any | None,
@@ -651,6 +778,8 @@ def log_run(
     artifact_root: str,
 ) -> str | None:
     """Log one promoted run through the shared :class:`ExperimentTracker`."""
+    # Attach the split provenance so every reported run is self-describing.
+    params = {**SPLIT_PROTOCOL, **params}
     tracker = ExperimentTracker(
         task="classification",
         stage=stage,
@@ -661,6 +790,10 @@ def log_run(
     )
     metrics = {
         **{k: v for k, v in test_metrics.items()},
+        # In-sample fit is a diagnostic on the rows the model was fitted on, so
+        # it is logged under an explicit prefix and can never be read as a CV or
+        # holdout score (audit M8).
+        **{f"in_sample_{k}": v for k, v in (in_sample_metrics or {}).items()},
         **cv_summary,
         "train_time_sec": float(train_time_sec),
         "inference_time_sec": float(inference_time_sec),
@@ -699,86 +832,102 @@ def run_baseline(
 
     for model_name, factory in models.items():
         print(f"[baseline] {model_name}")
-        model = factory()
-        pipeline = make_pipeline(
-            model,
-            numeric_cols,
-            categorical_cols,
-            use_pca=False,
-            use_lda=False,
-            use_select_k=False,
-            balance=balance,
-            random_state=seed,
-        )
+        try:
+            model = factory()
+            pipeline = make_pipeline(
+                model,
+                numeric_cols,
+                categorical_cols,
+                use_pca=False,
+                use_lda=False,
+                use_select_k=False,
+                balance=balance,
+                random_state=seed,
+            )
 
-        started = time.time()
-        cv_summary, _ = cross_validate_pipeline(
-            pipeline, X_train, y_train, n_splits, seed, groups=groups
-        )
-        pipeline.fit(X_train, y_train)
-        train_time = time.time() - started
+            started = time.time()
+            cv_summary, oof = cross_validate_pipeline(
+                pipeline, X_train, y_train, n_splits, seed, groups=groups
+            )
+            pipeline.fit(X_train, y_train)
+            train_time = time.time() - started
 
-        # Train Score: classification metrics on full training data after fitting
-        proba = _positive_proba(pipeline, X_train)
-        train_metrics = compute_train_metrics_classification(y_train.values, proba)
+            # Threshold parity (audit M4): baselines previously reported F1 at a
+            # fixed 0.5 while tuned rows used an OOF-tuned threshold, which
+            # understated baselines and inflated the apparent gain from tuning.
+            decision_threshold = best_threshold(
+                y_train.to_numpy(), oof, THRESHOLD_GRID
+            )
 
-        started = time.time()
-        proba = _positive_proba(pipeline, X_test)
-        inference_time = time.time() - started
-        test_metrics = classification_metrics(y_test, proba, threshold=0.5)
+            # In-sample fit quality, diagnostics only: measured on the rows the
+            # model was fitted on, never used for selection (audit M8).
+            proba = _positive_proba(pipeline, X_train)
+            in_sample_metrics = compute_train_metrics_classification(
+                y_train.values, proba
+            )
 
-        # Train-CV Gap computation (for ROC-AUC, which is higher-is-better)
-        # gap = train_roc_auc - cv_roc_auc_mean
-        # Positive gap means train AUC is higher than CV (possible overoptimism)
-        # Negative gap means train AUC is lower than CV (more realistic)
-        cv_roc_auc_mean = cv_summary.get("roc_auc_cv_mean", float("nan"))
-        train_roc_auc = train_metrics.get("roc_auc", float("nan"))
-        train_cv_gap = train_roc_auc - cv_roc_auc_mean if not (pd.isna(train_roc_auc) or pd.isna(cv_roc_auc_mean)) else float("nan")
+            started = time.time()
+            proba = _positive_proba(pipeline, X_test)
+            inference_time = time.time() - started
+            # Scored once on the unmodified holdout (audit M9).
+            test_metrics = classification_metrics(
+                y_test, proba, threshold=decision_threshold
+            )
 
-        # Overfit Flag: raise if |train_cv_gap| / |cv_roc_auc_mean| > 0.15
-        # (15% gap threshold for classification ROC-AUC)
-        overfit_flag = False
-        if not (pd.isna(train_roc_auc) or pd.isna(cv_roc_auc_mean)) and cv_roc_auc_mean != 0:
-            gap_ratio = abs(train_cv_gap) / abs(cv_roc_auc_mean)
-            overfit_flag = gap_ratio > 0.15
+            params = {
+                "model": model_name,
+                "decision_threshold": decision_threshold,
+                "balance": balance,
+                **model.get_params(deep=False),
+            }
+            run_id = log_run(
+                stage=ExperimentStage.BASELINE.value,
+                model_name=model_name,
+                model_family=model_family_from_name(model_name),
+                params=params,
+                cv_summary=cv_summary,
+                test_metrics=test_metrics,
+                in_sample_metrics=in_sample_metrics,
+                train_time_sec=train_time,
+                inference_time_sec=inference_time,
+                artifact=pipeline,
+                artifact_name=f"classification_{model_name}_baseline.joblib",
+                mlflow_uri=mlflow_uri,
+                artifact_root=artifact_root,
+            )
 
-        params = {
-            "model": model_name,
-            "decision_threshold": 0.5,
-            "balance": balance,
-            **model.get_params(deep=False),
-        }
-        run_id = log_run(
-            stage=ExperimentStage.BASELINE.value,
-            model_name=model_name,
-            model_family=model_family_from_name(model_name),
-            params=params,
-            cv_summary=cv_summary,
-            test_metrics=test_metrics,
-            train_time_sec=train_time,
-            inference_time_sec=inference_time,
-            artifact=pipeline,
-            artifact_name=f"classification_{model_name}_baseline.joblib",
-            mlflow_uri=mlflow_uri,
-            artifact_root=artifact_root,
-        )
+            results[model_name] = {
+                "run_id": run_id,
+                "model_family": model_family_from_name(model_name),
+                "params": clean_params(params),
+                "cv_metrics": cv_summary,
+                "test_metrics": test_metrics,
+                "in_sample_metrics": in_sample_metrics,
+                "pipeline": pipeline,
+            }
+            print(
+                f"  CV PR-AUC {cv_summary['avg_precision_cv_mean']:.4f} ± "
+                f"{cv_summary['avg_precision_cv_std']:.4f}"
+                f" | holdout PR-AUC {test_metrics['avg_precision']:.4f}"
+                f" ROC-AUC {test_metrics['roc_auc']:.4f}"
+                f" F1 {test_metrics['f1']:.4f} @ {decision_threshold:.2f}"
+            )
 
-        results[model_name] = {
-            "run_id": run_id,
-            "model_family": model_family_from_name(model_name),
-            "params": clean_params(params),
-            "cv_metrics": cv_summary,
-            "test_metrics": test_metrics,
-            "train_metrics": train_metrics,
-            "train_cv_gap": train_cv_gap,
-            "overfit_flag": overfit_flag,
-            "pipeline": pipeline,
-        }
-        print(
-            f"  CV ROC-AUC {cv_summary['roc_auc_cv_mean']:.4f} ± {cv_summary['roc_auc_cv_std']:.4f}"
-            f" | test ROC-AUC {test_metrics['roc_auc']:.4f}"
-            f" | train ROC-AUC {train_metrics['roc_auc']:.4f} gap={train_cv_gap:+.4f} overfit={overfit_flag}"
-        )
+        except Exception as exc:
+            import traceback as _tb
+            _tb.print_exc()
+            results[model_name] = {
+                "run_id": None,
+                "model_family": model_family_from_name(model_name),
+                "params": {"model": model_name, "status": "FAILED"},
+                "cv_metrics": {},
+                "test_metrics": {},
+                "in_sample_metrics": {},
+                "pipeline": None,
+                "status": "FAILED",
+                "error": str(exc),
+            }
+            print(f"  FAILED: {exc}")
 
     return results
 
@@ -861,9 +1010,12 @@ def run_optimization(
             summary, _ = cross_validate_pipeline(
                 pipeline, X_train, y_train, tuning_folds, seed, groups=groups
             )
+            # Tune on PR-AUC: the positive class is the costly one, and ROC-AUC
+            # is prior-insensitive (audit §2.1). ROC-AUC is still logged.
+            trial.set_user_attr("mean_avg_precision", summary["avg_precision_cv_mean"])
+            trial.set_user_attr("std_avg_precision", summary["avg_precision_cv_std"])
             trial.set_user_attr("mean_roc_auc", summary["roc_auc_cv_mean"])
-            trial.set_user_attr("std_roc_auc", summary["roc_auc_cv_std"])
-            return summary["roc_auc_cv_mean"]
+            return summary["avg_precision_cv_mean"]
 
         tracker = ExperimentTracker(
             task="classification",
@@ -932,15 +1084,19 @@ def run_optimization(
                 seed,
                 groups=groups,
             )
-            if default_summary["roc_auc_cv_mean"] < tuned_summary["roc_auc_cv_mean"]:
+            if (
+                default_summary["avg_precision_cv_mean"]
+                > tuned_summary["avg_precision_cv_mean"]
+            ):
                 chosen_params: dict[str, Any] = {}
                 promotion = "default_params"
             else:
                 chosen_params = dict(tuning.best_params)
                 promotion = "tuned"
             print(
-                f"  tuning CV {tuned_summary['roc_auc_cv_mean']:.4f} vs default "
-                f"{default_summary['roc_auc_cv_mean']:.4f} -> promoting {promotion}"
+                f"  tuning CV PR-AUC {tuned_summary['avg_precision_cv_mean']:.4f} vs "
+                f"default {default_summary['avg_precision_cv_mean']:.4f} -> promoting "
+                f"{promotion}"
             )
 
             best_model = factory(**chosen_params)
@@ -976,6 +1132,9 @@ def run_optimization(
             proba = _positive_proba(pipeline, X_test)
             inference_time = time.time() - started
             test_metrics = classification_metrics(y_test, proba, threshold=decision_threshold)
+            in_sample_metrics = compute_train_metrics_classification(
+                y_train.values, _positive_proba(pipeline, X_train)
+            )
 
             tracker.log_params(
                 clean_params(
@@ -992,6 +1151,10 @@ def run_optimization(
                 loggable_metrics(
                     {
                         **test_metrics,
+                        **{
+                            f"in_sample_{k}": v
+                            for k, v in in_sample_metrics.items()
+                        },
                         **cv_summary,
                         "train_time_sec": train_time,
                         "inference_time_sec": inference_time,
@@ -1025,7 +1188,7 @@ def run_optimization(
         }
         print(
             f"  best CV ROC-AUC {tuning.best_score:.4f} | promoted CV "
-            f"{cv_summary['roc_auc_cv_mean']:.4f} | test ROC-AUC {test_metrics['roc_auc']:.4f}"
+            f"{cv_summary['avg_precision_cv_mean']:.4f} | holdout PR-AUC {test_metrics['avg_precision']:.4f}"
         )
 
     return results
@@ -1073,7 +1236,11 @@ def _top_tuned_models(
     k: int = 3,
 ) -> dict[str, dict[str, Any]]:
     ordered = sorted(
-        tuned_models.items(), key=lambda item: item[1]["cv_metrics"]["roc_auc_cv_mean"]
+        tuned_models.items(),
+        # Higher is better for PR-AUC, so the sort must be reversed. The previous
+        # ascending sort selected the three *worst* tuned models for ensembling.
+        key=lambda item: item[1]["cv_metrics"]["avg_precision_cv_mean"],
+        reverse=True,
     )
     return dict(ordered[:k])
 
@@ -1139,6 +1306,9 @@ def run_ensembles(
         proba = _positive_proba(pipeline, X_test)
         inference_time = time.time() - started
         test_metrics = classification_metrics(y_test, proba, threshold=decision_threshold)
+        in_sample_metrics = compute_train_metrics_classification(
+            y_train.values, _positive_proba(pipeline, X_train)
+        )
         params = {**params, "decision_threshold": decision_threshold, "balance": balance}
 
         run_id = log_run(
@@ -1148,6 +1318,7 @@ def run_ensembles(
             params=params,
             cv_summary=cv_summary,
             test_metrics=test_metrics,
+            in_sample_metrics=in_sample_metrics,
             train_time_sec=train_time,
             inference_time_sec=inference_time,
             artifact=pipeline,
@@ -1164,8 +1335,8 @@ def run_ensembles(
             "pipeline": pipeline,
         }
         print(
-            f"  CV ROC-AUC {cv_summary['roc_auc_cv_mean']:.4f} | "
-            f"test ROC-AUC {test_metrics['roc_auc']:.4f}"
+            f"  CV PR-AUC {cv_summary['avg_precision_cv_mean']:.4f} | "
+            f"holdout PR-AUC {test_metrics['avg_precision']:.4f}"
         )
 
     print("[ensemble] VotingClassifier (soft)")
@@ -1199,29 +1370,35 @@ def run_ensembles(
 
     print("[ensemble] WeightedBlending (OOF probabilities)")
     # Compute OOF probability predictions for each base model
-    oof_matrix = np.column_stack(
-        [
-            cross_validate_pipeline(
-                make_pipeline(
-                    factories[name](**info["best_params"]), numeric_cols, categorical_cols
-                ),
-                X_train,
-                y_train,
-                n_splits,
-                seed,
-                groups=groups,
-            )[1]
-            for name, info in top.items()
-        ]
-    )
+    oof_columns = [
+        cross_validate_pipeline(
+            make_pipeline(
+                factories[name](**info["best_params"]), numeric_cols, categorical_cols
+            ),
+            X_train,
+            y_train,
+            n_splits,
+            seed,
+            groups=groups,
+        )[1]
+        for name, info in top.items()
+    ]
+    oof_matrix = np.column_stack(oof_columns)
+    target = np.asarray(y_train, dtype="float64")
 
     from scipy.optimize import nnls
 
-    weights, _ = nnls(oof_matrix, np.asarray(y_train, dtype="float64"))
-    if weights.sum() <= 0:
-        weights = np.full(len(weights), 1.0 / len(weights))
+    # Forward-chaining CV leaves the earliest block without an out-of-fold
+    # prediction, so fit the blend weights on rows that actually have one.
+    valid = np.isfinite(oof_matrix).all(axis=1) & np.isfinite(target)
+    if int(valid.sum()) < 2:
+        weights = np.full(oof_matrix.shape[1], 1.0 / oof_matrix.shape[1])
     else:
-        weights = weights / weights.sum()
+        weights, _ = nnls(oof_matrix[valid], target[valid])
+        if weights.sum() <= 0:
+            weights = np.full(len(weights), 1.0 / len(weights))
+        else:
+            weights = weights / weights.sum()
 
     blender = WeightedAverageClassifier(
         estimators=fresh_bases(), weights=[float(w) for w in weights]
@@ -1313,11 +1490,11 @@ def class_balance_comparison(
 
 
 def run_classification_pipeline(
-    data_path: str = "data/raw/H2.csv",
-    mlflow_uri: str = "sqlite:///artifacts/metrics.db",
-    artifact_root: str = "artifacts",
-    output_dir: str = "outputs",
-    report_dir: str = "docs/reports",
+    data_path: str | Path = str(default_data_path()),
+    mlflow_uri: str = DEFAULT_TRACKING_URI,
+    artifact_root: str = str(DEFAULT_ARTIFACT_DIR),
+    output_dir: str = str(default_output_dir()),
+    report_dir: str = str(default_report_dir()),
     n_trials: int = 20,
     timeout_sec: int = 900,
     seed: int = SEED,
@@ -1334,6 +1511,7 @@ def run_classification_pipeline(
     use_select_k: bool = False,
     k: int = 20,
     balance: str = "none",
+    duplicate_handling: str = "group_folds",
 ) -> dict[str, Any]:
     """Run the complete classification pipeline and write the tracked reports.
 
@@ -1369,7 +1547,26 @@ def run_classification_pipeline(
     # Step 2 — Hold out the evaluation split once; tuning never sees it again.
     X_train, X_test, y_train, y_test = split_data(X, y, seed=seed)
     groups = train_groups(X, X_train)
+    record_split_protocol(X_train, X_test)
     print(f"[data] train={len(X_train)} test={len(X_test)}")
+    print(
+        "[split] chronological holdout "
+        f"{SPLIT_PROTOCOL.get('train_window')} -> {SPLIT_PROTOCOL.get('holdout_window')}; "
+        "forward-chaining CV"
+    )
+
+    # Step 2b — Optional train-only deduplication (per duplicate_handling mode).
+    if duplicate_handling in ("deduplicate_train", "deduplicate_and_group"):
+        X_train, y_train, groups, dedup_telemetry = deduplicate_train_data(
+            X_train, y_train, groups, duplicate_handling=duplicate_handling
+        )
+        print(
+            f"[dedup] mode={dedup_telemetry['mode']} "
+            f"raw={dedup_telemetry['raw_row_count']} "
+            f"dedup={dedup_telemetry['deduplicated_row_count']} "
+            f"removed={dedup_telemetry['exact_duplicates_removed']} "
+            f"conflicts={dedup_telemetry['conflicting_label_duplicates']}"
+        )
 
     # Step 3 — Baseline: every candidate family with default parameters.
     baseline_results = run_baseline(
@@ -1387,8 +1584,9 @@ def run_classification_pipeline(
         balance=balance,
     )
 
-    # Step 4 — Optimize: Optuna tunes each selected family, maximizing CV ROC-AUC.
-    # New: passes use_pca, use_lda, and use_select_k flags
+    # Step 4 — Optimize: Optuna tunes each selected family, maximizing CV PR-AUC
+    # (the ranking metric; ROC-AUC is reported alongside).
+    # Forward the reduction/selection flags to the tuner.
     tuned_results = run_optimization(
         X_train,
         X_test,

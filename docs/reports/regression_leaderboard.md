@@ -1,41 +1,56 @@
 # Regression Leaderboard
 
-Primary metric: **rmse**
-Generated: 2026-12-04 10:57 UTC
+Primary metric: **mae**
+
+Selection metric: **cross-validated mean** of the primary metric. The holdout column is reported for the final generalisation check and never ranks a run.
+
+**Protocol these numbers were produced under**
+
+- Split policy: `chronological_holdout`
+- CV policy: `forward_chaining_group_disjoint`
+- Duplicate grouping: `near_duplicate_booking_key`
+- Rows evaluated: `78122`
+- Training rows: `62430`
+- Holdout rows: `15692`
+- Training arrival window: `2015-07-01..2017-04-26`
+- Holdout arrival window: `2017-04-27..2017-08-31`
+- Runs ranked: 19 (11 baseline, 5 optimized, 3 ensemble)
+
+Generated: 2026-12-08 23:22 UTC
 
 ## Stage Comparison Summary
 
-| Stage | Model | Primary Metric | Secondary Metrics | % Gain over Baseline | Train Time | Inference Time |
-|-------|-------|----------------|--------------------|----------------------|------------|----------------|
-| baseline | MLPRegressor | 17.2992 | mae=11.419, mape=13.880, r2=0.780, rmse_cv=23.886 ± 13.142 | +0.00% | 268.83s | 0.301s |
-| optimized | Ridge | 19.6411 | mae=14.020, mape=16.440, r2=0.716, rmse_cv=26.563 ± 12.651 | +13.54% | 11.33s | 0.250s |
-| ensemble | WeightedBlending | 26.4720 | mae=11.078, mape=13.878, r2=0.485, rmse_cv=22.716 ± 13.645 | +53.02% | 198.42s | 0.567s |
+| Stage | Model | CV Mean (selection) | Holdout | Secondary Metrics | % Gain over Baseline | Train Time | Inference Time |
+|-------|-------|---------------------|---------|--------------------|----------------------|------------|----------------|
+| baseline | LinearSVR | 17.1862 | 18.4664 | in_sample_mae=12.932, in_sample_mape=17.289, in_sample_r2=0.470, in_sample_rmse=29.209, mae_core=18.442, mape=15.703, max_abs_error=397.275, medae=13.623, p95_abs_error=51.154, r2=0.582, rmse=25.360, rmse_core=25.162, mae_cv=17.186 ± 3.942 | +0.00% | 9.43s | 0.067s |
+| optimized | RandomForestRegressor | 16.9474 | 23.7246 | in_sample_mae=11.084, in_sample_mape=15.610, in_sample_r2=0.691, in_sample_rmse=22.282, mae_core=23.700, mape=18.112, max_abs_error=415.474, medae=17.634, p95_abs_error=62.609, r2=0.338, rmse=31.918, rmse_core=31.746, mae_cv=16.947 ± 3.092 | -1.39% | 50.12s | 0.214s |
+| ensemble | StackingRegressor | 16.6012 | 20.6770 | in_sample_mae=10.325, in_sample_mape=14.755, in_sample_r2=0.694, in_sample_rmse=22.188, mae_core=20.652, mape=16.486, max_abs_error=413.680, medae=15.418, p95_abs_error=56.595, r2=0.488, rmse=28.088, rmse_core=27.894, mae_cv=16.601 ± 2.838 | -3.40% | 163.39s | 0.285s |
 
 ## Top 10 Overall Leaderboard
 
-| Rank | Run ID | Commit | Stage | Model | Primary Metric | CV Mean | CV Std | Inference |
-|------|--------|--------|-------|-------|----------------|---------|--------|-----------|
-| 1 | 5875a57ec03b | 1dff925 | baseline | MLPRegressor | 17.2992 | 23.8861 | 13.1421 | 0.301s |
-| 2 | e9ad50a8714c | 1dff925 | optimized | Ridge | 19.6411 | 26.5630 | 12.6509 | 0.250s |
-| 3 | 82abc7ab51a6 | 1dff925 | baseline | Ridge | 19.6411 | 26.5630 | 12.6509 | 0.263s |
-| 4 | e420fa405ae8 | 1dff925 | optimized | HistGradientBoostingRegressor | 19.6865 | 23.9728 | 13.3728 | 0.568s |
-| 5 | 11d594699677 | 1dff925 | baseline | LinearSVR | 20.0741 | 27.0602 | 12.6132 | 0.375s |
-| 6 | 6486471b0d58 | 1dff925 | optimized | XGBRegressor | 22.3461 | 22.9417 | 13.5502 | 0.322s |
-| 7 | 9a64ac1a6080 | 1dff925 | optimized | ExtraTreesRegressor | 22.3777 | 28.4917 | 12.1087 | 0.542s |
-| 8 | 1c1a5a6a28ba | 1dff925 | baseline | Lasso | 26.1167 | 32.8871 | 11.0980 | 0.344s |
-| 9 | dd63d51ff4a4 | 1dff925 | ensemble | WeightedBlending | 26.4720 | 22.7157 | 13.6452 | 0.567s |
-| 10 | 2d161c2104b6 | 1dff925 | ensemble | VotingRegressor | 28.1433 | 22.9273 | 13.6170 | 2.976s |
+| Rank | Run ID | Commit | Stage | Model | CV Mean | CV Std | Holdout | Inference |
+|------|--------|--------|-------|-------|---------|--------|---------|-----------|
+| 1 | 2d90339081eb | d0ed589 | ensemble | StackingRegressor | 16.6012 | 2.8377 | 20.6770 | 0.285s |
+| 2 | 253e80bbe2a6 | d0ed589 | ensemble | VotingRegressor | 16.6855 | 3.0185 | 22.7895 | 0.320s |
+| 3 | 0f399dfaf596 | d0ed589 | ensemble | WeightedBlending | 16.8274 | 3.2195 | 22.1867 | 0.314s |
+| 4 | 89c054593dc7 | d0ed589 | optimized | RandomForestRegressor | 16.9474 | 3.0923 | 23.7246 | 0.214s |
+| 5 | 9873698e5061 | d0ed589 | baseline | LinearSVR | 17.1862 | 3.9423 | 18.4664 | 0.067s |
+| 6 | ff64446ce550 | d0ed589 | optimized | ExtraTreesRegressor | 17.2267 | 2.8051 | 23.2782 | 0.164s |
+| 7 | a4a4bdbfdb85 | d0ed589 | baseline | RandomForestRegressor | 17.2733 | 2.7635 | 20.9960 | 0.194s |
+| 8 | eed1a8f941ce | d0ed589 | optimized | XGBRegressor | 17.4064 | 2.9874 | 22.0397 | 0.106s |
+| 9 | 5158567a9fd3 | d0ed589 | optimized | HistGradientBoostingRegressor | 17.6465 | 2.6813 | 19.9630 | 0.257s |
+| 10 | 4c3bb93f455a | d0ed589 | baseline | LGBMRegressor | 17.9159 | 3.1089 | 18.6717 | 0.183s |
 
 ## Model Family Breakdown
 
 | Model Family | Best Primary Metric | Best Model | Stage |
 |--------------|---------------------|------------|-------|
-| forest | 48.1751 | RandomForestRegressor | optimized |
-| gbdt | 19.6865 | HistGradientBoostingRegressor | optimized |
-| linear | 20.0741 | LinearSVR | baseline |
-| neural | 17.2992 | MLPRegressor | baseline |
-| other | 19.6411 | Ridge | optimized |
-| stacking | 28.1433 | VotingRegressor | ensemble |
+| forest | 16.9474 | RandomForestRegressor | optimized |
+| gbdt | 17.4064 | XGBRegressor | optimized |
+| linear | 17.1862 | LinearSVR | baseline |
+| neural | 18.7316 | MLPRegressor | baseline |
+| other | 16.8274 | WeightedBlending | ensemble |
+| stacking | 16.6012 | StackingRegressor | ensemble |
 
 ---
 

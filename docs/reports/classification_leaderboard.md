@@ -1,41 +1,56 @@
 # Classification Leaderboard
 
-Primary metric: **roc_auc**
-Generated: 2026-12-04 22:27 UTC
+Primary metric: **avg_precision**
+
+Selection metric: **cross-validated mean** of the primary metric. The holdout column is reported for the final generalisation check and never ranks a run.
+
+**Protocol these numbers were produced under**
+
+- Split policy: `chronological_holdout`
+- CV policy: `forward_chaining_group_disjoint`
+- Duplicate grouping: `near_duplicate_booking_key`
+- Rows evaluated: `79330`
+- Training rows: `63263`
+- Holdout rows: `16067`
+- Training arrival window: `2015-07-01..2017-04-25`
+- Holdout arrival window: `2017-04-26..2017-08-31`
+- Runs ranked: 19 (11 baseline, 5 optimized, 3 ensemble)
+
+Generated: 2026-12-08 23:40 UTC
 
 ## Stage Comparison Summary
 
-| Stage | Model | Primary Metric | Secondary Metrics | % Gain over Baseline | Train Time | Inference Time |
-|-------|-------|----------------|--------------------|----------------------|------------|----------------|
-| baseline | XGBClassifier | 0.9395 | accuracy=0.858, f1=0.833, log_loss=0.297, pr_auc=0.928, precision=0.818, recall=0.849, roc_auc_cv=0.937 ± 0.002 | +0.00% | 35.64s | 0.225s |
-| optimized | XGBClassifier | 0.9409 | accuracy=0.854, f1=0.831, log_loss=0.295, pr_auc=0.930, precision=0.803, recall=0.862, study_best_roc_auc=0.936, roc_auc_cv=0.936 ± 0.003 | +0.14% | 1493.29s | 0.366s |
-| ensemble | StackingClassifier | 0.9417 | accuracy=0.859, f1=0.834, log_loss=0.311, pr_auc=0.931, precision=0.823, recall=0.845, roc_auc_cv=0.939 ± 0.002 | +0.23% | 1872.13s | 1.259s |
+| Stage | Model | CV Mean (selection) | Holdout | Secondary Metrics | % Gain over Baseline | Train Time | Inference Time |
+|-------|-------|---------------------|---------|--------------------|----------------------|------------|----------------|
+| baseline | ExtraTreesClassifier | 0.8677 | 0.8564 | accuracy=0.772, balanced_accuracy=0.777, brier_score=0.142, decision_threshold=0.340, ece=0.035, f1=0.756, in_sample_accuracy=0.993, in_sample_avg_precision=1.000, in_sample_balanced_accuracy=0.993, in_sample_brier_score=0.004, in_sample_f1=0.992, in_sample_log_loss=0.013, in_sample_precision=0.991, in_sample_recall=0.993, in_sample_roc_auc=1.000, log_loss=0.426, precision=0.704, recall=0.817, roc_auc=0.877, avg_precision_cv=0.868 ± 0.036 | +0.00% | 65.62s | 0.176s |
+| optimized | RandomForestClassifier | 0.8702 | 0.8598 | accuracy=0.771, balanced_accuracy=0.783, brier_score=0.143, decision_threshold=0.390, ece=0.069, f1=0.767, in_sample_accuracy=0.889, in_sample_avg_precision=0.955, in_sample_balanced_accuracy=0.878, in_sample_brier_score=0.092, in_sample_f1=0.859, in_sample_log_loss=0.305, in_sample_precision=0.906, in_sample_recall=0.817, in_sample_roc_auc=0.965, log_loss=0.434, precision=0.685, recall=0.871, roc_auc=0.882, avg_precision_cv=0.870 ± 0.039 | +0.29% | 23.78s | 0.175s |
+| ensemble | WeightedBlending | 0.8730 | 0.8644 | accuracy=0.779, balanced_accuracy=0.789, brier_score=0.138, decision_threshold=0.400, ece=0.056, f1=0.772, in_sample_accuracy=0.889, in_sample_avg_precision=0.951, in_sample_balanced_accuracy=0.885, in_sample_brier_score=0.088, in_sample_f1=0.865, in_sample_log_loss=0.289, in_sample_precision=0.870, in_sample_recall=0.860, in_sample_roc_auc=0.962, log_loss=0.418, precision=0.697, recall=0.863, roc_auc=0.887, avg_precision_cv=0.873 ± 0.039 | +0.61% | 50.06s | 0.612s |
 
 ## Top 10 Overall Leaderboard
 
-| Rank | Run ID | Commit | Stage | Model | Primary Metric | CV Mean | CV Std | Inference |
-|------|--------|--------|-------|-------|----------------|---------|--------|-----------|
-| 1 | 9877376de626 | 1dff925 | ensemble | StackingClassifier | 0.9417 | 0.9386 | 0.0023 | 1.259s |
-| 2 | cf956ab35556 | 1dff925 | ensemble | WeightedBlending | 0.9416 | 0.9392 | 0.0023 | 2.301s |
-| 3 | 07f1e782a1d7 | 1dff925 | ensemble | VotingClassifier | 0.9410 | 0.9393 | 0.0022 | 1.285s |
-| 4 | d09bad0c5de3 | 1dff925 | optimized | XGBClassifier | 0.9409 | 0.9362 | 0.0027 | 0.366s |
-| 5 | 3446eda80b1b | 1dff925 | baseline | XGBClassifier | 0.9395 | 0.9370 | 0.0020 | 0.225s |
-| 6 | 1a4420790b5c | 1dff925 | optimized | RandomForestClassifier | 0.9386 | 0.9361 | 0.0020 | 0.286s |
-| 7 | 56a4db190696 | 1dff925 | optimized | ExtraTreesClassifier | 0.9385 | 0.9351 | 0.0034 | 0.327s |
-| 8 | 2094160a701d | 1dff925 | baseline | LGBMClassifier | 0.9374 | 0.9369 | 0.0023 | 0.324s |
-| 9 | f1a307428e38 | 1dff925 | baseline | RandomForestClassifier | 0.9371 | 0.9302 | 0.0040 | 0.369s |
-| 10 | cf1c536375bf | 1dff925 | baseline | HistGradientBoostingClassifier | 0.9350 | 0.9357 | 0.0025 | 0.356s |
+| Rank | Run ID | Commit | Stage | Model | CV Mean | CV Std | Holdout | Inference |
+|------|--------|--------|-------|-------|---------|--------|---------|-----------|
+| 1 | 026447992cee | d0ed589 | ensemble | WeightedBlending | 0.8730 | 0.0387 | 0.8644 | 0.612s |
+| 2 | 01bf11ac11fe | d0ed589 | ensemble | VotingClassifier | 0.8727 | 0.0390 | 0.8647 | 0.642s |
+| 3 | 46cf08794635 | d0ed589 | ensemble | StackingClassifier | 0.8715 | 0.0377 | 0.8624 | 0.740s |
+| 4 | 7d5e71084f10 | d0ed589 | optimized | RandomForestClassifier | 0.8702 | 0.0395 | 0.8598 | 0.175s |
+| 5 | 19c92f9ed1db | d0ed589 | optimized | XGBClassifier | 0.8695 | 0.0384 | 0.8658 | 0.118s |
+| 6 | cfa350916f77 | d0ed589 | optimized | HistGradientBoostingClassifier | 0.8678 | 0.0420 | 0.8632 | 0.439s |
+| 7 | f267d2d82919 | d0ed589 | baseline | ExtraTreesClassifier | 0.8677 | 0.0358 | 0.8564 | 0.176s |
+| 8 | cc7dc7943eb9 | d0ed589 | baseline | RandomForestClassifier | 0.8675 | 0.0413 | 0.8570 | 0.184s |
+| 9 | 1585708075f4 | d0ed589 | optimized | ExtraTreesClassifier | 0.8670 | 0.0415 | 0.8627 | 0.136s |
+| 10 | 092013522e00 | d0ed589 | baseline | LGBMClassifier | 0.8655 | 0.0370 | 0.8635 | 0.145s |
 
 ## Model Family Breakdown
 
 | Model Family | Best Primary Metric | Best Model | Stage |
 |--------------|---------------------|------------|-------|
-| forest | 0.9386 | RandomForestClassifier | optimized |
-| gbdt | 0.9409 | XGBClassifier | optimized |
-| linear | 0.9019 | LogisticRegression | baseline |
-| neural | 0.9310 | MLPClassifier | baseline |
-| other | 0.9416 | WeightedBlending | ensemble |
-| stacking | 0.9417 | StackingClassifier | ensemble |
+| forest | 0.8702 | RandomForestClassifier | optimized |
+| gbdt | 0.8695 | XGBClassifier | optimized |
+| linear | 0.8414 | LogisticRegression | optimized |
+| neural | 0.8481 | MLPClassifier | baseline |
+| other | 0.8730 | WeightedBlending | ensemble |
+| stacking | 0.8727 | VotingClassifier | ensemble |
 
 ---
 

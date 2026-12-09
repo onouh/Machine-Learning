@@ -1,38 +1,53 @@
 # Clustering Leaderboard
 
 Primary metric: **composite**
-Ranking score: composite = 0.4·silhouette + 0.4·Calinski-Harabasz − 0.2·Davies-Bouldin, min-max normalised across runs.
-Generated: 2026-12-02 22:45 UTC
+
+Selection metric: **cross-validated mean** of the primary metric. The holdout column is reported for the final generalisation check and never ranks a run.
+Ranking score: composite = 0.4·silhouette + 0.4·Calinski-Harabasz + 0.2·(1 − normalised Davies-Bouldin), min-max normalised across runs. Partitions with noise_share > 0.20 or min_cluster_share < 0.05 are ineligible and rank last.
+
+**Protocol these numbers were produced under**
+
+- Split policy: `chronological_holdout`
+- CV policy: `bootstrap_ari_stability`
+- Duplicate grouping: `exact_duplicate_groups`
+- Rows evaluated: `8000`
+- Training rows: `5999`
+- Holdout rows: `2001`
+- Training arrival window: `2015-07-01..2017-03-28`
+- Holdout arrival window: `2017-03-29..2017-08-31`
+- Runs ranked: 11 (8 baseline, 2 optimized, 1 ensemble)
+
+Generated: 2026-12-08 23:41 UTC
 
 ## Stage Comparison Summary
 
-| Stage | Model | Primary Metric | Secondary Metrics | % Gain over Baseline | Train Time | Inference Time |
-|-------|-------|----------------|--------------------|----------------------|------------|----------------|
-| baseline | KMeans_k5 | 0.9939 | ari_stability=0.988, ari_stability_std=0.006, calinski_harabasz=40059.248 | +0.00% | 3.45s | — |
-| optimized | KMeans | 0.8694 | ari_stability=0.998, ari_stability_std=0.003, calinski_harabasz=27219.319 | -12.52% | — | — |
-| ensemble | ConsensusKMeans | 0.0000 | ari_vs_tuned=-0.002, calinski_harabasz=718.393, consensus_runs=10.000 | -100.00% | 1.50s | — |
+| Stage | Model | CV Mean (selection) | Holdout | Secondary Metrics | % Gain over Baseline | Train Time | Inference Time |
+|-------|-------|---------------------|---------|--------------------|----------------------|------------|----------------|
+| baseline | KMeans_k3 | 0.5036 | — | ari_stability=0.856, ari_stability_std=0.166, calinski_harabasz=1209.213, davies_bouldin=1.997, max_cluster_share=0.361, min_cluster_share=0.316, n_clusters=3.000, noise_share=0.000, silhouette=0.178 | +0.00% | 0.76s | — |
+| optimized | KMeans | 0.6463 | — | ari_stability=0.979, ari_stability_std=0.009, calinski_harabasz=1417.062, davies_bouldin=1.971, max_cluster_share=0.521, min_cluster_share=0.479, n_clusters=2.000, noise_share=0.000, silhouette=0.196 | +28.34% | — | — |
+| ensemble | ConsensusKMeans | 0.0000 | — | ari_vs_tuned=-0.000, calinski_harabasz=658.498, consensus_runs=10.000, davies_bouldin=2.902, max_cluster_share=0.526, min_cluster_share=0.474, n_clusters=2.000, noise_share=0.000, pac=0.978, silhouette=0.110 | -100.00% | 1.57s | — |
 
 ## Top 10 Overall Leaderboard
 
-| Rank | Run ID | Commit | Stage | Model | Primary Metric | CV Mean | CV Std | Inference |
-|------|--------|--------|-------|-------|----------------|---------|--------|-----------|
-| 1 | 99a54736ef83 | 9b4263a | baseline | KMeans_k5 | 0.9939 | — | — | — |
-| 2 | 5654cc12d956 | 9b4263a | baseline | Agglomerative_ward_k5 | 0.9603 | — | — | — |
-| 3 | 2cf4e46746e0 | 9b4263a | baseline | KMeans_k8 | 0.9601 | — | — | — |
-| 4 | 796d2faf43e3 | 9b4263a | optimized | KMeans | 0.8694 | — | — | — |
-| 4 | 0e9a4b8093e3 | 9b4263a | baseline | KMeans_k3 | 0.8694 | — | — | — |
-| 6 | 1ea11d6a12b0 | 9b4263a | baseline | Agglomerative_ward_k3 | 0.8396 | — | — | — |
-| 7 | 840d6f69c03a | 9b4263a | baseline | GaussianMixture_k3 | 0.4918 | — | — | — |
-| 8 | 70dc76625a2a | 9b4263a | optimized | GaussianMixture | 0.4015 | — | — | — |
-| 9 | 271c3f01234a | 9b4263a | baseline | HDBSCAN | 0.3656 | — | — | — |
-| 10 | f48e21aa7f38 | 9b4263a | baseline | GaussianMixture_k5 | 0.1666 | — | — | — |
+| Rank | Run ID | Commit | Stage | Model | CV Mean | CV Std | Holdout | Inference |
+|------|--------|--------|-------|-------|---------|--------|---------|-----------|
+| 1 | aa720ce7912e | d0ed589 | optimized | KMeans | 0.6463 | — | — | — |
+| 2 | 30228a017055 | d0ed589 | optimized | GaussianMixture | 0.5758 | — | — | — |
+| 3 | f1a7eb854dff | d0ed589 | baseline | KMeans_k3 | 0.5036 | — | — | — |
+| 4 | 007f0f8bb645 | d0ed589 | baseline | KMeans_k5 | 0.4430 | — | — | — |
+| 5 | 01bdf3c51436 | d0ed589 | baseline | Agglomerative_ward_k3 | 0.3284 | — | — | — |
+| 6 | 6e1638be623c | d0ed589 | baseline | GaussianMixture_k3 | 0.2391 | — | — | — |
+| 7 | 264741888ac9 | d0ed589 | baseline | GaussianMixture_k5 | 0.1917 | — | — | — |
+| 8 | 2ae3dd0ac6cf | d0ed589 | ensemble | ConsensusKMeans | 0.0000 | — | — | — |
+| 9 | ba143cc69194 | d0ed589 | baseline | Agglomerative_ward_k5 | -inf | — | — | — |
+| 9 | 6478c87f36bf | d0ed589 | baseline | HDBSCAN | -inf | — | — | — |
 
 ## Model Family Breakdown
 
 | Model Family | Best Primary Metric | Best Model | Stage |
 |--------------|---------------------|------------|-------|
-| density | 0.9939 | KMeans_k5 | baseline |
-| other | 0.9603 | Agglomerative_ward_k5 | baseline |
+| density | 0.6463 | KMeans | optimized |
+| other | 0.5758 | GaussianMixture | optimized |
 
 ---
 

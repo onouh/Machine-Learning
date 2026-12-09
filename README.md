@@ -25,8 +25,9 @@ uv pip install --python .venv/bin/python -r requirements.txt
 ```
 
 `mlflow`, `optuna` and `scipy` are installed above because the pipeline needs
-them. The boosted-tree families (`xgboost`, `lightgbm`) are an optional extra —
-install them to reproduce the full leaderboards, which include those models:
+them. The boosted-tree families (`xgboost`, `lightgbm`, `catboost`) are an
+optional extra — install them to reproduce the full leaderboards, which include
+those models:
 
 ```bash
 uv pip install --python .venv/bin/python -e '.[boosting]'
@@ -65,6 +66,41 @@ python main.py verify
 Each mode runs the same stages: deterministic split, baseline sweep, Optuna tuning,
 optional ensemble/consensus, and tracked reports under `docs/reports/`.
 
+### MLflow tracking store
+
+Every run logs to a local SQLite store by default — no server required:
+
+- Tracking URI: `sqlite:///mlflow.db` (repository root)
+- Artifacts: `mlartifacts/` (repository root)
+- Experiments: one per mode (`hotel-booking-classification`, `-regression`,
+  `-clustering`)
+
+Override with `MLFLOW_TRACKING_URI` / `MLFLOW_ARTIFACT_ROOT` or the CLI's
+`--uri` / `--artifact-root` flags. Initialize the store and experiments, then
+open the UI:
+
+```bash
+python scripts/init_mlflow.py
+mlflow ui --backend-store-uri sqlite:///mlflow.db --default-artifact-root ./mlartifacts
+# then open http://127.0.0.1:5000
+```
+
+### MLflow tracing
+
+To send workflow traces and model runs to the configured local MLflow experiment,
+export these settings before running the CLI:
+
+```bash
+export MLFLOW_TRACKING_URI=http://127.0.0.1:5001
+export MLFLOW_EXPERIMENT_ID=1
+python main.py run --task regression --n-trials 20
+```
+
+Open the experiment's **Traces** tab to see one trace per task, including the
+major training stages. Trace inputs and outputs summarize the workflow without
+recording booking rows or fitted models. When `MLFLOW_EXPERIMENT_ID` is unset,
+the CLI uses the existing per-task model-run experiments and skips tracing.
+
 Read-only data commands:
 
 ```bash
@@ -88,6 +124,8 @@ python scripts/clean_data.py       # writes data/processed/H2_cleaned.csv
 - `src/hotel_booking/tuning/`: Optuna tuning wrapper with nested run logging.
 - `src/hotel_booking/reporting/`: leaderboard + summary table generation.
 - `src/hotel_booking/services/`: shared services used by the CLI and app.
+- `src/hotel_booking/utils/`: project-root paths, centralized MLflow helpers,
+  and the seed-sensitivity sweep.
 - `main.py` / `app.py`: CLI entry point and Streamlit presentation layer.
 - `scripts/`: one-off data-cleaning script (not part of the package).
 - `notebooks/`: optional exploratory work; notebooks are not the submitted solution.
@@ -106,6 +144,13 @@ Tracked experiment write-ups live in `docs/reports/`:
 - [Clustering report](docs/reports/clustering_report.md) +
   [leaderboard](docs/reports/clustering_leaderboard.md) and
   [segment profiles](docs/reports/clustering_segments.md)
+- [Ensemble membership](docs/reports/ensemble_breakdown.csv)
+- [Final recommendation per mode](docs/reports/final_recommendation.md)
+
+All of these are generated from the same MLflow run store. Each one states the
+primary metric and the split protocol its numbers were produced under, and none
+of them are edited by hand. The pre-fix versions of the narrative reports are
+kept, labelled, in `outputs/quarantine/legacy_docs/`.
 
 ## Reproducibility and leakage
 

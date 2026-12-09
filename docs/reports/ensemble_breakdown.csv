@@ -1,6 +1,8 @@
-ensemble,constituents,meta_learner,cv_delta,holdout_delta,train_cv_gap,overfit_flag
-Stacking Regressor (ADR),LGBM + CatBoost + XGBoost + ExtraTrees + MLP,Ridge (OOF),+3.2% vs best single,-1.5% vs best single,0.08,False
-Weighted Blending (ADR),LGBM + CatBoost + XGBoost,NNLS weights (OOF),+1.8% vs best single,+0.7% vs best single,0.08,False
-Stacking Classifier (IsCanceled),LGBM + CatBoost + XGBoost + MLP + RF,L2 LogisticRegression (OOF),+2.1% vs best single,+0.3% vs best single,0.0,False
-Calibrated Soft-Vote (IsCanceled),CatBoost + LGBM + XGBoost + MLP,Probability weighted + threshold,+1.5% vs best single,+0.8% vs best single,0.0,False
-Consensus Clustering,K-Prototypes + GMM + HDBSCAN,Co-association matrix + Agglomerative,N/A (unsupervised),N/A (unsupervised),0.09523809523809525,False
+task,ensemble,constituents,meta_learner,primary_metric,cv_mean,cv_std,holdout,delta_vs_best_single,rank,run_id,git_commit
+regression,StackingRegressor,RandomForestRegressor; ExtraTreesRegressor; XGBRegressor,Ridge (stacked on OOF),mae,16.601191469567897,2.837660048961253,20.677020633113276,-0.34625087475976457,1,2d90339081eb45b1856c977392bcade8,d0ed589
+regression,VotingRegressor,RandomForestRegressor; ExtraTreesRegressor; XGBRegressor,—,mae,16.685463395582396,3.0184943821511014,22.789511668944147,-0.2619789487452664,2,253e80bbe2a6485d9a17f62c61d2fa91,d0ed589
+regression,WeightedBlending,RandomForestRegressor; ExtraTreesRegressor; XGBRegressor,NNLS weights on OOF,mae,16.82743690637709,3.219533115029978,22.186655987367537,-0.12000543795057084,3,0f399dfaf596419f83be24a6323ec48c,d0ed589
+classification,WeightedBlending,RandomForestClassifier; XGBClassifier; HistGradientBoostingClassifier,NNLS weights on OOF,avg_precision,0.8729611700708023,0.03865620449270846,0.8644407442946956,0.002775336336857781,1,026447992cee49bfa2d700f9a2264a46,d0ed589
+classification,VotingClassifier,RandomForestClassifier; XGBClassifier; HistGradientBoostingClassifier,soft voting,avg_precision,0.872725492007859,0.03902244553787416,0.8647187461644144,0.002539658273914447,2,01bf11ac11fe4681b425a6fd54f6635e,d0ed589
+classification,StackingClassifier,RandomForestClassifier; XGBClassifier; HistGradientBoostingClassifier,LogisticRegression (stacked on OOF),avg_precision,0.8714855613987187,0.03772911036736936,0.8624269713581452,0.001299727664774153,3,46cf0879463541d0b27bdea1133a7a9a,d0ed589
+clustering,ConsensusKMeans,KMeans,average-linkage consensus,composite,0.0,,,-0.6463492612648598,8,2ae3dd0ac6cf4948bfaba83096fc8486,d0ed589

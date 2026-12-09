@@ -75,6 +75,7 @@ from hotel_booking.preprocessing.leakage import (
     assert_disjoint_splits,
     build_pca_transformer,
     build_preprocessor,
+    deduplicate_train_data,
     duplicate_groups,
     get_cv_splitter,
     group_holdout_indices,
@@ -83,6 +84,12 @@ from hotel_booking.preprocessing.leakage import (
 )
 from hotel_booking.reporting.leaderboard import generate_leaderboard, write_summary_csv
 from hotel_booking.tuning.tuner import OptunaTuner, TuningResult
+from hotel_booking.utils.mlflow_utils import DEFAULT_ARTIFACT_DIR, DEFAULT_TRACKING_URI
+from hotel_booking.utils.paths import (
+    default_data_path,
+    default_output_dir,
+    default_report_dir,
+)
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -90,10 +97,48 @@ from hotel_booking.tuning.tuner import OptunaTuner, TuningResult
 
 TARGET_COLUMN = "ADR"
 LEAKAGE_COLS = leakage_columns_for_task("regression")
-EXCLUDED_FEATURES = LEAKAGE_COLS | {"ReservationStatus", "ReservationStatusDate"}
+# ``Company`` is 95.34% missing and the remainder is an agent-company identifier
+# rather than a booking attribute (audit M6 / §3.3), so it is excluded outright.
+EXCLUDED_FEATURES = LEAKAGE_COLS | {"ReservationStatus", "ReservationStatusDate", "Company"}
 
 SEED = 42
-PRIMARY_METRIC = "rmse"
+# MAE, not RMSE: one ADR=5400 row carries 20.4% of ADR variance and moved a CV
+# fold from ~20 to 52 RMSE (audit C2). RMSE stays as a reported diagnostic.
+PRIMARY_METRIC = "mae"
+# Rows above this ADR are the sparse service-tier tail; reported separately.
+CORE_ADR_CEILING = 500.0
+
+# Split provenance attached to every logged run, so the tracked reports can
+# state the protocol their numbers were produced under instead of leaving the
+# reader to infer it (audit M5). Populated once per pipeline run.
+SPLIT_PROTOCOL: dict[str, Any] = {}
+
+
+def record_split_protocol(X_train: pd.DataFrame, X_test: pd.DataFrame) -> None:
+    """Record how rows were split, for the run log and the report headers."""
+    from hotel_booking.preprocessing.leakage import (
+        arrival_dates_from_features as _dates,
+    )
+
+    SPLIT_PROTOCOL.clear()
+    SPLIT_PROTOCOL.update(
+        {
+            "split_policy": "chronological_holdout",
+            "cv_policy": "forward_chaining_group_disjoint",
+            "grouping": "near_duplicate_booking_key",
+            "data_rows": int(len(X_train) + len(X_test)),
+            "train_rows": int(len(X_train)),
+            "holdout_rows": int(len(X_test)),
+        }
+    )
+    train_dates, test_dates = _dates(X_train), _dates(X_test)
+    if train_dates is not None and test_dates is not None:
+        SPLIT_PROTOCOL["train_window"] = (
+            f"{train_dates.min():%Y-%m-%d}..{train_dates.max():%Y-%m-%d}"
+        )
+        SPLIT_PROTOCOL["holdout_window"] = (
+            f"{test_dates.min():%Y-%m-%d}..{test_dates.max():%Y-%m-%d}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -171,10 +216,17 @@ def available_model_factories() -> dict[str, Callable[..., Any]]:
             n_jobs=-1,
             verbose=-1,
         )
-    # New: BayesianRidge for stacking meta-learner
-    from sklearn.linear_model import BayesianRidge
+    # Optional boosted-tree family: registered only when catboost is installed.
+    if _import_optional("catboost") is not None:
+        from catboost import CatBoostRegressor
 
-    factories["BayesianRidge"] = lambda **kw: BayesianRidge(**kw)
+        factories["CatBoostRegressor"] = _factory(
+            CatBoostRegressor,
+            random_seed=SEED,
+        )
+    else:
+        factories["CatBoostRegressor"] = lambda **kw: None
+
     return factories
 
 
@@ -217,11 +269,11 @@ TUNING_SPACES: dict[str, Callable[[Any], dict[str, Any]]] = {
         "colsample_bytree": t.suggest_float("colsample_bytree", 0.6, 1.0),
         "reg_lambda": t.suggest_float("reg_lambda", 1e-8, 10.0, log=True),
     },
-    # New: PCA component search (float = fraction of variance)
+    # PCA component search (float = fraction of variance)
     "PCA": lambda t: {
         "n_components": t.suggest_float("n_components", 0.50, 0.99, step=0.05),
     },
-    # New: SelectKBest k selection
+    # SelectKBest k selection
     "SelectKBest": lambda t: {
         "k": t.suggest_int("k", 5, min(50, 200)),  # capped at reasonable max
     },
@@ -300,17 +352,27 @@ def split_data(
     test_size: float = 0.2,
     seed: int = SEED,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]:
-    """Hold out a deterministic, group-aware 20% test set.
+    """Hold out the latest ~20% of stays, with whole duplicate groups per side.
 
-    Duplicate rows are grouped first, so an exact duplicate booking lands wholly
-    in either the training set or the test set — never both. The holdout is
-    evaluation-only.
+    The split is **chronological** whenever the arrival-date columns are present
+    (audit C1): every training row arrives strictly before every holdout row, so
+    the holdout measures forward extrapolation rather than interpolation across
+    time. Grouping uses :func:`near_duplicate_groups`, which also catches rows
+    that are the same stay re-exported with one field changed (audit M1).
+
+    Frames without arrival-date columns (synthetic fixtures in tests) fall back to
+    the deterministic grouped-random holdout.
     """
     set_global_seed(seed)
-    from hotel_booking.preprocessing.leakage import duplicate_groups as _dg
-    groups = _dg(X)
+    from hotel_booking.preprocessing.leakage import (
+        arrival_dates_from_features as _dates,
+    )
+    from hotel_booking.preprocessing.leakage import near_duplicate_groups as _ndg
+
+    groups = _ndg(X)
+    dates = _dates(X)
     train_idx, test_idx = group_holdout_indices(
-        groups, test_size=test_size, seed=seed, y=y
+        groups, test_size=test_size, seed=seed, y=y, dates=dates
     )
     # Automated split-first guarantee: no duplicate group may straddle the
     # training set and the holdout.
@@ -363,7 +425,12 @@ def make_pipeline(
     k : int
         Number of top features to select (only used if use_select_k=True).
     """
-    preprocessor = build_preprocessor(numeric_cols, categorical_cols, numeric_scaler=scaler)
+    # ``min_frequency=50`` folds rare ``Country`` / ``Agent`` levels into one
+    # infrequent bucket instead of giving each a memorisation-sized dummy column
+    # (audit M6). Recommendation is still by permutation, never by tree gain.
+    preprocessor = build_preprocessor(
+        numeric_cols, categorical_cols, numeric_scaler=scaler, min_frequency=50
+    )
     if not get_tags(model).input_tags.sparse:
         # One-hot encoding can produce sparse output on real H2 data.
         preprocessor.set_params(sparse_threshold=0)
@@ -396,17 +463,46 @@ def regression_metrics(y_true: Any, y_pred: Any) -> dict[str, float]:
     """Return the regression metric set in original ADR units."""
     yt = np.asarray(y_true, dtype="float64")
     yp = np.asarray(y_pred, dtype="float64")
+    # Forward-chaining CV leaves the earliest block without an out-of-fold
+    # prediction, so pooled vectors can contain NaN. Score the rows that have one.
+    finite = np.isfinite(yt) & np.isfinite(yp)
+    yt, yp = yt[finite], yp[finite]
+    if yt.size == 0:
+        return {
+            "rmse": float("nan"),
+            "mae": float("nan"),
+            "medae": float("nan"),
+            "r2": float("nan"),
+            "mape": float("nan"),
+            "mae_core": float("nan"),
+            "rmse_core": float("nan"),
+            "p95_abs_error": float("nan"),
+            "max_abs_error": float("nan"),
+        }
     non_zero = yt != 0
     mape = (
         float(np.mean(np.abs((yt[non_zero] - yp[non_zero]) / yt[non_zero])) * 100.0)
         if non_zero.any()
         else float("nan")
     )
+    absolute = np.abs(yt - yp)
+    # Service-tier rows are the documented failure mode; report them separately
+    # instead of letting one global number average them away.
+    core = yt <= CORE_ADR_CEILING
     return {
         "rmse": float(root_mean_squared_error(yt, yp)),
         "mae": float(mean_absolute_error(yt, yp)),
+        "medae": float(np.median(absolute)),
         "r2": float(r2_score(yt, yp)),
         "mape": mape,
+        "mae_core": float(np.mean(absolute[core])) if bool(core.any()) else float("nan"),
+        "rmse_core": (
+            float(root_mean_squared_error(yt[core], yp[core]))
+            if bool(core.any())
+            else float("nan")
+        ),
+        "p95_abs_error": float(np.percentile(absolute, 95)) if absolute.size else float("nan"),
+        "max_abs_error": float(np.max(absolute)) if absolute.size else float("nan"),
     }
 
 
@@ -419,7 +515,11 @@ def compute_train_metrics(pipeline: Any, X: pd.DataFrame, y: pd.Series) -> dict[
         "rmse": float(root_mean_squared_error(yt, yp)),
         "mae": float(mean_absolute_error(yt, yp)),
         "r2": float(r2_score(yt, yp)),
-        "mape": float(np.mean(np.abs((yt[non_zero] - yp[non_zero]) / yt[non_zero])) * 100.0) if non_zero.any() else float("nan"),
+        "mape": (
+            float(np.mean(np.abs((yt[non_zero] - yp[non_zero]) / yt[non_zero])) * 100.0)
+            if non_zero.any()
+            else float("nan")
+        ),
     }
 
 
@@ -431,19 +531,30 @@ def cross_validate_pipeline(
     seed: int = SEED,
     groups: Any | None = None,
 ) -> tuple[dict[str, float], np.ndarray]:
-    """Run leakage-free K-fold CV; return aggregated metrics and OOF predictions.
+    """Run leakage-free CV; return aggregated metrics and OOF predictions.
 
-    Passing *groups* (see :func:`train_groups`) switches to ``GroupKFold`` so
-    duplicate bookings never straddle two folds.
+    When the arrival-date columns are present the folds are **forward-chaining**
+    (``ForwardChainingSplit``): each validation block is strictly later than the
+    data it was fitted on, so the CV estimate matches the deployment direction
+    (audit C1). Otherwise a grouped K-fold is used, which keeps duplicate
+    bookings off both sides of a fold.
     """
-
-    splitter = get_cv_splitter(
-        "regression", n_splits=n_splits, seed=seed, group_aware=groups is not None
+    from hotel_booking.preprocessing.leakage import (
+        ForwardChainingSplit as _FCS,
+        arrival_dates_from_features as _dates,
     )
+
+    dates = _dates(X)
+    if dates is not None:
+        splitter: Any = _FCS(dates, n_splits=n_splits)
+    else:
+        splitter = get_cv_splitter(
+            "regression", n_splits=n_splits, seed=seed, group_aware=groups is not None
+        )
     fold_metrics: list[dict[str, float]] = []
     oof = np.full(len(X), np.nan, dtype="float64")
 
-    for train_idx, val_idx in splitter.split(X, groups=groups):
+    for train_idx, val_idx in splitter.split(X, y, groups):
         if groups is not None:
             assert_disjoint_splits(
                 np.asarray(groups)[train_idx],
@@ -458,7 +569,8 @@ def cross_validate_pipeline(
         fold_metrics.append(regression_metrics(y.iloc[val_idx], pred))
 
     summary: dict[str, float] = {}
-    for metric in ("rmse", "mae", "r2", "mape"):
+    metric_names = list(fold_metrics[0]) if fold_metrics else []
+    for metric in metric_names:
         values = np.array([m[metric] for m in fold_metrics], dtype="float64")
         summary[f"{metric}_cv_mean"] = float(np.nanmean(values))
         summary[f"{metric}_cv_std"] = float(np.nanstd(values))
@@ -473,6 +585,7 @@ def log_run(
     params: dict[str, Any],
     cv_summary: dict[str, float],
     test_metrics: dict[str, float],
+    in_sample_metrics: dict[str, float] | None = None,
     train_time_sec: float,
     inference_time_sec: float,
     artifact: Any | None,
@@ -481,6 +594,8 @@ def log_run(
     artifact_root: str,
 ) -> str | None:
     """Log one promoted run through the shared :class:`ExperimentTracker`."""
+    # Attach the split provenance so every reported run is self-describing.
+    params = {**SPLIT_PROTOCOL, **params}
     tracker = ExperimentTracker(
         task="regression",
         stage=stage,
@@ -491,6 +606,10 @@ def log_run(
     )
     metrics = {
         **{k: v for k, v in test_metrics.items()},
+        # In-sample fit is a diagnostic on the rows the model was fitted on, so
+        # it is logged under an explicit prefix and can never be read as a CV or
+        # holdout score (audit M8).
+        **{f"in_sample_{k}": v for k, v in (in_sample_metrics or {}).items()},
         **cv_summary,
         "train_time_sec": float(train_time_sec),
         "inference_time_sec": float(inference_time_sec),
@@ -528,73 +647,81 @@ def run_baseline(
 
     for model_name, factory in models.items():
         print(f"[baseline] {model_name}")
-        model = factory()
-        pipeline = make_pipeline(
-            model, numeric_cols, categorical_cols, use_pca=False, use_select_k=False
-        )
+        try:
+                model = factory()
+                pipeline = make_pipeline(
+                    model, numeric_cols, categorical_cols, use_pca=False, use_select_k=False
+                )
 
-        started = time.time()
-        cv_summary, _ = cross_validate_pipeline(
-            pipeline, X_train, y_train, n_splits, seed, groups=groups
-        )
-        pipeline.fit(X_train, y_train)
-        train_time = time.time() - started
+                started = time.time()
+                cv_summary, _ = cross_validate_pipeline(
+                    pipeline, X_train, y_train, n_splits, seed, groups=groups
+                )
+                pipeline.fit(X_train, y_train)
+                train_time = time.time() - started
 
-        # Train Score: metrics on full training data after fitting
-        train_metrics = compute_train_metrics(pipeline, X_train, y_train)
+                # In-sample fit quality. Diagnostics only: it is measured on the
+                # rows the model was fitted on, so it is not comparable with CV or
+                # the holdout and is never used for selection (audit M8).
+                in_sample_metrics = compute_train_metrics(pipeline, X_train, y_train)
 
-        started = time.time()
-        predictions = pipeline.predict(X_test)
-        inference_time = time.time() - started
-        test_metrics = regression_metrics(y_test, predictions)
+                started = time.time()
+                predictions = pipeline.predict(X_test)
+                inference_time = time.time() - started
+                # Scored once, on the unmodified holdout population. The previous
+                # version de-duplicated the test set after seeing it and reported
+                # a second, smaller-population score (audit M9).
+                test_metrics = regression_metrics(y_test, predictions)
 
-        # Train-CV Gap computation
-        # For RMSE (lower is better): gap = train_rmse - cv_rmse_mean
-        # Positive gap means train error is higher than CV (unusual but possible)
-        # Negative gap means train error is lower than CV (overfitting risk)
-        cv_rmse_mean = cv_summary.get("rmse_cv_mean", float("nan"))
-        train_rmse = train_metrics.get("rmse", float("nan"))
-        train_cv_gap = train_rmse - cv_rmse_mean if not (pd.isna(train_rmse) or pd.isna(cv_rmse_mean)) else float("nan")
+                params = {"model": model_name, **model.get_params(deep=False)}
+                run_id = log_run(
+                    stage=ExperimentStage.BASELINE.value,
+                    model_name=model_name,
+                    model_family=model_family_from_name(model_name),
+                    params=params,
+                    cv_summary=cv_summary,
+                    test_metrics=test_metrics,
+                    in_sample_metrics=in_sample_metrics,
+                    train_time_sec=train_time,
+                    inference_time_sec=inference_time,
+                    artifact=pipeline,
+                    artifact_name=f"regression_{model_name}_baseline.joblib",
+                    mlflow_uri=mlflow_uri,
+                    artifact_root=artifact_root,
+                )
 
-        # Overfit Flag: raise if train CV gap magnitude exceeds 25% of CV RMSE
-        # i.e., |train_rmse - cv_rmse_mean| / |cv_rmse_mean| > 0.25
-        overfit_flag = False
-        if not (pd.isna(train_rmse) or pd.isna(cv_rmse_mean)) and cv_rmse_mean != 0:
-            gap_ratio = abs(train_cv_gap) / abs(cv_rmse_mean)
-            overfit_flag = gap_ratio > 0.25
+                results[model_name] = {
+                    "run_id": run_id,
+                    "model_family": model_family_from_name(model_name),
+                    "params": clean_params(params),
+                    "cv_metrics": cv_summary,
+                    "test_metrics": test_metrics,
+                    "in_sample_metrics": in_sample_metrics,
+                    "pipeline": pipeline,
+                }
+                print(
+                    f"  CV MAE {cv_summary['mae_cv_mean']:.3f} ± {cv_summary['mae_cv_std']:.3f}"
+                    f" | holdout MAE {test_metrics['mae']:.3f}"
+                    f" RMSE {test_metrics['rmse']:.3f} | R2 {test_metrics['r2']:.4f}"
+                )
 
-        params = {"model": model_name, **model.get_params(deep=False)}
-        run_id = log_run(
-            stage=ExperimentStage.BASELINE.value,
-            model_name=model_name,
-            model_family=model_family_from_name(model_name),
-            params=params,
-            cv_summary=cv_summary,
-            test_metrics=test_metrics,
-            train_time_sec=train_time,
-            inference_time_sec=inference_time,
-            artifact=pipeline,
-            artifact_name=f"regression_{model_name}_baseline.joblib",
-            mlflow_uri=mlflow_uri,
-            artifact_root=artifact_root,
-        )
+        except Exception as exc:
+            import traceback as _tb
+            _tb.print_exc()
+            results[model_name] = {
+                "run_id": None,
+                "model_family": model_family_from_name(model_name),
+                "params": {"model": model_name, "status": "FAILED"},
+                "cv_metrics": {},
+                "test_metrics": {},
+                "in_sample_metrics": {},
+                "pipeline": None,
+                "status": "FAILED",
+                "error": str(exc),
+            }
+            print(f"  FAILED: {exc}")
 
-        results[model_name] = {
-            "run_id": run_id,
-            "model_family": model_family_from_name(model_name),
-            "params": clean_params(params),
-            "cv_metrics": cv_summary,
-            "test_metrics": test_metrics,
-            "train_metrics": train_metrics,
-            "train_cv_gap": train_cv_gap,
-            "overfit_flag": overfit_flag,
-            "pipeline": pipeline,
-        }
-        print(
-            f"  CV RMSE {cv_summary['rmse_cv_mean']:.3f} ± {cv_summary['rmse_cv_std']:.3f}"
-            f" | test RMSE {test_metrics['rmse']:.3f} | R2 {test_metrics['r2']:.4f}"
-            f" | train RMSE {train_metrics['rmse']:.3f} gap={train_cv_gap:+.3f} overfit={overfit_flag}"
-        )
+
 
     return results
 
@@ -667,9 +794,13 @@ def run_optimization(
             summary, _ = cross_validate_pipeline(
                 pipeline, X_train, y_train, tuning_folds, seed, groups=groups
             )
+            # Tune on MAE: RMSE is dominated by a handful of extreme ADR rows
+            # and its fold-to-fold spread is one observation, not model variance
+            # (audit C2). RMSE is still logged for reporting.
+            trial.set_user_attr("mean_mae", summary["mae_cv_mean"])
+            trial.set_user_attr("std_mae", summary["mae_cv_std"])
             trial.set_user_attr("mean_rmse", summary["rmse_cv_mean"])
-            trial.set_user_attr("std_rmse", summary["rmse_cv_std"])
-            return summary["rmse_cv_mean"]
+            return summary["mae_cv_mean"]
 
         tracker = ExperimentTracker(
             task="regression",
@@ -726,15 +857,15 @@ def run_optimization(
                 seed,
                 groups=groups,
             )
-            if default_summary["rmse_cv_mean"] < tuned_summary["rmse_cv_mean"]:
+            if default_summary["mae_cv_mean"] < tuned_summary["mae_cv_mean"]:
                 chosen_params: dict[str, Any] = {}
                 promotion = "default_params"
             else:
                 chosen_params = dict(tuning.best_params)
                 promotion = "tuned"
             print(
-                f"  tuning CV {tuned_summary['rmse_cv_mean']:.3f} vs default "
-                f"{default_summary['rmse_cv_mean']:.3f} -> promoting {promotion}"
+                f"  tuning CV MAE {tuned_summary['mae_cv_mean']:.3f} vs default "
+                f"{default_summary['mae_cv_mean']:.3f} -> promoting {promotion}"
             )
 
             best_model = factory(**chosen_params)
@@ -759,6 +890,7 @@ def run_optimization(
             predictions = pipeline.predict(X_test)
             inference_time = time.time() - started
             test_metrics = regression_metrics(y_test, predictions)
+            in_sample_metrics = compute_train_metrics(pipeline, X_train, y_train)
 
             tracker.log_params(
                 clean_params(
@@ -769,6 +901,10 @@ def run_optimization(
                 loggable_metrics(
                     {
                         **test_metrics,
+                        **{
+                            f"in_sample_{k}": v
+                            for k, v in in_sample_metrics.items()
+                        },
                         **cv_summary,
                         "train_time_sec": train_time,
                         "inference_time_sec": inference_time,
@@ -795,7 +931,7 @@ def run_optimization(
         }
         print(
             f"  best CV RMSE {tuning.best_score:.3f} | promoted CV "
-            f"{cv_summary['rmse_cv_mean']:.3f} | test RMSE {test_metrics['rmse']:.3f}"
+            f"{cv_summary['mae_cv_mean']:.3f} | holdout MAE {test_metrics['mae']:.3f}"
         )
 
     return results
@@ -833,7 +969,7 @@ def _top_tuned_models(
     k: int = 3,
 ) -> dict[str, dict[str, Any]]:
     ordered = sorted(
-        tuned_models.items(), key=lambda item: item[1]["cv_metrics"]["rmse_cv_mean"]
+        tuned_models.items(), key=lambda item: item[1]["cv_metrics"]["mae_cv_mean"]
     )
     return dict(ordered[:k])
 
@@ -886,6 +1022,7 @@ def run_ensembles(
         predictions = pipeline.predict(X_test)
         inference_time = time.time() - started
         test_metrics = regression_metrics(y_test, predictions)
+        in_sample_metrics = compute_train_metrics(pipeline, X_train, y_train)
 
         run_id = log_run(
             stage=ExperimentStage.ENSEMBLE.value,
@@ -894,6 +1031,7 @@ def run_ensembles(
             params=params,
             cv_summary=cv_summary,
             test_metrics=test_metrics,
+            in_sample_metrics=in_sample_metrics,
             train_time_sec=train_time,
             inference_time_sec=inference_time,
             artifact=pipeline,
@@ -910,8 +1048,8 @@ def run_ensembles(
             "pipeline": pipeline,
         }
         print(
-            f"  CV RMSE {cv_summary['rmse_cv_mean']:.3f} | "
-            f"test RMSE {test_metrics['rmse']:.3f}"
+            f"  CV MAE {cv_summary['mae_cv_mean']:.3f} | "
+            f"holdout MAE {test_metrics['mae']:.3f}"
         )
 
     print("[ensemble] VotingRegressor")
@@ -945,28 +1083,35 @@ def run_ensembles(
     )
 
     print("[ensemble] WeightedBlending (NNLS on OOF predictions)")
-    oof_matrix = np.column_stack(
-        [
-            cross_validate_pipeline(
-                make_pipeline(
-                    factories[name](**info["best_params"]), numeric_cols, categorical_cols
-                ),
-                X_train,
-                y_train,
-                n_splits,
-                seed,
-                groups=groups,
-            )[1]
-            for name, info in top.items()
-        ]
-    )
+    oof_columns = [
+        cross_validate_pipeline(
+            make_pipeline(
+                factories[name](**info["best_params"]), numeric_cols, categorical_cols
+            ),
+            X_train,
+            y_train,
+            n_splits,
+            seed,
+            groups=groups,
+        )[1]
+        for name, info in top.items()
+    ]
+    oof_matrix = np.column_stack(oof_columns)
+    target = np.asarray(y_train, dtype="float64")
+
     from scipy.optimize import nnls
 
-    weights, _ = nnls(oof_matrix, np.asarray(y_train, dtype="float64"))
-    if weights.sum() <= 0:
-        weights = np.full(len(weights), 1.0 / len(weights))
+    # Forward-chaining CV leaves the earliest block without an out-of-fold
+    # prediction; fit the blend weights on the rows that have one.
+    valid = np.isfinite(oof_matrix).all(axis=1) & np.isfinite(target)
+    if int(valid.sum()) < 2:
+        weights = np.full(oof_matrix.shape[1], 1.0 / oof_matrix.shape[1])
     else:
-        weights = weights / weights.sum()
+        weights, _ = nnls(oof_matrix[valid], target[valid])
+        if weights.sum() <= 0:
+            weights = np.full(len(weights), 1.0 / len(weights))
+        else:
+            weights = weights / weights.sum()
 
     blender = WeightedAverageRegressor(
         estimators=fresh_bases(), weights=[float(w) for w in weights]
@@ -1019,6 +1164,9 @@ def adr_zero_ablation(
         "metadata": {
             "n_rows_all": float(len(y_all)),
             "n_zero_adr": float(int((y_all == 0).sum())),
+            # Both arms now use the same chronological split as the main run, so
+            # the ablation is comparable with it (audit C1).
+            "split_policy": "chronological_holdout",
         }
     }
     for arm, mask in (("A_zero_excluded", y_all > 0), ("B_zero_included", y_all >= 0)):
@@ -1026,8 +1174,12 @@ def adr_zero_ablation(
         y = y_all.loc[mask].reset_index(drop=True)
         groups = groups_all[mask.to_numpy()]
         numeric_cols, categorical_cols = split_feature_types(X, feature_cols)
+        from hotel_booking.preprocessing.leakage import (
+            arrival_dates_from_features as _dates,
+        )
+
         train_idx, test_idx = group_holdout_indices(
-            groups, test_size=test_size, seed=seed, y=y
+            groups, test_size=test_size, seed=seed, y=y, dates=_dates(X)
         )
         assert_disjoint_splits(groups[train_idx], groups[test_idx])
         X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
@@ -1075,11 +1227,11 @@ def adr_zero_sensitivity(
 # ---------------------------------------------------------------------------
 
 def run_regression_pipeline(
-    data_path: str = "data/raw/H2.csv",
-    mlflow_uri: str = "sqlite:///artifacts/metrics.db",
-    artifact_root: str = "artifacts",
-    output_dir: str = "outputs",
-    report_dir: str = "docs/reports",
+    data_path: str | Path = str(default_data_path()),
+    mlflow_uri: str = DEFAULT_TRACKING_URI,
+    artifact_root: str = str(DEFAULT_ARTIFACT_DIR),
+    output_dir: str = str(default_output_dir()),
+    report_dir: str = str(default_report_dir()),
     n_trials: int = 20,
     timeout_sec: int = 900,
     seed: int = SEED,
@@ -1094,6 +1246,7 @@ def run_regression_pipeline(
     use_select_k: bool = False,
     k: int = 20,
     drop_zero_adr: bool = True,
+    duplicate_handling: str = "group_folds",
 ) -> dict[str, Any]:
     """Run the complete regression pipeline and write the tracked reports.
 
@@ -1126,7 +1279,26 @@ def run_regression_pipeline(
     # Step 2 — Hold out the evaluation split once; tuning never sees it again.
     X_train, X_test, y_train, y_test = split_data(X, y, seed=seed)
     groups = train_groups(X, X_train)
+    record_split_protocol(X_train, X_test)
     print(f"[data] train={len(X_train)} test={len(X_test)}")
+    print(
+        "[split] chronological holdout "
+        f"{SPLIT_PROTOCOL.get('train_window')} -> {SPLIT_PROTOCOL.get('holdout_window')}; "
+        "forward-chaining CV"
+    )
+
+    # Step 2b — Optional train-only deduplication (per duplicate_handling mode).
+    if duplicate_handling in ("deduplicate_train", "deduplicate_and_group"):
+        X_train, y_train, groups, dedup_telemetry = deduplicate_train_data(
+            X_train, y_train, groups, duplicate_handling=duplicate_handling
+        )
+        print(
+            f"[dedup] mode={dedup_telemetry['mode']} "
+            f"raw={dedup_telemetry['raw_row_count']} "
+            f"dedup={dedup_telemetry['deduplicated_row_count']} "
+            f"removed={dedup_telemetry['exact_duplicates_removed']} "
+            f"conflicts={dedup_telemetry['conflicting_label_duplicates']}"
+        )
 
     # Step 3 — Baseline: every candidate family with default parameters.
     baseline_results = run_baseline(
@@ -1143,8 +1315,9 @@ def run_regression_pipeline(
         groups=groups,
     )
 
-    # Step 4 — Optimize: Optuna tunes each selected family, minimizing CV RMSE.
-    # New: passes use_pca and use_select_k flags
+    # Step 4 — Optimize: Optuna tunes each selected family, minimizing CV MAE
+    # (the ranking metric; RMSE is reported as a diagnostic).
+    # Forward the reduction/selection flags to the tuner.
     tuned_results = run_optimization(
         X_train,
         X_test,

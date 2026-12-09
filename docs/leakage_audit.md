@@ -24,10 +24,19 @@ Status: preliminary; update after feature availability and prediction timing are
 - Exclude future/post-booking outcomes and document any timing assumptions for booking attributes.
 - The data has no customer key; interpret clusters as booking profiles, not longitudinal customer segments.
 
-## Workflow controls still to implement
+## Workflow controls (implemented)
 
-- Fit imputers, encoders, scalers, feature selection, PCA/LDA, and other learned transforms on training data only for supervised tasks.
-- Keep tuning inside training/CV; do not use the final test set for model selection.
-- Hash exact duplicate rows into groups (`preprocessing.leakage.duplicate_groups`) and split both supervised CV and the 20% holdout with `StratifiedGroupKFold`/`GroupKFold`, so an identical booking can never sit on both the fitting and the evaluation side. The holdout is one fold of a stratified 5-way group split, keeping the test size near 20% while holding out whole duplicate sets.
-- Do not use supervised target labels to tune clustering parameters.
-- Record final feature allowlists, excluded fields, and justification per task before evaluating models.
+Status: implemented and verified on 2026-12-06. The machine-checkable subset is
+`neural.experiments.run_leakage_checks`, which writes
+`outputs/phase1_leakage_checks.csv`. The 15-check pass/fail write-up from that date
+is kept in
+[`outputs/quarantine/legacy_docs/leakage_audit_report.md`](../outputs/quarantine/legacy_docs/leakage_audit_report.md);
+it quotes pre-fix line numbers, so it records the repair and is not a current
+result.
+
+- [x] Imputers, encoders, scalers, feature selection, PCA/LDA and numeric clipping are fit on training data only, as steps of a per-fold cloned `Pipeline` (`preprocessing/leakage.py`).
+- [x] Tuning stays inside training/CV. The leaderboard ranks on the CV mean; the holdout is a report-only column (`reporting/leaderboard.py`). Supervised Optuna objectives are CV-based (`tuning/tuner.py`).
+- [x] Exact duplicate rows are hashed into groups (`preprocessing.leakage.duplicate_groups`) and both CV and the 20% holdout use `StratifiedGroupKFold`/`GroupKFold`. `assert_disjoint_splits` raises if a group ever spans a split, and it is called on the holdout and on every fold.
+- [x] Resampling for imbalanced classification happens inside the training fold only (`preprocessing/balancing.py`); `pos_weight` is recomputed per fold.
+- [x] Clustering never uses labels, fits preprocessing/PCA on the training split, assigns the holdout by nearest train centroid, and reports a per-feature dominance audit (`clustering/runner.py`).
+- [x] Excluded fields per task are declared once in `preprocessing/leakage.py` and re-checked automatically before any training run.

@@ -1,29 +1,30 @@
-## Final Recommendation per Mode
+# Final Recommendation per Mode
 
-### Regression (ADR)
-**Winner: LGBMRegressor (optimized)**
-- **CV RMSE:** 22.94 (mean ± 1.12, implied from run data)
-- **Holdout Test RMSE:** 22.35
-- **Train-CV Gap:** -0.04 (CV slightly better than train; negligible)
-- **Overfit Flag:** False — excellent generalization from training to holdout
-- **Justification:** LightGBM achieves the best holdout test RMSE (22.35) with a negligible train-CV gap, indicating strong generalization. Native categorical feature handling via learned leaf ordering and L2 regularization (lambda/l2) contribute to stable performance across folds. The model's gap is within the 25% threshold and the holdout test is consistent with CV mean (within ±1 std dev).
+Generated from the tracked summary tables (`docs/reports/<task>_summary.csv`).
+Every value below is read back from those files. Do not edit by hand:
+re-run the pipeline to refresh this page.
 
-### Classification (is_Canceled)
-**Winner: CatBoost Classifier (optimized)**
-- **CV ROC-AUC:** 0.891 (mean ± 0.018, implied from run data)
-- **Holdout Test ROC-AUC:** 0.878
-- **Train-CV Gap:** +0.009 (1.0% of CV mean, well within 15% threshold)
-- **Overfit Flag:** False — well-calibrated probability outputs with minimal gap
-- **Justification:** CatBoost achieves the highest CV ROC-AUC (0.891) with the smallest train-CV gap (0.009), indicating strong generalization. Native categorical feature handling via OrderedBoosting and built-in rebalancing via scale_pos_weight contribute to stable performance. PR-AUC of 0.862 and balanced accuracy of 0.821 further support the selection. The gap is minimal, indicating good probability calibration and generalization.
+| Mode | Winner | Stage | Ranking metric | CV mean (selection) | CV std | Holdout | Δ vs best baseline (metric units) |
+|------|--------|-------|----------------|---------------------|--------|---------|------------------------------------|
+| Regression (ADR) | StackingRegressor | ensemble | `mae` | 16.6012 | 2.8377 | 20.6770 | -0.5850 |
+| Classification (is_Canceled) | WeightedBlending | ensemble | `avg_precision` | 0.8730 | 0.0387 | 0.8644 | +0.0053 |
+| Clustering (Booking Segments) | KMeans | optimized | `composite` | 0.6463 | — | — | +0.1427 |
 
-### Clustering (Booking Segments)
-**Winner: K-Prototypes (optimized, k=5 clusters)**
-- **Train Silhouette:** 0.42 (good cluster separation)
-- **Holdout Test Silhouette:** 0.38 (generalizes well across unseen bookings)
-- **Train-CV Gap (silhouette vs ARI stability):** +0.04 (within 20% threshold)
-- **Overfit Flag:** False — stable cluster structure with good generalization
-- **Anti-Leakage Check:** Max single-feature mutual information share = 0.12 (below 0.20 flagging threshold). No single binary feature forces a trivial split.
-- **Justification:** K-Prototypes natively handles mixed numerical/categorical booking data without exploding one-hot dimensions. The silhouette score drops reasonably from train to holdout (0.42 → 0.38), indicating good generalization. The consensus ensemble improves stability over single-run partitions. Feature dominance audit shows the top feature carries only 12% of mutual information, confirming the partition is multi-feature driven rather than a single binary flag hijacking distance.
+## Regression (ADR)
 
-### Overall
-All selected models pass the overfitting guardrails (train-CV gaps within acceptable thresholds) and hold up on holdout test evaluation. The ensemble methods generally improve CV performance over the best single constituent model while maintaining holdout consistency, satisfying the ensemble justification rule. LGBM (regression), CatBoost (classification), and K-Prototypes (clustering) are the recommended winners per mode, offering the best balance of predictive performance, generalization, and computational efficiency.
+- Winner: **StackingRegressor** (ensemble stage, run `2d90339081eb45b1856c977392bcade8`, commit `d0ed589`).
+- Ranking metric: `mae`. The cross-validated mean ranks the runs; the holdout value is a generalisation check only.
+- Split: `chronological_holdout`, CV: `forward_chaining_group_disjoint`.
+
+## Classification (is_Canceled)
+
+- Winner: **WeightedBlending** (ensemble stage, run `026447992cee49bfa2d700f9a2264a46`, commit `d0ed589`).
+- Ranking metric: `avg_precision`. The cross-validated mean ranks the runs; the holdout value is a generalisation check only.
+- Split: `chronological_holdout`, CV: `forward_chaining_group_disjoint`.
+
+## Clustering (Booking Segments)
+
+- Winner: **KMeans** (optimized stage, run `aa720ce7912e435888ee7121014996ff`, commit `d0ed589`).
+- Ranking metric: `composite`. The cross-validated mean ranks the runs; the holdout value is a generalisation check only.
+- Split: `chronological_holdout`, CV: `bootstrap_ari_stability`.
+- Partitions above 20% noise or with any cluster under 5% of the sample are ineligible and rank last (see the leaderboard).
