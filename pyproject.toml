@@ -51,3 +51,9 @@ target-version = "py314"
 
 [tool.ruff.lint]
 select = ["E", "F", "I"]
+
+[tool.ruff.lint.per-file-ignores]
+# Standalone experiment drivers put ``src`` on sys.path before importing the
+# package (E402) and embed long report-template lines (E501). The package code
+# and tests are still fully linted; CI runs ``ruff check src tests``.
+"experiments/**" = ["E402", "E501"]

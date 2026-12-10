@@ -63,11 +63,14 @@ from hotel_booking.experiment.config import set_global_seed
 from hotel_booking.neural.mlp import MLP, MLPConfig
 from hotel_booking.preprocessing.balancing import resample_indices
 from hotel_booking.preprocessing.leakage import (
+    ForwardChainingSplit,
+    arrival_dates_from_features,
     assert_disjoint_splits,
     build_preprocessor,
     duplicate_groups,
     get_cv_splitter,
     group_holdout_indices,
+    near_duplicate_groups,
 )
 from hotel_booking.regression import runner as reg
 from hotel_booking.utils.paths import (
@@ -118,10 +121,14 @@ def classification_frame(frame: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series, 
 def split_train_holdout(
     X: pd.DataFrame, y: pd.Series, seed: int = SEED, test_size: float = 0.2
 ) -> dict[str, Any]:
-    """Group-aware holdout; duplicates never straddle the two sides."""
-    groups = duplicate_groups(X)
+    """Chronological, near-duplicate-grouped holdout (same protocol as runner)."""
+    groups = near_duplicate_groups(X)
     train_idx, test_idx = group_holdout_indices(
-        groups, test_size=test_size, seed=seed, y=y
+        groups,
+        test_size=test_size,
+        seed=seed,
+        y=y,
+        dates=arrival_dates_from_features(X),
     )
     assert_disjoint_splits(
         groups[train_idx], groups[test_idx], label_a="train", label_b="holdout"
@@ -269,26 +276,28 @@ def _internal_validation_indices(
     return np.asarray(fit_idx), np.asarray(val_idx)
 
 
-def fit_fold(
+def fit_fold_model(
     config: MLPConfig,
     X_train: pd.DataFrame,
     y_train: pd.Series,
-    X_eval: pd.DataFrame,
     feature_cols: list[str],
     task: str,
     arm: Arm | None = None,
     groups: np.ndarray | None = None,
     val_fraction: float = 0.1,
-) -> tuple[np.ndarray, dict[str, Any], MLP]:
-    """Fit preprocessing + network on one training part, score one eval part.
+):
+    """Fit preprocessing + network once; return a raw-frame predict function.
 
-    Early stopping is enforced on a validation slice carved out of the training
-    part (group-aware when *groups* is given) and the best-epoch weights are
-    restored before scoring *X_eval*.
+    The returned callable applies the SAME fitted preprocessor and model to any
+    raw frame, so callers that need train and holdout scores fit only once.
+    Early stopping uses a validation slice carved out of the training part
+    (group-aware when *groups* is given) and restores the best epoch.
     """
     preprocessor = make_fold_preprocessor(X_train, feature_cols)
     matrix_train = np.asarray(preprocessor.fit_transform(X_train), dtype=np.float64)
-    matrix_eval = np.asarray(preprocessor.transform(X_eval), dtype=np.float64)
+
+    def _matrix(X_eval: pd.DataFrame) -> np.ndarray:
+        return np.asarray(preprocessor.transform(X_eval), dtype=np.float64)
 
     fit_idx, val_idx = _internal_validation_indices(
         y_train, groups, task, val_fraction, config.seed + 7
@@ -304,8 +313,11 @@ def fit_fold(
             matrix_train[val_idx],
             (labels[val_idx] - mean) / std,
         )
-        predictions = model.predict(matrix_eval) * std + mean
-        return predictions, history, model
+
+        def _predict(X_eval: pd.DataFrame) -> np.ndarray:
+            return model.predict(_matrix(X_eval)) * std + mean
+
+        return _predict, history, model
 
     arm = arm or Arm("unbalanced")
     labels = np.asarray(y_train, dtype=np.float64)
@@ -326,8 +338,29 @@ def fit_fold(
     history = model.fit(
         fit_matrix, fit_labels, matrix_train[val_idx], labels[val_idx]
     )
-    proba = model.predict_proba(matrix_eval)[:, 1]
-    return proba, history, model
+
+    def _predict_proba(X_eval: pd.DataFrame) -> np.ndarray:
+        return model.predict_proba(_matrix(X_eval))[:, 1]
+
+    return _predict_proba, history, model
+
+
+def fit_fold(
+    config: MLPConfig,
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    X_eval: pd.DataFrame,
+    feature_cols: list[str],
+    task: str,
+    arm: Arm | None = None,
+    groups: np.ndarray | None = None,
+    val_fraction: float = 0.1,
+) -> tuple[np.ndarray, dict[str, Any], MLP]:
+    """Fit preprocessing + network on one training part, score one eval part."""
+    predict, history, model = fit_fold_model(
+        config, X_train, y_train, feature_cols, task, arm, groups, val_fraction
+    )
+    return predict(X_eval), history, model
 
 
 def cross_validate_config(
@@ -341,14 +374,18 @@ def cross_validate_config(
     arm: Arm | None = None,
     seed: int = SEED,
 ) -> tuple[np.ndarray, list[dict[str, float]]]:
-    """Group-disjoint K-fold CV; preprocessing is refit inside every fold."""
-    splitter = get_cv_splitter(
-        task,
-        n_splits=folds,
-        seed=seed,
-        classification_stratify=(task == "classification"),
-        group_aware=True,
-    )
+    """Forward-chaining, group-disjoint CV; preprocessing is refit per fold."""
+    dates = arrival_dates_from_features(X)
+    if dates is not None:
+        splitter = ForwardChainingSplit(dates, n_splits=folds)
+    else:
+        splitter = get_cv_splitter(
+            task,
+            n_splits=folds,
+            seed=seed,
+            classification_stratify=(task == "classification"),
+            group_aware=True,
+        )
     oof = np.full(len(X), np.nan, dtype=np.float64)
     fold_metrics: list[dict[str, float]] = []
     for train_idx, val_idx in splitter.split(X, y, groups=groups):
@@ -460,7 +497,8 @@ def search_config(
         summary = summarise_folds(fold_metrics)
         duration = time.time() - started
         if task == "regression":
-            score = -summary["rmse_cv_mean"]
+            # MAE matches the runner's selection objective (ADR).
+            score = -summary["mae_cv_mean"]
         else:
             score = summary["roc_auc_cv_mean"]
         if trial_log is not None:
@@ -469,10 +507,10 @@ def search_config(
                     "label": label,
                     "trial": trial.number,
                     "objective": score,
-                    "cv_mean": summary["rmse_cv_mean"]
+                    "cv_mean": summary["mae_cv_mean"]
                     if task == "regression"
                     else summary["roc_auc_cv_mean"],
-                    "cv_std": summary["rmse_cv_std"]
+                    "cv_std": summary["mae_cv_std"]
                     if task == "regression"
                     else summary["roc_auc_cv_std"],
                     "duration_sec": duration,
@@ -529,27 +567,19 @@ def evaluate_arm(
     if task == "classification":
         threshold = best_threshold_from(splits["y_train"], oof)
 
-    # Full-train refit for the holdout and train scores.
-    train_predictions, _, final_model = fit_fold(
+    # Single full-train refit: the same fitted preprocessor and model score the
+    # training rows and the holdout (the old path fitted twice).
+    predict, _, final_model = fit_fold_model(
         final_config,
         splits["X_train"],
         splits["y_train"],
-        splits["X_train"],
         feature_cols,
         task,
         arm,
         groups=splits["groups_train"],
     )
-    test_predictions, _, _ = fit_fold(
-        final_config,
-        splits["X_train"],
-        splits["y_train"],
-        splits["X_test"],
-        feature_cols,
-        task,
-        arm,
-        groups=splits["groups_train"],
-    )
+    train_predictions = predict(splits["X_train"])
+    test_predictions = predict(splits["X_test"])
 
     # Learning curve from a dedicated group-aware internal validation split.
     inner = group_holdout_indices(
@@ -1227,7 +1257,7 @@ def main(argv: list[str] | None = None) -> int:
             trial_log=trial_log,
             label=label,
         )
-        print(f"  [search] best CV RMSE {-score:.3f} -> {config.as_params()}")
+        print(f"  [search] best CV MAE {-score:.3f} -> {config.as_params()}")
         record, curve = evaluate_arm(
                 config,
                 splits,

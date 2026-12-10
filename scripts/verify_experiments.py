@@ -61,20 +61,31 @@ def verify_contract() -> None:
         features = set(data["feature_cols"])
         target = C.TARGETS[task]
 
-        check(f"{task}: target is not a feature", target is None or target not in features, str(target))
+        check(
+            f"{task}: target is not a feature",
+            target is None or target not in features,
+            str(target),
+        )
         leaked = sorted(features & set(C.LEAKAGE[task]))
         check(f"{task}: no declared leakage column in features", not leaked, f"leaked={leaked}")
         if task == "clustering":
             check(
                 "clustering: no label / post-outcome column in features",
-                not (features & {"IsCanceled", "ReservationStatus", "ReservationStatusDate", "ADR"}),
+                not (
+                    features
+                    & {"IsCanceled", "ReservationStatus", "ReservationStatusDate", "ADR"}
+                ),
             )
 
         X, dates, groups = data["X"], data["dates"], C.group_ids(data["X"])
         train_idx, test_idx = C.chronological_split(dates, groups)
 
         overlap = set(groups[train_idx].tolist()) & set(groups[test_idx].tolist())
-        check(f"{task}: no duplicate group straddles the holdout", not overlap, f"{len(overlap)} shared")
+        check(
+            f"{task}: no duplicate group straddles the holdout",
+            not overlap,
+            f"{len(overlap)} shared",
+        )
 
         train_max = dates.iloc[train_idx].max()
         test_min = dates.iloc[test_idx].min()
@@ -94,10 +105,14 @@ def verify_contract() -> None:
         )
         strictly_forward = True
         disjoint = True
+        fold_dates = dates.iloc[train_idx].reset_index(drop=True)
+        holdout_start = dates.iloc[test_idx].min()
         for train_fold, val_fold in folds:
-            if dates.iloc[train_idx].reset_index(drop=True).iloc[train_fold].max() >= dates.iloc[test_idx].min():
+            if fold_dates.iloc[train_fold].max() >= holdout_start:
                 strictly_forward = False
-            if set(groups[train_idx][train_fold].tolist()) & set(groups[train_idx][val_fold].tolist()):
+            if set(groups[train_idx][train_fold].tolist()) & set(
+                groups[train_idx][val_fold].tolist()
+            ):
                 disjoint = False
         check(f"{task}: CV folds are group-disjoint", disjoint)
         check(
@@ -224,8 +239,14 @@ def verify_clustering() -> None:
         return
     check(f"{track}: summary.md exists", (base / "summary.md").is_file())
     check(f"{track}: run_log.txt exists", (base / "run_log.txt").is_file())
-    check(f"{track}: cluster assignments written", (base / "results" / "cluster_assignments.csv").is_file())
-    check(f"{track}: cluster profiles written", (base / "results" / "cluster_profiles.csv").is_file())
+    check(
+        f"{track}: cluster assignments written",
+        (base / "results" / "cluster_assignments.csv").is_file(),
+    )
+    check(
+        f"{track}: cluster profiles written",
+        (base / "results" / "cluster_profiles.csv").is_file(),
+    )
     check(
         f"{track}: candidate benchmark written",
         (base / "results" / "candidate_metrics.csv").is_file(),
@@ -252,10 +273,14 @@ def verify_clustering() -> None:
     train_metrics = summary.get("train_metrics", {})
     check(
         f"{track}: selected partition passes the coverage gates",
-        train_metrics.get("noise_share", 1) <= 0.20 and train_metrics.get("min_cluster_share", 0) >= 0.05,
-        f"noise={train_metrics.get('noise_share'):.3f} min_share={train_metrics.get('min_cluster_share'):.3f}"
-        if train_metrics
-        else "",
+        train_metrics.get("noise_share", 1) <= 0.20
+        and train_metrics.get("min_cluster_share", 0) >= 0.05,
+        (
+            f"noise={train_metrics.get('noise_share'):.3f} "
+            f"min_share={train_metrics.get('min_cluster_share'):.3f}"
+            if train_metrics
+            else ""
+        ),
     )
 
 

@@ -24,16 +24,15 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "shared"))
 
+import contract as C
 import joblib
 import numpy as np
 import pandas as pd
-from sklearn.cluster import DBSCAN, AgglomerativeClustering, HDBSCAN, KMeans
+from sklearn.cluster import DBSCAN, HDBSCAN, AgglomerativeClustering, KMeans
 from sklearn.decomposition import PCA
 from sklearn.metrics import adjusted_rand_score
 from sklearn.mixture import GaussianMixture
 from sklearn.pipeline import Pipeline
-
-import contract as C
 
 SEED = C.SEED
 RESULTS = HERE / "results"
@@ -242,7 +241,6 @@ def main() -> None:
     print(f"[select] {best_name} silhouette={best_row['silhouette']:.3f} stability={best_row['ari_stability']}")
 
     family, params = definitions[best_name]
-    base_labels = labels_by_name[best_name]
 
     # ---- Stage 3: refit on the full training split, assign the holdout ----
     final_labels = fit_labels(family, params, embedding)
@@ -404,7 +402,7 @@ def main() -> None:
         f"- Sampled {len(X):,} of {len(X_full):,} rows by whole duplicate groups (seed {SEED}).",
         f"- Train {len(X_train):,} ({dates.iloc[train_idx].min().date()} → {dates.iloc[train_idx].max().date()}), "
         f"holdout {len(X_test):,} ({dates.iloc[test_idx].min().date()} → {dates.iloc[test_idx].max().date()}).",
-        f"- Preprocessing fit on train only: median/mode imputation, quantile scaling, one-hot with",
+        "- Preprocessing fit on train only: median/mode imputation, quantile scaling, one-hot with",
         f"  rare levels (<1%) folded, then PCA to {n_components} components "
         f"({explained:.1%} of variance).",
         f"- Selection: eligible = k ≥ 2, noise ≤ {MAX_NOISE:.0%}, smallest cluster ≥ {MIN_SHARE:.0%}; "

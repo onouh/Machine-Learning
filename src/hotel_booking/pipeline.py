@@ -143,7 +143,7 @@ def _run_classification(config: PipelineConfig) -> dict[str, Any]:
 
 
 def _run_regression(config: PipelineConfig) -> dict[str, Any]:
-    """Run the ADR benchmark (RMSE, Optuna tuning, voting/stacking/blending)."""
+    """Run the ADR benchmark (MAE, Optuna tuning, voting/stacking/blending)."""
     from hotel_booking.regression.runner import run_regression_pipeline
 
     return run_regression_pipeline(
@@ -196,7 +196,9 @@ PIPELINES: dict[str, TaskPipeline] = {
     REGRESSION: TaskPipeline(
         task=REGRESSION,
         target="ADR",
-        primary_metric="rmse",
+        # MAE is the selection metric: RMSE is dominated by a few extreme ADR
+        # rows and its fold-to-fold spread is one observation, not variance.
+        primary_metric="mae",
         run=_run_regression,
     ),
     CLUSTERING: TaskPipeline(

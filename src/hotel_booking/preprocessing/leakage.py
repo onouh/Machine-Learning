@@ -612,6 +612,44 @@ def deduplicate_train_data(
 # Preprocessor construction
 # ---------------------------------------------------------------------------
 
+class AdaptiveQuantileTransformer(BaseEstimator, TransformerMixin):
+    """QuantileTransformer that never asks for more quantiles than rows.
+
+    ``sklearn`` warns when ``n_quantiles`` exceeds the fitting sample size, and
+    that fires on every small fold or synthetic fixture. The cap is resolved
+    at ``fit`` time, inside the fold, so it stays leakage-free.
+    """
+
+    def __init__(
+        self,
+        n_quantiles: int = 1000,
+        output_distribution: str = "normal",
+        subsample: int = 100_000,
+        random_state: int = 0,
+    ) -> None:
+        self.n_quantiles = n_quantiles
+        self.output_distribution = output_distribution
+        self.subsample = subsample
+        self.random_state = random_state
+
+    def fit(self, X: Any, y: Any = None) -> AdaptiveQuantileTransformer:
+        n_rows = int(np.asarray(X).shape[0])
+        self.transformer_ = QuantileTransformer(
+            n_quantiles=max(1, min(int(self.n_quantiles), n_rows)),
+            output_distribution=self.output_distribution,
+            subsample=self.subsample,
+            random_state=self.random_state,
+        )
+        self.transformer_.fit(X)
+        return self
+
+    def transform(self, X: Any) -> np.ndarray:
+        return self.transformer_.transform(X)
+
+    def get_feature_names_out(self, input_features: Any = None) -> np.ndarray:
+        return self.transformer_.get_feature_names_out(input_features)
+
+
 class QuantileClipper(BaseEstimator, TransformerMixin):
     """Clip each column to quantiles learned on the fitting data only.
 
@@ -682,8 +720,8 @@ class BlockVarianceBalancer(BaseEstimator, TransformerMixin):
         n_features = values.shape[1]
         if 0 < self.n_numeric < n_features:
             blocks = [
-                np.arange(0, self.numeric),
-                np.arange(self.numeric, n_features),
+                np.arange(0, self.n_numeric),
+                np.arange(self.n_numeric, n_features),
             ]
         else:
             blocks = [np.arange(n_features)]
@@ -985,7 +1023,7 @@ def build_preprocessor(
         numeric_steps.append(
             (
                 "scaler",
-                QuantileTransformer(
+                AdaptiveQuantileTransformer(
                     n_quantiles=1000, output_distribution="normal", subsample=100_000,
                     random_state=0,
                 ),
@@ -1134,17 +1172,32 @@ def build_lda_transformer(
 # transform(), get_feature_names_out() and the regression runner's column
 # lists cannot drift apart (that drift dropped every engineered column from
 # the preprocessor and cost ~30% holdout MAE).
-ENGINEERED_FEATURE_COLUMNS: tuple[str, ...] = (
+ENGINEERED_NUMERIC_COLUMNS: tuple[str, ...] = (
     "doy_sin1", "doy_cos1", "doy_sin2", "doy_cos2",
     "month_sin", "month_cos",
     "dow_sin", "dow_cos",
     "dom_sin", "dom_cos",
     "book_doy_sin1", "book_doy_cos1",
+    "booking_month_sin", "booking_month_cos", "booking_dayofweek",
     "days_since_start",
-    "LeadTime_log", "is_same_day_booking",
-    "total_nights", "weekend_ratio", "total_guests",
+    "LeadTime_log", "is_same_day_booking", "is_last_minute", "is_early_bird",
+    "total_nights", "weekend_ratio", "weekend_share", "total_guests",
     "has_children", "has_parking", "prior_cancel_rate", "has_agent",
     "PreviousBookingsNotCanceled_log1p",
+    # Fold-fitted causal historical ADR rates (strictly earlier arrivals only).
+    "room_month_adr_rate", "agent_adr_rate",
+)
+
+#: Categorical interactions created by :class:`FeatureEngineeringTransformer`.
+#: They are routed through the categorical branch (one-hot for linear models,
+#: native categories for the GBDTs).
+ENGINEERED_CATEGORICAL_COLUMNS: tuple[str, ...] = (
+    "guests_x_meal", "room_x_month", "segment_x_channel",
+)
+
+ENGINEERED_FEATURE_COLUMNS: tuple[str, ...] = (
+    *ENGINEERED_NUMERIC_COLUMNS,
+    *ENGINEERED_CATEGORICAL_COLUMNS,
 )
 
 # Engineered columns the predictor actually scores, chosen by the ablation in
@@ -1160,11 +1213,13 @@ ENGINEERED_FEATURE_COLUMNS: tuple[str, ...] = (
 # in the audit dump) but are not routed into the preprocessor.
 PREDICTOR_FEATURE_COLUMNS: tuple[str, ...] = (
     "doy_sin1", "doy_cos1", "month_sin", "month_cos", "dow_sin", "dow_cos",
+    "booking_month_sin", "booking_month_cos", "booking_dayofweek",
     "days_since_start",
-    "LeadTime_log", "is_same_day_booking",
-    "total_nights", "weekend_ratio", "total_guests",
+    "LeadTime_log", "is_same_day_booking", "is_last_minute", "is_early_bird",
+    "total_nights", "weekend_ratio", "weekend_share", "total_guests",
     "has_children", "has_parking", "prior_cancel_rate", "has_agent",
     "PreviousBookingsNotCanceled_log1p",
+    "room_month_adr_rate", "agent_adr_rate",
 )
 
 
@@ -1182,13 +1237,84 @@ class FeatureEngineeringTransformer(BaseEstimator, TransformerMixin):
     All statistics are fit strictly inside each CV fold via the enclosing Pipeline.
     """
 
-    def __init__(self, include_cyclical: bool = True, include_logleadtime: bool = True):
+    #: Smoothing strength for the causal rate encoder: a key with no history
+    #: falls back to the *past* global median rather than to NaN.
+    RATE_SMOOTHING = 10.0
+
+    def __init__(
+        self,
+        include_cyclical: bool = True,
+        include_logleadtime: bool = True,
+        include_causal_rates: bool = True,
+    ):
         self.include_cyclical = include_cyclical
         self.include_logleadtime = include_logleadtime
+        self.include_causal_rates = include_causal_rates
         self._fitted = False
         self._train_min_arrival_ = pd.Timestamp("1900-01-01")
 
+    # ------------------------------------------------------------ rate tables
+    @staticmethod
+    def _rate_table(
+        keys: pd.Series, dates: pd.Series, y: np.ndarray
+    ) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Per-key expanding sums of *y* for arrivals strictly before each date.
+
+        Returns ``{key: (unique_dates, cum_sum, cum_count)}`` where entry ``j``
+        of the cumulative arrays is the total of every fitting row of that key
+        whose arrival date is earlier than ``unique_dates[j]``. A lookup for a
+        date *d* uses ``searchsorted(unique_dates, d, side="left")``, so a row
+        never sees its own date or any later date.
+        """
+        frame = pd.DataFrame(
+            {"key": keys.astype("string").fillna("__MISSING__"), "date": dates, "y": y}
+        )
+        frame = frame.dropna(subset=["date", "y"])
+        if frame.empty:
+            return {}
+        grouped = (
+            frame.groupby(["key", "date"], observed=True)["y"]
+            .agg(["sum", "count"])
+            .reset_index()
+            .sort_values(["key", "date"], kind="mergesort")
+        )
+        tables: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        for key, block in grouped.groupby("key", observed=True):
+            sums = block["sum"].to_numpy(dtype="float64")
+            counts = block["count"].to_numpy(dtype="float64")
+            # cum[k] = total over rows with date < unique_dates[k]; length + 1
+            cum_sum = np.concatenate([[0.0], np.cumsum(sums)])
+            cum_count = np.concatenate([[0.0], np.cumsum(counts)])
+            tables[str(key)] = (
+                block["date"].to_numpy(),
+                cum_sum,
+                cum_count,
+            )
+        return tables
+
+    @staticmethod
+    def _expanding_prior(dates: pd.Series, y: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+        """Expanding past median of *y* by arrival date (strictly earlier)."""
+        frame = pd.DataFrame({"date": dates, "y": y}).dropna()
+        if frame.empty:
+            return np.array([]), np.array([]), float("nan")
+        frame = frame.sort_values("date", kind="mergesort")
+        values = frame["y"].to_numpy(dtype="float64")
+        date_values = frame["date"].to_numpy()
+        unique_dates = np.unique(date_values)
+        prior = np.full(len(unique_dates), float("nan"))
+        for index, day in enumerate(unique_dates):
+            cut = int(np.searchsorted(date_values, day, side="left"))
+            if cut > 0:
+                prior[index] = float(np.median(values[:cut]))
+        return unique_dates, prior, float(np.median(values))
+
     def fit(self, X: pd.DataFrame, y: pd.Series | None = None) -> FeatureEngineeringTransformer:
+        self.feature_names_in_ = np.asarray(X.columns, dtype=object)
+        self._rate_tables_: dict[str, dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]] = {}
+        self._rate_dates_ = np.array([])
+        self._rate_prior_ = np.array([])
+        self._rate_global_prior_ = float("nan")
         # Learn the minimum arrival date from the training fold for days_since_start
         # This is computed inside fit() so it never sees validation/test data.
         arrival_dates = None
@@ -1218,8 +1344,49 @@ class FeatureEngineeringTransformer(BaseEstimator, TransformerMixin):
             self._train_min_arrival_ = arrival_dates.min()
         else:
             self._train_min_arrival_ = pd.Timestamp("1900-01-01")
+
+        if self.include_causal_rates and arrival_dates is not None and y is not None:
+            target = np.asarray(y, dtype="float64")
+            if len(target) == len(arrival_dates):
+                finite = np.isfinite(target) & arrival_dates.notna().to_numpy()
+                if bool(finite.any()):
+                    valid_dates = arrival_dates[finite]
+                    valid_target = target[finite]
+                    keys = {
+                        "room_month": self._combo_key(
+                            X[finite], ["ReservedRoomType", "ArrivalDateMonth"]
+                        ),
+                        "agent": self._combo_key(X[finite], ["Agent"]),
+                    }
+                    for name, key_values in keys.items():
+                        if key_values is None:
+                            continue
+                        self._rate_tables_[name] = self._rate_table(
+                            key_values, valid_dates, valid_target
+                        )
+                    (
+                        self._rate_dates_,
+                        self._rate_prior_,
+                        self._rate_global_prior_,
+                    ) = self._expanding_prior(valid_dates, valid_target)
         self._fitted = True
         return self
+
+    @staticmethod
+    def _normalise_key(values: pd.Series) -> pd.Series:
+        text = values.astype("string").str.strip()
+        return text.where(text.notna() & (text != "") & (text != "NULL"), "__MISSING__")
+
+    @classmethod
+    def _combo_key(cls, frame: pd.DataFrame, columns: list[str]) -> pd.Series | None:
+        """Join the listed columns into one categorical key, or None if absent."""
+        present = [column for column in columns if column in frame.columns]
+        if not present:
+            return None
+        key = cls._normalise_key(frame[present[0]])
+        for column in present[1:]:
+            key = key.str.cat(cls._normalise_key(frame[column]), sep="|")
+        return key
 
     def transform(self, X: pd.DataFrame) -> pd.DataFrame:
         if not self._fitted:
@@ -1259,7 +1426,7 @@ class FeatureEngineeringTransformer(BaseEstimator, TransformerMixin):
                 days_in_year = 366  # handle leap years (2016 was a leap year)
 
                 # Annual cycle (1st & 2nd harmonics)
-                doy = dates.dt.dayofyear
+                doy = dates.dt.day_of_year
                 X["doy_sin1"] = np.sin(2 * np.pi * doy / days_in_year)
                 X["doy_cos1"] = np.cos(2 * np.pi * doy / days_in_year)
                 X["doy_sin2"] = np.sin(4 * np.pi * doy / days_in_year)
@@ -1270,24 +1437,42 @@ class FeatureEngineeringTransformer(BaseEstimator, TransformerMixin):
                 X["month_cos"] = np.cos(2 * np.pi * (dates.dt.month - 1) / 12)
 
                 # Weekly cycle (weekday vs. weekend pricing)
-                X["dow_sin"] = np.sin(2 * np.pi * dates.dt.weekday / 7)
-                X["dow_cos"] = np.cos(2 * np.pi * dates.dt.weekday / 7)
+                X["dow_sin"] = np.sin(2 * np.pi * dates.dt.day_of_week / 7)
+                X["dow_cos"] = np.cos(2 * np.pi * dates.dt.day_of_week / 7)
 
                 # Day-of-month cycle
                 days_in_month = dates.dt.days_in_month
                 X["dom_sin"] = np.sin(2 * np.pi * (dates.dt.day - 1) / days_in_month)
                 X["dom_cos"] = np.cos(2 * np.pi * (dates.dt.day - 1) / days_in_month)
 
-                # Booking-date annual cycle (captures early-bird vs. in-season booking windows)
+                # Booking-date cycles (captures early-bird vs. in-season booking windows)
                 leadtime = X.get("LeadTime")
                 if leadtime is not None:
-                    booking_dates = dates - pd.to_timedelta(leadtime, unit="D")
-                    book_doy = booking_dates.dt.dayofyear
+                    booking_dates = dates - pd.to_timedelta(
+                        leadtime.astype(float), unit="D"
+                    )
+                    book_doy = booking_dates.dt.day_of_year
                     X["book_doy_sin1"] = np.sin(2 * np.pi * book_doy / days_in_year)
                     X["book_doy_cos1"] = np.cos(2 * np.pi * book_doy / days_in_year)
+                    book_month = booking_dates.dt.month
+                    X["booking_month_sin"] = np.sin(
+                        2 * np.pi * (book_month - 1) / 12
+                    )
+                    X["booking_month_cos"] = np.cos(
+                        2 * np.pi * (book_month - 1) / 12
+                    )
+                    X["booking_dayofweek"] = booking_dates.dt.day_of_week.astype(float)
+                    lead_numeric = pd.to_numeric(leadtime, errors="coerce")
+                    X["is_last_minute"] = (lead_numeric <= 3).astype(float)
+                    X["is_early_bird"] = (lead_numeric >= 90).astype(float)
                 else:
                     X["book_doy_sin1"] = 0.0
                     X["book_doy_cos1"] = 1.0
+                    X["booking_month_sin"] = 0.0
+                    X["booking_month_cos"] = 1.0
+                    X["booking_dayofweek"] = np.nan
+                    X["is_last_minute"] = np.nan
+                    X["is_early_bird"] = np.nan
 
             # --- Decouple secular trend from seasonality ---
             if "arrival_date" in X.columns:
@@ -1313,8 +1498,18 @@ class FeatureEngineeringTransformer(BaseEstimator, TransformerMixin):
             X["weekend_ratio"] = X.get("StaysInWeekendNights", 0) / np.maximum(
                 X.get("total_nights", 1), 1
             )
-            X["total_guests"] = X.get("Adults", 0) + X.get("Children", 0) + X.get("Babies", 0)
-            X["has_children"] = (X.get("Children", 0) > 0).astype(float)
+            # Named alias requested by the v2 spec: same value as weekend_ratio.
+            X["weekend_share"] = X["weekend_ratio"]
+            def _numeric_or_zero(column: str) -> pd.Series:
+                if column not in X.columns:
+                    return pd.Series(0.0, index=X.index)
+                return pd.to_numeric(X[column], errors="coerce").fillna(0.0)
+
+            children = _numeric_or_zero("Children")
+            X["total_guests"] = (
+                _numeric_or_zero("Adults") + children + _numeric_or_zero("Babies")
+            )
+            X["has_children"] = (children > 0).astype(float)
             X["has_parking"] = X.get("PreviousCarParkingSpaces", 0).apply(
                 lambda v: 1 if v > 0 else 0
             ) if "PreviousCarParkingSpaces" in X.columns else np.zeros(len(X))
@@ -1333,21 +1528,88 @@ class FeatureEngineeringTransformer(BaseEstimator, TransformerMixin):
                 X["has_agent"] = np.ones(len(X), dtype=float)
 
             # --- Move PreviousBookingsNotCanceled to numeric ---
-            pbn = X.get("PreviousBookingsNotCanceled", 0)
-            X["PreviousBookingsNotCanceled_log1p"] = np.log1p(np.clip(pbn.astype(float), 0, None))
-            X["PreviousBookingsNotCanceled"] = pbn.astype(float)
+            pbn = (
+                X["PreviousBookingsNotCanceled"]
+                if "PreviousBookingsNotCanceled" in X.columns
+                else pd.Series(0.0, index=X.index)
+            )
+            X["PreviousBookingsNotCanceled_log1p"] = np.log1p(
+                np.clip(pd.to_numeric(pbn, errors="coerce").fillna(0.0), 0, None)
+            )
+            X["PreviousBookingsNotCanceled"] = pd.to_numeric(
+                pbn, errors="coerce"
+            ).fillna(0.0)
 
             # --- Clean up IsRepeatedGuest ---
-            irg = X.get("IsRepeatedGuest", 0)
+            irg = (
+                X["IsRepeatedGuest"]
+                if "IsRepeatedGuest" in X.columns
+                else pd.Series(0.0, index=X.index)
+            )
             if pd.api.types.is_numeric_dtype(irg):
                 X["IsRepeatedGuest"] = irg.astype(float)
             else:
                 guest_map = {"Yes": 1, "No": 0, "yes": 1, "no": 0, 1: 1, 0: 0}
                 X["IsRepeatedGuest"] = irg.map(guest_map).fillna(0.0)
 
+            # --- Categorical interactions (booking-time only) ---
+            guest_key = (
+                pd.to_numeric(X.get("total_guests", 0), errors="coerce")
+                .fillna(0.0)
+                .astype(int)
+                .astype(str)
+            )
+            meal = (
+                self._normalise_key(X["Meal"])
+                if "Meal" in X.columns
+                else pd.Series("__MISSING__", index=X.index)
+            )
+            X["guests_x_meal"] = guest_key.str.cat(meal, sep="_")
+            if "ReservedRoomType" in X.columns:
+                X["room_x_month"] = self._normalise_key(
+                    X["ReservedRoomType"]
+                ).str.cat(
+                    self._normalise_key(X["ArrivalDateMonth"])
+                    if "ArrivalDateMonth" in X.columns
+                    else pd.Series("__MISSING__", index=X.index),
+                    sep="_",
+                )
+            else:
+                X["room_x_month"] = "__MISSING__"
+            segment = (
+                self._normalise_key(X["MarketSegment"])
+                if "MarketSegment" in X.columns
+                else pd.Series("__MISSING__", index=X.index)
+            )
+            channel = (
+                self._normalise_key(X["DistributionChannel"])
+                if "DistributionChannel" in X.columns
+                else pd.Series("__MISSING__", index=X.index)
+            )
+            X["segment_x_channel"] = segment.str.cat(channel, sep="_")
+
+            # --- Causal historical rate encoder (fit on this fold only) ---
+            has_encoder = bool(getattr(self, "_rate_tables_", None))
+            # Frames with no date columns cannot encode history; 0.0 keeps the
+            # column defined so the fold imputer never sees an all-NaN column.
+            X["room_month_adr_rate"] = np.nan if has_encoder else 0.0
+            X["agent_adr_rate"] = np.nan if has_encoder else 0.0
+            if self.include_causal_rates and has_encoder:
+                self._apply_rate_encoder(X)
+
             # --- Restore ReservedRoomType if present ---
             if "ReservedRoomType" in X.columns:
                 pass  # Keep as categorical; handled by OneHotEncoder
+
+        # Always emit every engineered column. ``make_pipeline`` names them in
+        # the preprocessor, and a synthetic frame may not carry the raw date
+        # columns the date-derived features need (tests, small fixtures).
+        for column in ENGINEERED_NUMERIC_COLUMNS:
+            if column not in X.columns:
+                X[column] = 0.0
+        for column in ENGINEERED_CATEGORICAL_COLUMNS:
+            if column not in X.columns:
+                X[column] = "__MISSING__"
 
         # Select engineered features and remaining original features.
         # The raw arrival-date columns are KEPT (audit of the 2026-12 MAE
@@ -1376,6 +1638,47 @@ class FeatureEngineeringTransformer(BaseEstimator, TransformerMixin):
                 output[c] = X[c].copy()
 
         return output
+
+    def _apply_rate_encoder(self, X: pd.DataFrame) -> None:
+        """Fill the two rate columns from strictly earlier arrivals only."""
+        if "arrival_date" not in X.columns or len(self._rate_dates_) == 0:
+            return
+        dates = pd.to_datetime(X["arrival_date"]).to_numpy()
+        positions = np.searchsorted(self._rate_dates_, dates, side="left")
+        prior = np.where(
+            positions < len(self._rate_prior_),
+            self._rate_prior_[np.clip(positions, 0, len(self._rate_prior_) - 1)],
+            self._rate_global_prior_,
+        )
+        prior = np.where(positions == 0, np.nan, prior)
+        key_specs = {
+            "room_month_adr_rate": (
+                "room_month",
+                self._combo_key(X, ["ReservedRoomType", "ArrivalDateMonth"]),
+            ),
+            "agent_adr_rate": ("agent", self._combo_key(X, ["Agent"])),
+        }
+        for column, (table_name, key_values) in key_specs.items():
+            table = self._rate_tables_.get(table_name)
+            if key_values is None or not table:
+                continue
+            values = np.full(len(X), np.nan, dtype="float64")
+            keys = key_values.to_numpy()
+            for key, row_positions in pd.Series(np.arange(len(X))).groupby(keys).indices.items():
+                entry = table.get(str(key))
+                if entry is None:
+                    continue
+                key_dates, cum_sum, cum_count = entry
+                row_positions = np.asarray(row_positions)
+                # ``left`` -> every row of the key with an earlier arrival date.
+                cuts = np.searchsorted(key_dates, dates[row_positions], side="left")
+                sums = cum_sum[cuts]
+                counts = cum_count[cuts]
+                smoothed = (sums + self.RATE_SMOOTHING * prior[row_positions]) / (
+                    counts + self.RATE_SMOOTHING
+                )
+                values[row_positions] = smoothed
+            X[column] = values
 
     def get_feature_names_out(self, input_features: Any = None) -> np.ndarray:
         # transform() emits the engineered columns first, then every original

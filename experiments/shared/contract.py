@@ -30,7 +30,6 @@ import calendar
 import json
 import platform
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any, Iterable, Literal, Sequence
 

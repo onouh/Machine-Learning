@@ -19,6 +19,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "shared"))
 
+import contract as C
 import joblib
 import numpy as np
 import optuna
@@ -29,8 +30,6 @@ from sklearn.feature_selection import SelectKBest, mutual_info_classif
 from sklearn.inspection import permutation_importance
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import f1_score
-
-import contract as C
 
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
@@ -357,7 +356,6 @@ def main() -> None:
     ).to_csv(RESULTS / "holdout_predictions.csv", index=False)
 
     # ---- DepositType ablation summary ----
-    ablation = comparison[comparison["model"].str.contains("DepositType|LightGBM$", regex=True)]
     deposit_row = comparison[comparison["model"].str.startswith("LightGBM_no_DepositType")]
     plain_row = comparison[comparison["model"] == "LightGBM"]
 
@@ -447,8 +445,8 @@ def main() -> None:
         f"- Holdout arrival window: {dates.iloc[test_idx].min().date()} → {dates.iloc[test_idx].max().date()}.",
         f"- CV: {len(folds)} expanding folds, sizes {[(len(a), len(b)) for a, b in folds]}.",
         f"- Seed: {SEED}; Optuna trials: {N_TRIALS} (scored on folds only).",
-        f"- Excluded: ReservationStatus, ReservationStatusDate, BookingChanges, "
-        f"DaysInWaitingList, AssignedRoomType.",
+        "- Excluded: ReservationStatus, ReservationStatusDate, BookingChanges, "
+        "DaysInWaitingList, AssignedRoomType.",
         "",
         "## Model comparison",
         "",

@@ -33,6 +33,9 @@ mlruns/
 mlartifacts/
 mlflow.db
 mlflow.db-*
+# Colab launcher roots (MLflow DB, reports, joblib artifacts, export archives).
+colab_runs/
+*.zip
 artifacts/mlruns/
 artifacts/mlflow.db
 artifacts/optuna_studies.db
