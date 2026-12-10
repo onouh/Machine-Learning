@@ -60,6 +60,23 @@ def _add_pipeline_args(parser: argparse.ArgumentParser) -> None:
         ),
     )
     parser.add_argument(
+        "--stage",
+        choices=["baseline", "optimize", "ensemble", "all"],
+        default="all",
+        help="Regression stage(s) to run (default: all). Ignored by other tasks.",
+    )
+    parser.add_argument(
+        "--quick",
+        action="store_true",
+        help="Smoke profile: cap Optuna trials per family (regression only).",
+    )
+    parser.add_argument(
+        "--tune-top-k",
+        type=int,
+        default=6,
+        help="Regression: tune only the top-k diverse baseline families (default: 6).",
+    )
+    parser.add_argument(
         "--no-ensemble",
         action="store_true",
         help="Skip the ensemble/consensus stage.",
@@ -167,6 +184,9 @@ def _handle_run(args: argparse.Namespace) -> int:
         seed=args.seed,
         run_ensemble=not args.no_ensemble,
         duplicate_handling=args.duplicate_handling,
+        stage=args.stage,
+        quick=args.quick,
+        tune_top_k=args.tune_top_k if args.tune_top_k and args.tune_top_k > 0 else None,
     )
 
     # A missing dataset is a user error (exit 2), not a crash.

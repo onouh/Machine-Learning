@@ -70,6 +70,11 @@ class PipelineConfig:
     # Duplicate handling mode: group_folds (existing behaviour), deduplicate_train,
     # or deduplicate_and_group. Selectable without breaking backward compatibility.
     duplicate_handling: str = "group_folds"
+    # Regression-only stage selection (ignored by the other tasks):
+    # baseline | optimize | ensemble | all; quick caps Optuna trials.
+    stage: str = "all"
+    quick: bool = False
+    tune_top_k: int | None = 6
 
     def __post_init__(self) -> None:
         # Accept strings from argparse and normalise to a Path once.
@@ -78,6 +83,10 @@ class PipelineConfig:
         if self.task not in (*TASKS, ALL_TASKS):
             raise ValueError(
                 f"Unsupported task {self.task!r}; expected one of {(*TASKS, ALL_TASKS)}."
+            )
+        if self.stage not in ("baseline", "optimize", "ensemble", "all"):
+            raise ValueError(
+                f"Unsupported stage {self.stage!r}; expected baseline|optimize|ensemble|all."
             )
         if self.duplicate_handling not in VALID_DUPE_MODES:
             raise ValueError(
@@ -148,6 +157,9 @@ def _run_regression(config: PipelineConfig) -> dict[str, Any]:
         seed=config.seed,
         run_ensemble=config.run_ensemble,
         duplicate_handling=config.duplicate_handling,
+        stage=config.stage,
+        quick=config.quick,
+        tune_top_k=config.tune_top_k,
     )
 
 

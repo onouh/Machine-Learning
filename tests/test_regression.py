@@ -16,6 +16,8 @@ from hotel_booking.regression.runner import (
     EXCLUDED_FEATURES,
     TARGET_COLUMN,
     available_model_factories,
+    best_per_model_configs,
+    choose_promotion,
     get_feature_columns,
     regression_metrics,
     run_regression_pipeline,
@@ -194,3 +196,95 @@ def test_git_metadata_degrades_gracefully():
     metadata = get_git_metadata()
     assert metadata.commit
     assert metadata.branch
+
+
+def test_promotion_guard_never_promotes_worse_than_baseline():
+    # 5-fold scores: tuned XGB degraded (16.182) vs default/baseline (14.869).
+    params, promotion = choose_promotion(16.182, 14.869, 14.869)
+    assert promotion == "default_params"
+    assert params == {}
+    # A tuned config that beats both default and baseline prompts promotion.
+    _, promotion = choose_promotion(14.0, 14.869, 14.869)
+    assert promotion == "tuned"
+    # Baseline cap alone blocks a tuned config worse than the baseline,
+    # even when it beats a weaker same-fold default score.
+    _, promotion = choose_promotion(15.0, 16.0, 14.869)
+    assert promotion == "default_params"
+
+
+def test_best_per_model_configs_keeps_baseline_winner():
+    baseline = {
+        "XGBRegressor": {
+            "params": {"model": "XGBRegressor", "n_estimators": 200},
+            "cv_metrics": {"mae_cv_mean": 14.869},
+        },
+        "CatBoostRegressor": {
+            "params": {"model": "CatBoostRegressor"},
+            "cv_metrics": {"mae_cv_mean": 15.632},
+        },
+    }
+    tuned = {
+        "XGBRegressor": {
+            "best_params": {"n_estimators": 400},
+            "cv_metrics": {"mae_cv_mean": 16.182},
+        }
+    }
+    bases = best_per_model_configs(baseline, tuned)
+    # Baseline XGB wins on 5-fold CV, so its default params feed ensembles.
+    assert bases["XGBRegressor"]["promotion"] == "default_params"
+    assert bases["XGBRegressor"]["best_params"] == {"n_estimators": 200}
+    # CatBoost (baseline only) is kept, not dropped.
+    assert "CatBoostRegressor" in bases
+    assert bases["CatBoostRegressor"]["best_params"] == {}
+
+
+def test_write_export_zip_matches_exact_stage_and_run_id(tmp_path):
+    import zipfile
+
+    import colab_regression
+
+    output_root = tmp_path / "out"
+    report_dir = output_root / "reports"
+    artifact_root = output_root / "mlartifacts"
+    report_dir.mkdir(parents=True)
+    # Rank #1 is baseline XGB; tuned XGB (Rank #9 scenario) must not be picked.
+    summary = pd.DataFrame(
+        [
+            {
+                "rank": 1, "stage": "baseline", "model_name": "XGBRegressor",
+                "run_id": "run-baseline", "mae_cv_mean": 14.869,
+            },
+            {
+                "rank": 2, "stage": "optimized", "model_name": "XGBRegressor",
+                "run_id": "run-tuned", "mae_cv_mean": 16.182,
+            },
+            {
+                "rank": 3, "stage": "ensemble", "model_name": "VotingRegressor",
+                "run_id": "run-ens", "mae_cv_mean": 15.317,
+            },
+        ]
+    )
+    summary.to_csv(report_dir / "regression_summary.csv", index=False)
+    for run_id, fname in (
+        ("run-baseline", "regression_XGBRegressor_baseline.joblib"),
+        ("run-tuned", "regression_XGBRegressor_tuned.joblib"),
+        ("run-ens", "regression_VotingRegressor_ensemble.joblib"),
+    ):
+        job_dir = artifact_root / run_id / "artifacts"
+        job_dir.mkdir(parents=True)
+        (job_dir / fname).write_bytes(b"stub")
+    names = [
+        p.name
+        for p in colab_regression._top_joblib_paths(
+            report_dir / "regression_summary.csv", output_root, report_dir, top_n=3
+        )
+    ]
+    assert names[0] == "regression_XGBRegressor_baseline.joblib"
+    archive = colab_regression.write_export_zip(
+        output_root, report_dir, "teststamp",
+        summary_csv=report_dir / "regression_summary.csv",
+    )
+    with zipfile.ZipFile(archive) as zf:
+        archived = sorted(zf.namelist())
+    assert "artifacts/regression_XGBRegressor_baseline.joblib" in archived
+    assert "artifacts/regression_XGBRegressor_tuned.joblib" in archived

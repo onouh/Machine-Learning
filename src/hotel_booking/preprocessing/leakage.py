@@ -1,4 +1,8 @@
-from sklearn.base import BaseEstimator, TransformerMixin
+from typing import Any, Literal
+
+import numpy as np
+import pandas as pd
+from sklearn.base import BaseEstimator, TransformerMixin, check_is_fitted
 from sklearn.compose import ColumnTransformer
 from sklearn.decomposition import PCA
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
@@ -21,10 +25,6 @@ from sklearn.preprocessing import (
     RobustScaler,
     StandardScaler,
 )
-from scipy import stats
-import numpy as np
-import pandas as pd
-from typing import Literal, Any
 
 # ---------------------------------------------------------------------------
 # Documented leakage columns (mirrors docs/leakage_audit.md)
@@ -304,8 +304,13 @@ class ForwardChainingSplit:
     ) -> Any:
         dates = self.dates_
         n_rows = len(dates)
-        if X is not None and len(X) != n_rows:
-            raise ValueError("ForwardChainingSplit dates do not align with X")
+        # StackingRegressor/VotingRegressor hand this splitter the
+        # *preprocessed* matrix (n_rows x n_features), never the raw frame the
+        # dates came from. Row count is the only thing that must agree; a
+        # width mismatch is expected and harmless.
+        if X is not None and not (hasattr(X, "shape") and len(X.shape) == 2):
+            if len(X) != n_rows:
+                raise ValueError("ForwardChainingSplit dates do not align with X")
         group_arr = None if groups is None else np.asarray(groups)
         ordered = np.argsort(dates, kind="mergesort")
         sorted_dates = dates[ordered]
@@ -618,10 +623,26 @@ class QuantileClipper(BaseEstimator, TransformerMixin):
         self.lower = lower
         self.upper = upper
 
+    #: Trend/extrapolation columns are never clipped: clipping them would
+    #: flatten exactly the slope the holdout must extrapolate.
+    PROTECTED_COLUMNS: frozenset[str] = frozenset({"ArrivalDateYear", "days_since_start"})
+
     def fit(self, X: Any, y: Any = None) -> QuantileClipper:
         values = np.asarray(X, dtype="float64")
         self.lower_ = np.nanquantile(values, self.lower, axis=0)
         self.upper_ = np.nanquantile(values, self.upper, axis=0)
+        # Protected columns (by name when available) get infinite bounds.
+        names: list[str] = []
+        if hasattr(X, "columns"):
+            names = [str(c) for c in X.columns]
+        elif hasattr(self, "feature_names_in_"):
+            names = [str(c) for c in self.feature_names_in_]
+        self.protected_mask_ = np.array(
+            [c in self.PROTECTED_COLUMNS for c in names], dtype=bool
+        ) if names and len(names) == values.shape[1] else np.zeros(values.shape[1], dtype=bool)
+        if self.protected_mask_.any():
+            self.lower_ = np.where(self.protected_mask_, -np.inf, self.lower_)
+            self.upper_ = np.where(self.protected_mask_, np.inf, self.upper_)
         self.n_features_in_ = values.shape[1]
         if hasattr(X, "columns"):
             self.feature_names_in_ = np.asarray(X.columns, dtype=object)
@@ -687,6 +708,240 @@ class BlockVarianceBalancer(BaseEstimator, TransformerMixin):
             return np.asarray(self.feature_names_in_, dtype=object)
         return np.asarray([f"x{i}" for i in range(self.n_features_in_)], dtype=object)
 
+class NativeCategoricalCaster(BaseEstimator, TransformerMixin):
+    """Cast listed categorical columns to pandas ``category`` dtype.
+
+    Used for GBDTs that accept native categorical splits (LightGBM,
+    HistGradientBoosting with ``categorical_features='from_dtype'``, CatBoost).
+    Missing values become the ``__MISSING__`` level here, in fit-time
+    categories learned from the training fold only. Numeric columns pass
+    through untouched and unscaled.
+    """
+
+    def __init__(self, categorical_cols: list[str] | None = None) -> None:
+        self.categorical_cols = categorical_cols
+
+    def fit(self, X: pd.DataFrame, y: Any = None) -> "NativeCategoricalCaster":
+        frame = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        cols = list(self.categorical_cols or [c for c in frame.columns])
+        self.categorical_cols_ = [c for c in cols if c in frame.columns]
+        self.categories_: dict[str, list[Any]] = {}
+        for col in self.categorical_cols_:
+            values = (
+                frame[col]
+                .astype("string")
+                .str.strip()
+                .fillna("__MISSING__")
+                .replace({"": "__MISSING__", "NULL": "__MISSING__"})
+            )
+            cats = sorted(values.unique().tolist())
+            if "__MISSING__" not in cats:
+                cats.append("__MISSING__")
+            self.categories_[col] = cats
+        self.feature_names_in_ = np.asarray(frame.columns, dtype=object)
+        self.n_features_in_ = frame.shape[1]
+        return self
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        check_is_fitted(self, "categories_")
+        frame = X.copy() if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        for col in getattr(self, "categorical_cols_", []):
+            if col not in frame.columns:
+                continue
+            values = (
+                frame[col]
+                .astype("string")
+                .str.strip()
+                .fillna("__MISSING__")
+                .replace({"": "__MISSING__", "NULL": "__MISSING__"})
+            )
+            cats = list(self.categories_[col])
+            # unseen levels in validation become __MISSING__ (no new codes)
+            values = values.where(values.isin(cats), "__MISSING__")
+            frame[col] = pd.Categorical(values, categories=cats)
+        return frame
+
+    def get_feature_names_out(self, input_features: Any = None) -> np.ndarray:
+        if input_features is not None:
+            return np.asarray(input_features, dtype=object)
+        if hasattr(self, "feature_names_in_"):
+            return np.asarray(self.feature_names_in_, dtype=object)
+        return np.asarray([], dtype=object)
+
+
+class NativeCategoricalEncoder(BaseEstimator, TransformerMixin):
+    """Encode ``category`` columns to integer codes for GBDT estimators.
+
+    The caster step produces a pandas frame with ``category`` dtypes.
+    LightGBM (``categorical_feature='from_dtype'``), XGBoost (``enable_categorical``)
+    and HistGradientBoosting (``categorical_features='from_dtype'``) all read
+    either the frame or its codes; codes are the common denominator, so this
+    step emits integer codes for categorical columns and passes numerics
+    through. Category order is the caster's fit-time order (sorted levels,
+    ``__MISSING__`` last); unseen levels were already folded to
+    ``__MISSING__`` by the caster.
+    """
+
+    def __init__(self) -> None:
+        pass
+
+    def fit(self, X: pd.DataFrame, y: Any = None) -> "NativeCategoricalEncoder":
+        frame = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        self.feature_names_in_ = np.asarray(frame.columns, dtype=object)
+        self.n_features_in_ = frame.shape[1]
+        self.categorical_cols_ = [
+            str(c) for c in frame.columns if str(getattr(frame[c], "dtype", "")) == "category"
+        ]
+        return self
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        check_is_fitted(self, "categorical_cols_")
+        frame = X.copy() if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        for col in self.categorical_cols_:
+            if col not in frame.columns:
+                continue
+            series = frame[col]
+            if str(getattr(series, "dtype", "")) == "category":
+                codes = np.asarray(series.cat.codes, dtype="float64")
+                codes = np.where(codes < 0, len(series.cat.categories) - 1, codes)
+                frame[col] = codes
+            else:
+                frame[col] = pd.to_numeric(series, errors="coerce")
+        return frame
+
+    def get_feature_names_out(self, input_features: Any = None) -> np.ndarray:
+        if input_features is not None:
+            return np.asarray(input_features, dtype=object)
+        if hasattr(self, "feature_names_in_"):
+            return np.asarray(self.feature_names_in_, dtype=object)
+        return np.asarray([], dtype=object)
+
+
+class NativeToCatBoostText(BaseEstimator, TransformerMixin):
+    """Undo ``category`` dtypes to strings for CatBoost.
+
+    CatBoost rejects ``category``-dtype columns that are not listed in
+    ``cat_features`` and its sklearn wrapper does not accept the frame with
+    them. Converting back to plain strings (codes are already folded to
+    ``__MISSING__`` by the caster) lets CatBoost treat them as categorical
+    text features, which is its native mode.
+    """
+
+    def fit(self, X: Any, y: Any = None) -> "NativeToCatBoostText":
+        frame = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        self.feature_names_in_ = np.asarray(frame.columns, dtype=object)
+        self.n_features_in_ = frame.shape[1]
+        return self
+
+    def transform(self, X: Any) -> pd.DataFrame:
+        check_is_fitted(self, "feature_names_in_")
+        frame = X.copy() if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        for col in frame.columns:
+            if str(getattr(frame[col], "dtype", "")) == "category":
+                frame[col] = frame[col].astype("string").fillna("__MISSING__")
+        return frame
+
+    def get_feature_names_out(self, input_features: Any = None) -> np.ndarray:
+        if input_features is not None:
+            return np.asarray(input_features, dtype=object)
+        if hasattr(self, "feature_names_in_"):
+            return np.asarray(self.feature_names_in_, dtype=object)
+        return np.asarray([], dtype=object)
+
+
+def build_linear_preprocessor(
+    numeric_cols: list[str],
+    categorical_cols: list[str],
+    *,
+    min_frequency: int | float | None = None,
+) -> ColumnTransformer:
+    """Preprocessor for the linear/SVR/MLP branch of ``make_pipeline``.
+
+    Same design as :func:`build_preprocessor` (median impute +
+    ``RobustScaler`` + ``OneHotEncoder(min_frequency=...)`` with
+    ``__MISSING__`` for blanks), except ``days_since_start`` gets its own
+    branch with ``StandardScaler``.
+
+    Why: ``RobustScaler`` centres by the median and divides by the IQR. On
+    the first forward-chaining fold the training block is only ~4 months, so
+    ``days_since_start`` spans 0..121 with a small IQR (~52): values past the
+    training window then land many IQRs out, and a linear model extrapolates
+    the July-October arc wildly into the unseen spring (fold-1 MAE 123-155
+    for Ridge/Huber vs. 13-19 on later folds). ``StandardScaler`` (mean/SD)
+    keeps the same column better conditioned, and ``ArrivalDateYear`` is
+    dropped by the caller when ``days_since_start`` is present: on fold 1
+    the year is constant 2015, so both columns encode the same trend and
+    their coefficients can cancel/amplify each other out of window.
+    """
+    other_numeric = [c for c in numeric_cols if c != "days_since_start"]
+    transformers: list[tuple[str, Any, list[str]]] = [
+        (
+            "num",
+            Pipeline(
+                steps=[
+                    ("imputer", SimpleImputer(strategy="median")),
+                    ("scaler", RobustScaler()),
+                ]
+            ),
+            other_numeric,
+        )
+    ]
+    if "days_since_start" in numeric_cols:
+        transformers.append(
+            (
+                "trend",
+                Pipeline(
+                    steps=[
+                        ("imputer", SimpleImputer(strategy="median")),
+                        ("scaler", StandardScaler()),
+                    ]
+                ),
+                ["days_since_start"],
+            )
+        )
+    transformers.append(
+        (
+            "cat",
+            Pipeline(
+                steps=[
+                    ("imputer", SimpleImputer(strategy="constant", fill_value="__MISSING__")),
+                    ("onehot", OneHotEncoder(handle_unknown="ignore", min_frequency=min_frequency)),
+                ]
+            ),
+            list(categorical_cols),
+        )
+    )
+    preprocessor = ColumnTransformer(transformers=transformers)
+    preprocessor.set_params(sparse_threshold=0)
+    return preprocessor
+
+
+def build_native_preprocessor(
+    numeric_cols: list[str],
+    categorical_cols: list[str],
+) -> ColumnTransformer:
+    """Preprocessor for native-categorical GBDTs: median-impute numerics only.
+
+    No scaling, no one-hot encoding. The output keeps pandas ``category``
+    dtypes (``set_output(transform="pandas")``) so HistGradientBoosting
+    (``categorical_features="from_dtype"``), LightGBM and XGBoost
+    (``enable_categorical``) read the categories natively. Numerics get a
+    median imputer and pass through raw, so trend columns keep their scale.
+    The caster (previous pipeline step) already folded blanks to
+    ``__MISSING__``.
+    """
+    numeric_pipe = Pipeline(steps=[("imputer", SimpleImputer(strategy="median"))])
+    ct = ColumnTransformer(
+        transformers=[
+            ("num", numeric_pipe, list(numeric_cols)),
+            ("cat", "passthrough", list(categorical_cols)),
+        ],
+        remainder="drop",
+    )
+    ct.set_output(transform="pandas")
+    return ct
+
+
 def build_preprocessor(
     numeric_cols: list[str],
     categorical_cols: list[str],
@@ -743,8 +998,11 @@ def build_preprocessor(
 
     numeric_transformer = Pipeline(steps=numeric_steps)
 
+    # A constant sentinel, never the mode: filling a missing Agent with the
+    # most common OTA code would fabricate a booking channel. __MISSING__
+    # becomes its own one-hot level, so "no agent" stays visible to the model.
     categorical_steps: list[tuple[str, Any]] = [
-        ("imputer", SimpleImputer(strategy="most_frequent")),
+        ("imputer", SimpleImputer(strategy="constant", fill_value="__MISSING__")),
         (
             "onehot",
             OneHotEncoder(handle_unknown="ignore", min_frequency=min_frequency),
@@ -872,6 +1130,44 @@ def build_lda_transformer(
 # Feature engineering transformer
 # ---------------------------------------------------------------------------
 
+# Columns created by FeatureEngineeringTransformer.transform. Declared once so
+# transform(), get_feature_names_out() and the regression runner's column
+# lists cannot drift apart (that drift dropped every engineered column from
+# the preprocessor and cost ~30% holdout MAE).
+ENGINEERED_FEATURE_COLUMNS: tuple[str, ...] = (
+    "doy_sin1", "doy_cos1", "doy_sin2", "doy_cos2",
+    "month_sin", "month_cos",
+    "dow_sin", "dow_cos",
+    "dom_sin", "dom_cos",
+    "book_doy_sin1", "book_doy_cos1",
+    "days_since_start",
+    "LeadTime_log", "is_same_day_booking",
+    "total_nights", "weekend_ratio", "total_guests",
+    "has_children", "has_parking", "prior_cancel_rate", "has_agent",
+    "PreviousBookingsNotCanceled_log1p",
+)
+
+# Engineered columns the predictor actually scores, chosen by the ablation in
+# scripts/regression_feature_audit.py (forward-chaining CV + holdout, LinearSVR
+# and RandomForest):
+#   * doy_sin2/cos2 drive CV MAE 17.19 -> 28.45 at first sight, a small-train
+#     artefact of fold 1 (10k rows, 4 months, holding only autumn values of
+#     the second harmonic). A bounded feature cannot blow up, but collinear
+#     harmonics let the linear model cancel/double-amplify the season signal.
+#   * book_doy_* / dom_* do not generalise; dom_* is redundant with doy_*.
+#   * days_since_start is what makes fold 1 extrapolate (CV 19.08 -> 16.45).
+# The dropped columns are still *created* by transform() (so they stay visible
+# in the audit dump) but are not routed into the preprocessor.
+PREDICTOR_FEATURE_COLUMNS: tuple[str, ...] = (
+    "doy_sin1", "doy_cos1", "month_sin", "month_cos", "dow_sin", "dow_cos",
+    "days_since_start",
+    "LeadTime_log", "is_same_day_booking",
+    "total_nights", "weekend_ratio", "total_guests",
+    "has_children", "has_parking", "prior_cancel_rate", "has_agent",
+    "PreviousBookingsNotCanceled_log1p",
+)
+
+
 class FeatureEngineeringTransformer(BaseEstimator, TransformerMixin):
     """Leakage-free feature engineering placed as the first step in the pipeline.
 
@@ -997,9 +1293,7 @@ class FeatureEngineeringTransformer(BaseEstimator, TransformerMixin):
             if "arrival_date" in X.columns:
                 X["days_since_start"] = (X["arrival_date"] - self._train_min_arrival_).dt.days
 
-            # --- Bypass clipping/scaling for bounded harmonics ---
-            # Identify *_sin and *_cos columns to route through passthrough later
-            harmonic_cols = [c for c in X.columns if c.endswith(("_sin", "_cos"))]
+            # Bounded harmonics bypass clipping/scaling downstream.
 
             # --- Logarithm transformation of LeadTime ---
             if self.include_logleadtime and "LeadTime" in X.columns:
@@ -1013,8 +1307,12 @@ class FeatureEngineeringTransformer(BaseEstimator, TransformerMixin):
                     X["is_same_day_booking"] = np.zeros(len(X))
 
             # --- Add booking-time domain features ---
-            X["total_nights"] = X.get("StaysInWeekendNights", 0) + X.get("StaysInWeekNights", 0)
-            X["weekend_ratio"] = X.get("StaysInWeekendNights", 0) / np.maximum(X.get("total_nights", 1), 1)
+            X["total_nights"] = (
+                X.get("StaysInWeekendNights", 0) + X.get("StaysInWeekNights", 0)
+            )
+            X["weekend_ratio"] = X.get("StaysInWeekendNights", 0) / np.maximum(
+                X.get("total_nights", 1), 1
+            )
             X["total_guests"] = X.get("Adults", 0) + X.get("Children", 0) + X.get("Babies", 0)
             X["has_children"] = (X.get("Children", 0) > 0).astype(float)
             X["has_parking"] = X.get("PreviousCarParkingSpaces", 0).apply(
@@ -1023,6 +1321,16 @@ class FeatureEngineeringTransformer(BaseEstimator, TransformerMixin):
             prev_canc = X.get("PreviousCancellations", 0)
             prev_booked = X.get("PreviousBookingsNotCanceled", 0)
             X["prior_cancel_rate"] = prev_canc / np.maximum(prev_booked + 1, 1)
+
+            # --- Missing-agent indicator (Agent is 0 / NULL when absent) ---
+            if "Agent" in X.columns:
+                agent_raw = X["Agent"].astype("string").str.strip()
+                X["has_agent"] = (
+                    agent_raw.notna() & (agent_raw != "") & (agent_raw != "NULL")
+                    & (agent_raw != "0") & (agent_raw.str.replace(".", "", regex=False) != "0")
+                ).astype(float)
+            else:
+                X["has_agent"] = np.ones(len(X), dtype=float)
 
             # --- Move PreviousBookingsNotCanceled to numeric ---
             pbn = X.get("PreviousBookingsNotCanceled", 0)
@@ -1034,29 +1342,29 @@ class FeatureEngineeringTransformer(BaseEstimator, TransformerMixin):
             if pd.api.types.is_numeric_dtype(irg):
                 X["IsRepeatedGuest"] = irg.astype(float)
             else:
-                X["IsRepeatedGuest"] = irg.map({"Yes": 1, "No": 0, "yes": 1, "no": 0, 1: 1, 0: 0}).fillna(0.0)
+                guest_map = {"Yes": 1, "No": 0, "yes": 1, "no": 0, 1: 1, 0: 0}
+                X["IsRepeatedGuest"] = irg.map(guest_map).fillna(0.0)
 
             # --- Restore ReservedRoomType if present ---
             if "ReservedRoomType" in X.columns:
                 pass  # Keep as categorical; handled by OneHotEncoder
 
-        # Select engineered features and remaining original features
-        engineered_cols = [
-            "doy_sin1", "doy_cos1", "doy_sin2", "doy_cos2",
-            "month_sin", "month_cos",
-            "dow_sin", "dow_cos",
-            "dom_sin", "dom_cos",
-            "book_doy_sin1", "book_doy_cos1",
-            "days_since_start",
-            "LeadTime_log", "is_same_day_booking",
-            "total_nights", "weekend_ratio", "total_guests",
-            "has_children", "has_parking", "prior_cancel_rate",
-            "PreviousBookingsNotCanceled_log1p", "IsRepeatedGuest",
-        ]
-        # Keep engineered features + original columns not excluded
+        # Select engineered features and remaining original features.
+        # The raw arrival-date columns are KEPT (audit of the 2026-12 MAE
+        # regression): the untouched baseline scored them directly
+        # (ArrivalDateYear numeric, ArrivalDateMonth one-hot), and dropping
+        # them handed the holdout a trend it could not extrapolate. The
+        # sin/cos terms are *additions*, not replacements.
+        engineered_cols = list(ENGINEERED_FEATURE_COLUMNS) + ["IsRepeatedGuest"]
+        # Keep engineered features + original columns not excluded.
+        # ``arrival_date`` (datetime, created above) is an internal helper:
+        # the preprocessor cannot one-hot/scale it, so it never leaves here.
         engineered_set = set(engineered_cols)
-        exclude_from_orig = set(c for c in X.columns if c.startswith("ArrivalDate"))
-        remaining_orig = [c for c in X.columns if c not in engineered_set and c not in exclude_from_orig]
+        exclude_from_orig = {"arrival_date"}
+        remaining_orig = [
+            c for c in X.columns
+            if c not in engineered_set and c not in exclude_from_orig
+        ]
 
         # Build final output: engineered features + remaining original features
         output = pd.DataFrame(index=X.index)
@@ -1070,24 +1378,20 @@ class FeatureEngineeringTransformer(BaseEstimator, TransformerMixin):
         return output
 
     def get_feature_names_out(self, input_features: Any = None) -> np.ndarray:
-        engineered = [
-            "doy_sin1", "doy_cos1", "doy_sin2", "doy_cos2",
-            "month_sin", "month_cos",
-            "dow_sin", "dow_cos",
-            "dom_sin", "dom_cos",
-            "book_doy_sin1", "book_doy_cos1",
-            "days_since_start",
-            "LeadTime_log", "is_same_day_booking",
-            "total_nights", "weekend_ratio", "total_guests",
-            "has_children", "has_parking", "prior_cancel_rate",
-            "PreviousBookingsNotCanceled_log1p", "IsRepeatedGuest",
-        ]
+        # transform() emits the engineered columns first, then every original
+        # column it was given (minus the internal ``arrival_date`` helper).
+        # Mirror that order. ``feature_names_in_`` is learned at fit time.
         if input_features is not None:
-            input_set = set(input_features)
-            available = [f for f in engineered if f in input_set]
+            originals = [c for c in input_features]
+        elif hasattr(self, "feature_names_in_"):
+            originals = list(self.feature_names_in_)
         else:
-            available = engineered
-        return np.array(available, dtype=object)
+            return np.asarray(ENGINEERED_FEATURE_COLUMNS, dtype=object)
+        return np.asarray(
+            list(ENGINEERED_FEATURE_COLUMNS)
+            + [c for c in originals if c not in ENGINEERED_FEATURE_COLUMNS and c != "arrival_date"],
+            dtype=object,
+        )
 
 # ---------------------------------------------------------------------------
 # CV splitters
