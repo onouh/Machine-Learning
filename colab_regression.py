@@ -138,14 +138,46 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _checkpoint_done(output_root: Path, stage_key: str) -> bool:
-    return (output_root / f".checkpoint_{stage_key}.done").is_file()
+STAGE_ORDER = ("baseline", "optimize", "ensemble")
+#: Stage name -> checkpoint filename segment. The checkpoint is written only
+#: after that stage actually ran and succeeded in this invocation.
+STAGE_CHECKPOINT = {
+    "baseline": "baseline",
+    "optimize": "optimized",
+    "ensemble": "ensemble",
+}
 
 
-def _mark_checkpoint(output_root: Path, stage_key: str) -> None:
-    (output_root / f".checkpoint_{stage_key}.done").write_text(
+def _checkpoint_done(output_root: Path, stage_name: str) -> bool:
+    key = STAGE_CHECKPOINT.get(stage_name, stage_name)
+    return (output_root / f".checkpoint_{key}.done").is_file()
+
+
+def _mark_checkpoint(output_root: Path, stage_name: str) -> None:
+    key = STAGE_CHECKPOINT.get(stage_name, stage_name)
+    (output_root / f".checkpoint_{key}.done").write_text(
         datetime.now(timezone.utc).isoformat() + "\n", encoding="utf-8"
     )
+
+
+def planned_stages(stage: str, output_root: Path, resume: bool) -> list[str]:
+    """Return the stage invocations still to run, in execution order.
+
+    ``all`` expands to baseline -> optimize -> ensemble. With ``--resume`` a
+    stage whose checkpoint exists is skipped, so a Colab reconnect continues
+    from the first unfinished stage instead of re-running (and re-logging)
+    the work already on Drive. A checkpoint is only written after the stage
+    succeeded (see :func:`main`), so a crash mid-stage resumes it.
+    """
+    if stage == "all":
+        requested = list(STAGE_ORDER)
+    elif stage in STAGE_ORDER:
+        requested = [stage]
+    else:
+        requested = list(STAGE_ORDER)
+    if not resume:
+        return requested
+    return [name for name in requested if not _checkpoint_done(output_root, name)]
 
 
 def probe_environment() -> dict[str, object]:
@@ -412,35 +444,91 @@ def main(argv: list[str] | None = None) -> int:
         encoding="utf-8",
     )
 
-    # Stage checkpointing (--resume): with --resume, stages already logged
-    # in this output root's MLflow store are kept and reported, not wiped;
-    # re-running the remaining stages appends to the same store. Checkpoint
-    # markers record completed stages in this invocation's terms.
-    if args.resume and _checkpoint_done(output_root, "baseline"):
-        print("[resume] baseline stage already completed in this output root; "
-              "keeping its MLflow runs and re-running downstream stages only "
-              "is not split across invocations — running the full pipeline "
-              "against the preserved store (no data is deleted).")
+    # Stage checkpointing (--resume): a stage that already succeeded in this
+    # output root is skipped, and its promoted metrics/params/pipelines are
+    # read back from the preserved mlflow.db / mlartifacts store so the next
+    # stage continues. Checkpoints are written only after a stage succeeds.
+    try:
+        from hotel_booking.regression.runner import cuda_available
+
+        gpu_boosters = bool(cuda_available())
+    except Exception:
+        gpu_boosters = False
+    print(f"[env] gradient boosters device={'cuda' if gpu_boosters else 'cpu'}")
+
+    stages_to_run = planned_stages(args.stage, output_root, args.resume)
+    if args.resume:
+        done = [name for name in STAGE_ORDER if _checkpoint_done(output_root, name)]
+        print(f"[resume] completed stages on disk: {done or '(none)'}")
+    if not stages_to_run:
+        print("[resume] every requested stage is already complete; refreshing reports.")
+        from hotel_booking.reporting.leaderboard import (
+            generate_leaderboard,
+            write_summary_csv,
+        )
+
+        promoted, _csv_path, _md_path = generate_leaderboard(
+            task="regression",
+            primary_metric="mae",
+            higher_is_better=False,
+            raw_output_dir=str(output_dir),
+            report_dir=str(report_dir),
+        )
+        write_summary_csv("regression", promoted, str(report_dir))
+    else:
+        print(f"[plan] stages to run: {stages_to_run}")
+
     # The sensitivity arm re-traverses the data; skip it for the Colab smoke run.
-    result = run_regression_pipeline(
-        data_path=str(data_path),
-        mlflow_uri=mlflow_uri,
-        artifact_root=str(artifact_root),
-        output_dir=str(output_dir),
-        report_dir=str(report_dir),
-        n_trials=args.n_trials,
-        timeout_sec=args.timeout,
-        seed=args.seed,
-        run_ensemble=not args.no_ensemble,
-        run_sensitivity=not args.no_sensitivity,
-        stage=args.stage,
-        quick=args.quick,
-        tune_top_k=(args.tune_top_k if args.tune_top_k and args.tune_top_k > 0 else None),
-    )
-    for _done_stage in ("baseline", "optimized", "ensemble"):
-        _mark_checkpoint(output_root, _done_stage)
+    result: dict[str, object] = {"baseline": {}, "optimized": {}, "ensemble": {}}
+    for stage_name in stages_to_run:
+        stage_result = run_regression_pipeline(
+            data_path=str(data_path),
+            mlflow_uri=mlflow_uri,
+            artifact_root=str(artifact_root),
+            output_dir=str(output_dir),
+            report_dir=str(report_dir),
+            n_trials=args.n_trials,
+            timeout_sec=args.timeout,
+            seed=args.seed,
+            run_ensemble=not args.no_ensemble,
+            run_sensitivity=not args.no_sensitivity,
+            stage=stage_name,
+            quick=args.quick,
+            tune_top_k=(args.tune_top_k if args.tune_top_k and args.tune_top_k > 0 else None),
+        )
+        # Only a stage that returned results gets a checkpoint.
+        ran = False
+        for key in ("baseline", "optimized", "ensemble"):
+            if stage_result.get(key):
+                merged = dict(result.get(key) or {})
+                merged.update(stage_result[key])
+                result[key] = merged
+                ran = True
+        if stage_result.get("paths"):
+            result["paths"] = stage_result["paths"]
+        if ran or stage_name == "baseline":
+            _mark_checkpoint(output_root, stage_name)
+        else:
+            print(f"[resume] stage {stage_name} produced no runs; no checkpoint written")
 
     baseline = result.get("baseline") or {}
+    if not baseline:
+        # Resumed run: report the baseline rows already on disk instead of
+        # claiming "0 models".
+        summary = report_dir / "regression_summary.csv"
+        if summary.is_file():
+            try:
+                frame = pd.read_csv(summary)
+                rows = frame[frame["stage"] == "baseline"]
+                baseline = {
+                    str(row["model_name"]): {
+                        "cv_metrics": {"mae_cv_mean": row.get("mae_cv_mean")},
+                        "test_metrics": {"mae": row.get("holdout_value")},
+                    }
+                    for _, row in rows.iterrows()
+                }
+            except Exception:
+                baseline = {}
     # Baseline-only invocations legitimately have no tuning/ensemble rows.
     passed, failed, total = accounting(baseline)
     print("=" * 70)
@@ -471,6 +559,10 @@ def main(argv: list[str] | None = None) -> int:
     if total and passed == 0:
         print("ERROR: every baseline model failed.", file=sys.stderr)
         return 1
+    if total == 0:
+        # A fully resumed invocation has no baseline runs in this process; the
+        # report refresh above already rewrote the tracked tables.
+        print("[resume] no new baseline runs; reports refreshed from the store.")
     if passed + failed != total:
         return 1
     if shutil.which("git") and args.repo_url:

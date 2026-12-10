@@ -45,6 +45,7 @@ import numpy as np
 import pandas as pd
 from pandas.api.types import is_numeric_dtype
 from sklearn.base import BaseEstimator, RegressorMixin, clone
+from sklearn.compose import TransformedTargetRegressor
 from sklearn.ensemble import (
     ExtraTreesRegressor,
     HistGradientBoostingRegressor,
@@ -55,6 +56,7 @@ from sklearn.linear_model import ElasticNet, HuberRegressor, Lasso, Ridge
 from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_error
 from sklearn.neural_network import MLPRegressor
 from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder
 from sklearn.svm import LinearSVR
 
 from hotel_booking.experiment.config import (
@@ -69,6 +71,7 @@ from hotel_booking.experiment.tracker import (
     loggable_metrics,
 )
 from hotel_booking.preprocessing.leakage import (
+    ENGINEERED_CATEGORICAL_COLUMNS,
     PREDICTOR_FEATURE_COLUMNS,
     FeatureEngineeringTransformer,
     NativeCategoricalCaster,
@@ -240,6 +243,9 @@ def available_model_factories() -> dict[str, Callable[..., Any]]:
             "n_jobs": -1,
             "tree_method": "hist",
             "objective": "reg:absoluteerror",
+            # Read pandas ``category`` columns natively instead of one-hot.
+            # Correct with tree_method="hist" on CPU and CUDA.
+            "enable_categorical": True,
         }
         if cuda_available():
             # Colab GPU runtime: hist + cuda; CPU fallback is the default path.
@@ -255,6 +261,9 @@ def available_model_factories() -> dict[str, Callable[..., Any]]:
             n_jobs=-1,
             verbose=-1,
             objective="regression_l1",
+            # LightGBM ignores ``subsample`` unless bagging_freq > 0.
+            subsample=0.8,
+            subsample_freq=1,
         )
     # Optional boosted-tree family: registered only when catboost is installed.
     if _import_optional("catboost") is not None:
@@ -272,19 +281,148 @@ def available_model_factories() -> dict[str, Callable[..., Any]]:
     return factories
 
 
-class TrendResidualRegressor(RegressorMixin, BaseEstimator):
-    """Linear trend + sinusoidal harmonics, then an L1 GBDT on the residuals.
+#: Column names the detrending design reads by name (never by position).
+TREND_TIME_FEATURES: tuple[str, ...] = ("days_since_start",)
+TREND_HARMONIC_FEATURES: tuple[str, ...] = (
+    "doy_sin1", "doy_cos1", "doy_sin2", "doy_cos2",
+)
+TREND_GROUP_FEATURES: tuple[str, ...] = ("ReservedRoomType", "MarketSegment")
 
-    Tree boosters cannot extrapolate a trend past the last training date, so
-    the Summer-2017 holdout is scored by a model that has never seen a trend
-    slope. This regressor splits the job: a ridge on ``days_since_start`` plus
-    annual/semi-annual harmonics (fit by least squares) carries the extrapolation,
-    and a ``HistGradientBoostingRegressor(loss="absolute_error")`` fits what is
-    left. Both halves are fit only on the data handed to ``fit``.
 
-    Input is the *preprocessed* matrix (the pipeline's preprocessor runs first),
-    so ``days_since_start`` arrives RobustScaler-scaled; the trend terms are
-    built from the scaled column, which is monotone in the true day count.
+class DetrendedGBDTRegressor(RegressorMixin, BaseEstimator):
+    """Hubert/L1 linear trend, then an L1 GBDT on the residual (fold-fit).
+
+    Tree boosters cannot extrapolate a trend past the last training date, so a
+    chronological holdout scores them on a region they have never seen. This
+    wrapper splits the job inside every fold:
+
+    1. Build a design from **named** columns: ``days_since_start`` (the
+       monotone time index), the true calendar harmonics (``doy_sin1/cos1``
+       and, when present, ``doy_sin2/cos2``), and one-hot ``ReservedRoomType``
+       / ``MarketSegment`` price-group indicators.
+    2. Fit a Huber (L1-ish) ``HuberRegressor`` on that design. It carries the
+       slope and seasonality that must extrapolate.
+    3. Fit the native-categorical L1 GBDT (XGBoost, LightGBM, CatBoost or
+       HistGradientBoosting) on the residuals only.
+
+    Predictions sum both halves. Every encoder and coefficient is fit on the
+    rows handed to ``fit``, so the wrapper is leakage-free under CV. It accepts
+    a pandas frame (columns looked up by name) and falls back to the first
+    numeric column as a time index for a bare array.
+    """
+
+    # Class-level defaults so subclasses can override only what they need.
+    trend_alpha: float = 1.0
+    trend_epsilon: float = 1.35
+    trend_features: tuple[str, ...] = TREND_TIME_FEATURES
+    harmonic_features: tuple[str, ...] = TREND_HARMONIC_FEATURES
+    group_features: tuple[str, ...] = TREND_GROUP_FEATURES
+
+    def __init__(
+        self,
+        model: Any = None,
+        trend_alpha: float = 1.0,
+        trend_epsilon: float = 1.35,
+        trend_features: tuple[str, ...] = TREND_TIME_FEATURES,
+        harmonic_features: tuple[str, ...] = TREND_HARMONIC_FEATURES,
+        group_features: tuple[str, ...] = TREND_GROUP_FEATURES,
+    ) -> None:
+        self.model = model
+        self.trend_alpha = trend_alpha
+        self.trend_epsilon = trend_epsilon
+        self.trend_features = trend_features
+        self.harmonic_features = harmonic_features
+        self.group_features = group_features
+
+    # ------------------------------------------------------------- helpers
+    def _make_model(self) -> Any:
+        """Return a fresh native-categorical L1 GBDT for the residual fit."""
+        if self.model is not None:
+            return clone(self.model)
+        return HistGradientBoostingRegressor(
+            loss="absolute_error",
+            categorical_features="from_dtype",
+            random_state=SEED,
+        )
+
+    @staticmethod
+    def _as_frame(X: Any) -> pd.DataFrame:
+        if isinstance(X, pd.DataFrame):
+            return X
+        values = np.asarray(X, dtype="float64")
+        if values.ndim == 1:
+            values = values.reshape(-1, 1)
+        return pd.DataFrame(values)
+
+    def _numeric_column(self, frame: pd.DataFrame, name: str) -> pd.Series | None:
+        if name not in frame.columns:
+            return None
+        return pd.to_numeric(frame[name], errors="coerce").astype("float64")
+
+    def _design(self, frame: pd.DataFrame, fitting: bool = False) -> np.ndarray:
+        columns: list[np.ndarray] = [np.ones(len(frame), dtype="float64")]
+        used_time = False
+        for name in self.trend_features:
+            series = self._numeric_column(frame, name)
+            if series is not None:
+                columns.append(series.fillna(0.0).to_numpy())
+                used_time = True
+        for name in self.harmonic_features:
+            series = self._numeric_column(frame, name)
+            if series is not None:
+                columns.append(series.fillna(0.0).to_numpy())
+        if not used_time:
+            # Bare-array fallback: the first column is the time index.
+            columns.append(frame.iloc[:, 0].to_numpy(dtype="float64"))
+        design = np.column_stack(columns)
+        groups = [name for name in self.group_features if name in frame.columns]
+        if groups:
+            group_frame = (
+                frame[groups].astype("string").fillna("__MISSING__")
+            )
+            if fitting:
+                self.group_encoder_ = OneHotEncoder(
+                    handle_unknown="ignore", sparse_output=False
+                )
+                encoded = self.group_encoder_.fit_transform(group_frame)
+            elif getattr(self, "group_encoder_", None) is not None:
+                encoded = self.group_encoder_.transform(group_frame)
+            else:
+                encoded = np.empty((len(frame), 0))
+            design = np.column_stack([design, np.asarray(encoded, dtype="float64")])
+        return design
+
+    def fit(self, X: Any, y: Any) -> "DetrendedGBDTRegressor":
+        frame = self._as_frame(X)
+        target = np.asarray(y, dtype="float64")
+        design = self._design(frame, fitting=True)
+        self.trend_ = HuberRegressor(
+            epsilon=float(self.trend_epsilon),
+            alpha=float(self.trend_alpha),
+            max_iter=500,
+        )
+        self.trend_.fit(design, target)
+        residual = target - self.trend_.predict(design)
+        self.residual_ = self._make_model()
+        self.residual_.fit(frame, residual)
+        self.n_features_in_ = frame.shape[1]
+        self.feature_names_in_ = np.asarray(frame.columns, dtype=object)
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        frame = self._as_frame(X)
+        trend = self.trend_.predict(self._design(frame))
+        residual = np.asarray(self.residual_.predict(frame), dtype="float64")
+        return trend + residual
+
+
+class TrendResidualRegressor(DetrendedGBDTRegressor):
+    """Backward-compatible name: HistGradientBoosting residual model.
+
+    Previously this class sliced ``values[:, 0]`` and applied harmonics to a
+    scaled column, so the trend term was fitted on ``LeadTime`` instead of the
+    time index. It now delegates the whole trend/residual split to
+    :class:`DetrendedGBDTRegressor`, which looks the columns up by name.
     """
 
     def __init__(
@@ -296,42 +434,22 @@ class TrendResidualRegressor(RegressorMixin, BaseEstimator):
         random_state: int = SEED,
     ) -> None:
         self.alpha = alpha
+        # DetrendedGBDTRegressor reads ``trend_alpha``; keep both in step.
+        self.trend_alpha = alpha
         self.n_estimators = n_estimators
         self.learning_rate = learning_rate
         self.max_leaf_nodes = max_leaf_nodes
         self.random_state = random_state
 
-    @staticmethod
-    def _design(X: Any) -> np.ndarray:
-        values = np.asarray(X, dtype="float64")
-        if values.ndim == 1:
-            values = values.reshape(-1, 1)
-        t = values[:, 0] if values.shape[1] else np.zeros(len(values))
-        cols = [np.ones(len(values)), t]
-        for k in (1, 2):
-            cols += [np.sin(2 * np.pi * k * t), np.cos(2 * np.pi * k * t)]
-        return np.column_stack(cols)
-
-    def fit(self, X: Any, y: Any) -> "TrendResidualRegressor":
-        y_values = np.asarray(y, dtype="float64")
-        design = self._design(X)
-        self.trend_ = Ridge(alpha=float(self.alpha), fit_intercept=False)
-        self.trend_.fit(design, y_values)
-        residual = y_values - self.trend_.predict(design)
-        self.residual_ = HistGradientBoostingRegressor(
+    def _make_model(self) -> Any:
+        return HistGradientBoostingRegressor(
             loss="absolute_error",
             max_iter=int(self.n_estimators),
             learning_rate=float(self.learning_rate),
             max_leaf_nodes=int(self.max_leaf_nodes),
             random_state=int(self.random_state),
+            categorical_features="from_dtype",
         )
-        self.residual_.fit(np.asarray(X, dtype="float64"), residual)
-        self.n_features_in_ = np.asarray(X).shape[1] if np.asarray(X).ndim > 1 else 1
-        return self
-
-    def predict(self, X: Any) -> np.ndarray:
-        values = np.asarray(X, dtype="float64")
-        return self.trend_.predict(self._design(values)) + self.residual_.predict(values)
 
 
 # Hyperparameter search spaces for the diverse top families.
@@ -359,35 +477,49 @@ TUNING_SPACES: dict[str, Callable[[Any], dict[str, Any]]] = {
         "epsilon": t.suggest_float("epsilon", 1.05, 2.0),
     },
     "HistGradientBoostingRegressor": lambda t: {
-        "max_iter": t.suggest_int("max_iter", 100, 400, step=50),
+        "max_iter": t.suggest_int("max_iter", 300, 1500, step=100),
         "learning_rate": t.suggest_float("learning_rate", 0.02, 0.3, log=True),
         "max_leaf_nodes": t.suggest_int("max_leaf_nodes", 15, 63),
         "min_samples_leaf": t.suggest_int("min_samples_leaf", 10, 50),
         "l2_regularization": t.suggest_float("l2_regularization", 1e-8, 1.0, log=True),
     },
     "XGBRegressor": lambda t: {
-        "n_estimators": t.suggest_int("n_estimators", 100, 400, step=50),
+        "n_estimators": t.suggest_int("n_estimators", 300, 2000, step=100),
         "max_depth": t.suggest_int("max_depth", 3, 10),
         "learning_rate": t.suggest_float("learning_rate", 0.02, 0.3, log=True),
         "subsample": t.suggest_float("subsample", 0.6, 1.0),
         "colsample_bytree": t.suggest_float("colsample_bytree", 0.6, 1.0),
         "min_child_weight": t.suggest_int("min_child_weight", 1, 20),
+        # Missing regularisers from the v2 spec.
+        "reg_alpha": t.suggest_float("reg_alpha", 1e-8, 10.0, log=True),
+        "reg_lambda": t.suggest_float("reg_lambda", 1e-3, 20.0, log=True),
+        "max_cat_to_onehot": t.suggest_int("max_cat_to_onehot", 2, 64),
+        "max_cat_threshold": t.suggest_int("max_cat_threshold", 16, 64),
         # L1 loss matches the MAE selection metric.
         "objective": "reg:absoluteerror",
     },
     "LGBMRegressor": lambda t: {
-        "n_estimators": t.suggest_int("n_estimators", 100, 400, step=50),
+        "n_estimators": t.suggest_int("n_estimators", 300, 2500, step=100),
         "num_leaves": t.suggest_int("num_leaves", 15, 127),
         "learning_rate": t.suggest_float("learning_rate", 0.02, 0.3, log=True),
         "subsample": t.suggest_float("subsample", 0.6, 1.0),
+        # Without a positive bagging frequency LightGBM ignores ``subsample``.
+        "subsample_freq": 1,
         "colsample_bytree": t.suggest_float("colsample_bytree", 0.6, 1.0),
+        "colsample_bynode": t.suggest_float("colsample_bynode", 0.4, 1.0),
+        "min_child_samples": t.suggest_int("min_child_samples", 5, 60),
+        "reg_alpha": t.suggest_float("reg_alpha", 1e-8, 10.0, log=True),
         "reg_lambda": t.suggest_float("reg_lambda", 1e-8, 10.0, log=True),
         # L1 loss matches the MAE selection metric.
         "objective": "regression_l1",
     },
+    "DetrendedGBDTRegressor": lambda t: {
+        "trend_alpha": t.suggest_float("trend_alpha", 1e-2, 100.0, log=True),
+        "trend_epsilon": t.suggest_float("trend_epsilon", 1.05, 2.0),
+    },
     "TrendResidualRegressor": lambda t: {
         "alpha": t.suggest_float("alpha", 1e-2, 100.0, log=True),
-        "n_estimators": t.suggest_int("n_estimators", 100, 400, step=50),
+        "n_estimators": t.suggest_int("n_estimators", 300, 1500, step=100),
         "learning_rate": t.suggest_float("learning_rate", 0.02, 0.3, log=True),
         "max_leaf_nodes": t.suggest_int("max_leaf_nodes", 15, 63),
     },
@@ -395,7 +527,10 @@ TUNING_SPACES: dict[str, Callable[[Any], dict[str, Any]]] = {
     "CatBoostRegressor": lambda t: {
         "depth": t.suggest_int("depth", 4, 10),
         "learning_rate": t.suggest_float("learning_rate", 0.02, 0.3, log=True),
-        "iterations": t.suggest_int("iterations", 100, 500, step=50),
+        "iterations": t.suggest_int("iterations", 300, 2500, step=100),
+        "l2_leaf_reg": t.suggest_float("l2_leaf_reg", 1e-3, 30.0, log=True),
+        "random_strength": t.suggest_float("random_strength", 0.0, 5.0),
+        "min_data_in_leaf": t.suggest_int("min_data_in_leaf", 1, 50),
     },
     "PCA": lambda t: {"n_components": t.suggest_float("n_components", 0.50, 0.99, step=0.05)},
     # SelectKBest k selection
@@ -639,7 +774,10 @@ def model_family_kind(model: Any, model_name: str = "") -> str:
     """
     name = (model_name or type(model).__name__).lower()
     cls = type(model).__name__.lower()
-    if any(k in name or k in cls for k in ("lgbm", "lightgbm", "histgradient", "catboost")):
+    if any(
+        k in name or k in cls
+        for k in ("lgbm", "lightgbm", "histgradient", "catboost", "trend", "detrend")
+    ):
         return "native_cat"
     if "xgb" in name or "xgb" in cls:
         return "native_cat"
@@ -709,6 +847,115 @@ class _CatBoostCategoricalFit(BaseEstimator):
         return self
 
 
+class TailEarlyStoppingRegressor(RegressorMixin, BaseEstimator):
+    """Fit a GBDT with early stopping on a chronological tail slice.
+
+    ``cross_validate_pipeline`` sorts each training fold by arrival date, so
+    the last ``eval_fraction`` of the rows is a chronological, in-fold tail.
+    The wrapper holds that tail out for the booster's ``eval_set`` and then
+    keeps the best iteration. Duplicate-group separation is inherited from the
+    fold itself; the tail never contains holdout rows.
+
+    Unsupported libs and any library refusal fall back to a plain ``fit`` on
+    all rows, so a run cannot fail because early stopping was unavailable.
+    """
+
+    #: Families that accept an external eval set through this wrapper.
+    EVAL_SET_FAMILIES = ("xgb", "lgbm", "lightgbm")
+
+    def __init__(
+        self,
+        model: Any = None,
+        eval_fraction: float = 0.12,
+        early_stopping_rounds: int = 50,
+        min_rows: int = 400,
+    ) -> None:
+        self.model = model
+        self.eval_fraction = eval_fraction
+        self.early_stopping_rounds = early_stopping_rounds
+        self.min_rows = min_rows
+
+    def fit(self, X: Any, y: Any) -> "TailEarlyStoppingRegressor":
+        base = clone(self.model)
+        total = len(X)
+        n_eval = int(total * float(self.eval_fraction))
+        can_split = (
+            n_eval >= 50 and (total - n_eval) >= int(self.min_rows)
+        )
+        if not can_split:
+            base.fit(X, y)
+            self.model_ = base
+            self._set_feature_metadata(X)
+            return self
+        split = total - n_eval
+        if isinstance(X, pd.DataFrame):
+            X_fit, y_fit = X.iloc[:split], np.asarray(y)[:split]
+            X_eval, y_eval = X.iloc[split:], np.asarray(y)[split:]
+        else:
+            matrix = np.asarray(X)
+            X_fit, y_fit = matrix[:split], np.asarray(y)[:split]
+            X_eval, y_eval = matrix[split:], np.asarray(y)[split:]
+        name = type(base).__name__.lower()
+        fitted = None
+        try:
+            if "xgb" in name:
+                base.set_params(early_stopping_rounds=int(self.early_stopping_rounds))
+                base.fit(X_fit, y_fit, eval_set=[(X_eval, y_eval)], verbose=False)
+                fitted = base
+            elif "lgbm" in name or "lightgbm" in name:
+                import lightgbm as lgb
+
+                base.fit(
+                    X_fit,
+                    y_fit,
+                    eval_set=[(X_eval, y_eval)],
+                    callbacks=[
+                        lgb.early_stopping(int(self.early_stopping_rounds), verbose=False)
+                    ],
+                )
+                fitted = base
+            elif "histgradient" in name:
+                base.set_params(
+                    early_stopping=True,
+                    validation_fraction=float(self.eval_fraction),
+                    n_iter_no_change=int(self.early_stopping_rounds),
+                )
+                base.fit(X, y)
+                fitted = base
+            else:
+                base.fit(X, y)
+                fitted = base
+        except Exception:
+            fitted = None
+        if fitted is None:
+            fallback = clone(self.model)
+            fallback.fit(X, y)
+            fitted = fallback
+        self.model_ = fitted
+        self._set_feature_metadata(X)
+        return self
+
+    def _set_feature_metadata(self, X: Any) -> None:
+        if hasattr(X, "shape"):
+            self.n_features_in_ = X.shape[1] if len(X.shape) > 1 else 1
+
+    def predict(self, X: Any) -> np.ndarray:
+        check_fitted = getattr(self, "model_", None)
+        if check_fitted is None:
+            raise RuntimeError("TailEarlyStoppingRegressor is not fitted")
+        return np.asarray(self.model_.predict(X), dtype="float64")
+
+
+def _is_tree_booster(model: Any) -> bool:
+    """True for boosters the tail-early-stopping wrapper can drive safely.
+
+    CatBoost is excluded: its sklearn wrapper needs ``cat_features`` set on the
+    frame it receives, and the wrapper would sit between the two.
+    """
+    name = type(model).__name__.lower()
+    return any(key in name for key in ("xgb", "lgbm", "lightgbm", "histgradient"))
+
+
 def make_pipeline(
     model: Any,
     numeric_cols: list[str],
@@ -718,6 +965,10 @@ def make_pipeline(
     use_select_k: bool = False,
     k: int = 20,
     model_name: str = "",
+    include_causal_rates: bool = True,
+    early_stopping: bool = True,
+    log_target: bool = False,
+    include_engineered: bool = True,
 ) -> Pipeline:
     """Wrap *model* behind a leakage-free preprocessor inside one ``Pipeline``.
 
@@ -740,6 +991,13 @@ def make_pipeline(
     """
     numeric_cols = list(numeric_cols)
     categorical_cols = list(categorical_cols)
+    # The feature step emits these interactions; they are categorical, so the
+    # preprocessor must name them on the categorical branch. Raw mode has no
+    # feature step, so it must not name them either.
+    if include_engineered:
+        categorical_cols = list(
+            dict.fromkeys([*categorical_cols, *ENGINEERED_CATEGORICAL_COLUMNS])
+        )
 
     # PreviousBookingsNotCanceled is a count: always numeric, never one-hot.
     if "PreviousBookingsNotCanceled" in categorical_cols:
@@ -756,16 +1014,30 @@ def make_pipeline(
     # trend the holdout could extrapolate. The preprocessor must name every
     # column transform() emits: the raw numeric/categorical lists plus the
     # engineered numerics, which are all numeric by construction.
-    numeric_cols = list(dict.fromkeys([*numeric_cols, *PREDICTOR_FEATURE_COLUMNS]))
+    if include_engineered:
+        numeric_cols = list(dict.fromkeys([*numeric_cols, *PREDICTOR_FEATURE_COLUMNS]))
     # ``IsRepeatedGuest`` is re-emitted by the feature step as a float.
     if "IsRepeatedGuest" in categorical_cols:
         categorical_cols = [c for c in categorical_cols if c != "IsRepeatedGuest"]
         numeric_cols.append("IsRepeatedGuest")
 
-    features_step = FeatureEngineeringTransformer(include_cyclical=True, include_logleadtime=True)
+    features_step = FeatureEngineeringTransformer(
+        include_cyclical=True,
+        include_logleadtime=True,
+        include_causal_rates=include_causal_rates,
+    )
     kind = model_family_kind(model, model_name)
+    if early_stopping and _is_tree_booster(model):
+        # Already-constructed estimator: the wrapper owns the eval_set fit.
+        model = TailEarlyStoppingRegressor(model)
+    if log_target and kind == "linear":
+        model = TransformedTargetRegressor(
+            regressor=model, func=np.log1p, inverse_func=np.expm1
+        )
 
-    steps: list[tuple[str, Any]] = [("features", features_step)]
+    steps: list[tuple[str, Any]] = []
+    if include_engineered:
+        steps.append(("features", features_step))
     if kind == "native_cat":
         # Keep raw month/day (categorical month, numeric day) with the
         # engineered trend/log features. Cast first, then ColumnTransformer.
@@ -882,6 +1154,24 @@ def _forward_chaining_splitter(dates: pd.Series, n_splits: int) -> Any:
     return _FCS(dates, n_splits=n_splits)
 
 
+def fit_chronologically(pipeline: Any, X: pd.DataFrame, y: pd.Series) -> Any:
+    """Fit *pipeline* on rows sorted by arrival date (in place, returned).
+
+    Sorting makes the last ~12% of the rows a chronological tail, which is what
+    :class:`TailEarlyStoppingRegressor` holds out for early stopping. Order has
+    no effect on any estimator's fit, so this is otherwise a no-op.
+    """
+    from hotel_booking.preprocessing.leakage import arrival_dates_from_features as _dates
+
+    dates = _dates(X)
+    if dates is not None:
+        order = np.argsort(dates.to_numpy(), kind="mergesort")
+        pipeline.fit(X.iloc[order], y.iloc[order])
+    else:
+        pipeline.fit(X, y)
+    return pipeline
+
+
 def cross_validate_pipeline(
     pipeline: Any,
     X: pd.DataFrame,
@@ -889,6 +1179,7 @@ def cross_validate_pipeline(
     n_splits: int = 5,
     seed: int = SEED,
     groups: Any | None = None,
+    fold_callback: Callable[[int, dict[str, float]], None] | None = None,
 ) -> tuple[dict[str, float], np.ndarray]:
     """Run leakage-free CV; return aggregated metrics and OOF predictions.
 
@@ -916,7 +1207,7 @@ def cross_validate_pipeline(
     fold_metrics: list[dict[str, float]] = []
     oof = np.full(len(X), np.nan, dtype="float64")
 
-    for train_idx, val_idx in splitter.split(X, y, groups):
+    for fold_index, (train_idx, val_idx) in enumerate(splitter.split(X, y, groups)):
         if groups is not None:
             assert_disjoint_splits(
                 np.asarray(groups)[train_idx],
@@ -925,10 +1216,16 @@ def cross_validate_pipeline(
                 label_b="validation fold",
             )
         fold_pipeline = clone(pipeline)
-        fold_pipeline.fit(X.iloc[train_idx], y.iloc[train_idx])
+        # Sorted fit: the tail-early-stopping slice is chronological.
+        fit_chronologically(
+            fold_pipeline, X.iloc[train_idx], y.iloc[train_idx]
+        )
         pred = np.asarray(fold_pipeline.predict(X.iloc[val_idx]), dtype="float64")
         oof[val_idx] = pred
-        fold_metrics.append(regression_metrics(y.iloc[val_idx], pred))
+        metrics = regression_metrics(y.iloc[val_idx], pred)
+        fold_metrics.append(metrics)
+        if fold_callback is not None:
+            fold_callback(fold_index, metrics)
 
     summary: dict[str, float] = {}
     metric_names = list(fold_metrics[0]) if fold_metrics else []
@@ -1020,7 +1317,7 @@ def run_baseline(
             cv_summary, _ = cross_validate_pipeline(
                 pipeline, X_train, y_train, n_splits, seed, groups=groups
             )
-            pipeline.fit(X_train, y_train)
+            fit_chronologically(pipeline, X_train, y_train)
             train_time = time.time() - started
 
             # In-sample fit quality. Diagnostics only: it is measured on the
@@ -1110,6 +1407,7 @@ def run_optimization(
     use_select_k: bool = False,
     k: int = 20,
     baseline_cv_mae: dict[str, float] | None = None,
+    baseline_cv_metrics: dict[str, dict[str, float]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Tune the top families with Optuna, minimizing CV MAE.
 
@@ -1161,6 +1459,8 @@ def run_optimization(
         space = TUNING_SPACES[model_name]
 
         def objective(trial: Any, _X: Any = None, _y: Any = None) -> float:
+            import optuna as _optuna
+
             params = space(trial)
 
             # Build pipeline with optional PCA and SelectKBest
@@ -1175,8 +1475,25 @@ def run_optimization(
                 k=k if use_select_k else 20,
             )
 
+            # Report every tuning fold so the MedianPruner can stop a bad trial
+            # after its first least-representative fold instead of paying for
+            # all of them.
+            fold_scores: list[float] = []
+
+            def _on_fold(fold_index: int, metrics: dict[str, float]) -> None:
+                fold_scores.append(float(metrics["mae"]))
+                trial.report(float(np.mean(fold_scores)), fold_index)
+                if trial.should_prune():
+                    raise _optuna.TrialPruned()
+
             summary, _ = cross_validate_pipeline(
-                pipeline, X_train, y_train, tuning_folds, seed, groups=groups
+                pipeline,
+                X_train,
+                y_train,
+                tuning_folds,
+                seed,
+                groups=groups,
+                fold_callback=_on_fold,
             )
             # Tune on MAE: RMSE is dominated by a handful of extreme ADR rows
             # and its fold-to-fold spread is one observation, not model variance
@@ -1215,32 +1532,40 @@ def run_optimization(
                 print(f"  no completed trial for {model_name}; skipping promotion")
                 continue
 
-            # Promotion guard (bug fix): score tuned AND default on the full
-            # cv_folds forward-chaining CV with identical preprocessor flags
-            # (the old default pipeline omitted use_pca/use_select_k, and the
-            # 3-fold tuning winner could lose on 5 folds). A supplied baseline
-            # 5-fold MAE additionally caps the tuned score, so an optimized run
-            # is never promoted worse than its own baseline.
+            # Promotion guard: score tuned on the full ``cv_folds``
+            # forward-chaining CV with identical preprocessor flags. The
+            # default config is only re-scored when no reusable baseline
+            # number exists: without PCA/SelectKBest the promoted default IS
+            # the baseline run, so re-running it is redundant.
             tuned_summary, _ = cross_validate_pipeline(
                 _guard_pipeline(dict(tuning.best_params), model_name),
                 X_train, y_train, cv_folds, seed, groups=groups,
             )
-            default_summary, _ = cross_validate_pipeline(
-                _guard_pipeline({}, model_name),
-                X_train, y_train, cv_folds, seed, groups=groups,
-            )
             baseline_mae = (baseline_cv_mae or {}).get(model_name)
+            reusable_default = (
+                baseline_mae is not None and not use_pca and not use_select_k
+            )
+            if reusable_default:
+                default_mae = float(baseline_mae)
+                default_summary = dict(
+                    (baseline_cv_metrics or {}).get(model_name) or {}
+                )
+                default_summary.setdefault("mae_cv_mean", default_mae)
+            else:
+                default_summary, _ = cross_validate_pipeline(
+                    _guard_pipeline({}, model_name),
+                    X_train, y_train, cv_folds, seed, groups=groups,
+                )
+                default_mae = float(default_summary["mae_cv_mean"])
             _, promotion = choose_promotion(
-                tuned_summary["mae_cv_mean"],
-                default_summary["mae_cv_mean"],
-                baseline_mae,
+                tuned_summary["mae_cv_mean"], default_mae, baseline_mae
             )
             chosen_params: dict[str, Any] = (
                 dict(tuning.best_params) if promotion == "tuned" else {}
             )
             print(
                 f"  5-fold guard CV MAE tuned {tuned_summary['mae_cv_mean']:.3f} vs "
-                f"default {default_summary['mae_cv_mean']:.3f}"
+                f"default {default_mae:.3f}"
                 + (f" vs baseline {baseline_mae:.3f}" if baseline_mae is not None else "")
                 + f" -> promoting {promotion}"
             )
@@ -1257,11 +1582,13 @@ def run_optimization(
                 k=k if use_select_k else 20,
             )
 
-            started = time.time()
-            cv_summary, _ = cross_validate_pipeline(
-                pipeline, X_train, y_train, cv_folds, seed, groups=groups
+            # Reuse the guard score of the config that was actually promoted:
+            # a third identical 5-fold CV bought nothing.
+            cv_summary = (
+                dict(tuned_summary) if promotion == "tuned" else dict(default_summary)
             )
-            pipeline.fit(X_train, y_train)
+            started = time.time()
+            fit_chronologically(pipeline, X_train, y_train)
             train_time = time.time() - started
 
             started = time.time()
@@ -1510,6 +1837,96 @@ def best_per_model_configs(
     return bases
 
 
+def _forward_chain_oof_matrix(
+    bases: list[tuple[str, Any]],
+    X: pd.DataFrame,
+    y: pd.Series,
+    n_splits: int,
+    seed: int,
+    groups: Any | None = None,
+) -> np.ndarray:
+    """Forward-chaining, group-disjoint OOF predictions, one column per base."""
+    columns: list[np.ndarray] = []
+    for _name, estimator in bases:
+        _summary, oof = cross_validate_pipeline(
+            clone(estimator), X, y, n_splits, seed, groups=groups
+        )
+        columns.append(np.asarray(oof, dtype="float64"))
+    if not columns:
+        return np.zeros((len(X), 0))
+    return np.column_stack(columns)
+
+
+class WeightedBlendingRegressor(BaseEstimator, RegressorMixin):
+    """L1 simplex blending whose weights are fit inside every ``fit``.
+
+    The previous implementation fit one weight vector on the full training
+    set's OOF predictions and reused it for the outer CV, so the outer folds
+    were scored with weights that had already seen their targets. This class
+    recomputes the forward-chaining OOF and the weights from the rows it is
+    handed, so under ``cross_validate_pipeline`` the weights only ever see the
+    outer training part. A precomputed full-train OOF matrix is reused when its
+    row count matches (the final refit), which is still leakage-free because
+    each OOF prediction comes from an earlier window only.
+    """
+
+    def __init__(
+        self,
+        estimators: list[tuple[str, Any]] | None = None,
+        n_splits: int = 5,
+        seed: int = SEED,
+        groups: Any = None,
+        oof_matrix: Any = None,
+        oof_valid_mask: Any = None,
+    ) -> None:
+        self.estimators = estimators
+        self.n_splits = n_splits
+        self.seed = seed
+        self.groups = groups
+        self.oof_matrix = oof_matrix
+        self.oof_valid_mask = oof_valid_mask
+
+    def fit(self, X: Any, y: Any) -> "WeightedBlendingRegressor":
+        target = np.asarray(y, dtype="float64")
+        n_bases = len(self.estimators or [])
+        precomputed = self.oof_matrix
+        matrix: np.ndarray | None = None
+        if (
+            precomputed is not None
+            and np.asarray(precomputed).shape == (len(target), n_bases)
+        ):
+            matrix = np.asarray(precomputed, dtype="float64")
+        elif self.estimators:
+            matrix = _forward_chain_oof_matrix(
+                list(self.estimators),
+                X,
+                y,
+                int(self.n_splits),
+                int(self.seed),
+                groups=self.groups,
+            )
+        if matrix is None or matrix.size == 0:
+            self.weights_ = np.full(n_bases, 1.0 / max(n_bases, 1))
+        else:
+            self.weights_ = _l1_simplex_weights(matrix, target)
+        self.estimators_ = []
+        for name, estimator in self.estimators or []:
+            fitted = clone(estimator)
+            fitted.fit(X, y)
+            self.estimators_.append((name, fitted))
+        self.n_features_in_ = X.shape[1] if hasattr(X, "shape") else n_bases
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        base_preds = np.column_stack(
+            [
+                np.asarray(est.predict(X), dtype="float64")
+                for _, est in self.estimators_
+            ]
+        )
+        return base_preds @ np.asarray(self.weights_, dtype="float64")
+
+
 class _ForwardChainingOOFStacking(BaseEstimator, RegressorMixin):
     """Stacking wrapper with forward-chaining, group-disjoint OOF meta-features.
 
@@ -1696,6 +2113,120 @@ def _numeric_categorical_cols(X_train, feature_cols):
     return split_feature_types(X_train, feature_cols)
 
 
+def _summarise_folds(folds: list[dict[str, float]]) -> dict[str, float]:
+    summary: dict[str, float] = {}
+    if not folds:
+        return {"mae_cv_mean": float("nan"), "mae_cv_std": float("nan")}
+    for metric in folds[0]:
+        values = np.array([fold[metric] for fold in folds], dtype="float64")
+        summary[f"{metric}_cv_mean"] = float(np.nanmean(values))
+        summary[f"{metric}_cv_std"] = float(np.nanstd(values))
+    return summary
+
+
+def _meta_forward_chain_evaluation(
+    bases: list[tuple[str, Any]],
+    X: pd.DataFrame,
+    y: pd.Series,
+    n_splits: int,
+    seed: int,
+    groups: Any | None,
+    oof_matrix: np.ndarray,
+    valid: np.ndarray,
+    final_estimator: Any,
+) -> tuple[dict[str, dict[str, float]], dict[str, np.ndarray]]:
+    """Score stacking and blending on in-fold meta-features, cheaply.
+
+    The old path cloned the stacking wrapper inside ``cross_validate_pipeline``,
+    and each clone recomputed its own OOF matrix: 5 outer folds x 5 inner
+    windows x k bases refits. This loop fits every base ONCE per outer fold:
+
+    * base predictions for the validation block come from bases fit on the
+      outer-train prefix;
+    * the meta-learner and the blending weights are fit on the outer-train
+      OOF rows only (the OOF prediction of a prefix row was itself produced
+      from an earlier window inside that prefix, so no target leaks);
+    * validation-block targets are used only to score, never to fit.
+
+    Returns ``(summaries, oof_predictions)`` keyed by ensemble name.
+    """
+    from hotel_booking.preprocessing.leakage import (
+        ForwardChainingSplit as _FCS,
+    )
+    from hotel_booking.preprocessing.leakage import (
+        arrival_dates_from_features as _dates,
+    )
+
+    target = np.asarray(y, dtype="float64")
+    n_rows = len(X)
+    stack_oof = np.full(n_rows, np.nan, dtype="float64")
+    blend_oof = np.full(n_rows, np.nan, dtype="float64")
+    stack_folds: list[dict[str, float]] = []
+    blend_folds: list[dict[str, float]] = []
+    if not bases or oof_matrix.size == 0:
+        empty = {"mae_cv_mean": float("nan"), "mae_cv_std": float("nan")}
+        return (
+            {"StackingRegressor": empty, "WeightedBlending": dict(empty)},
+            {"StackingRegressor": stack_oof, "WeightedBlending": blend_oof},
+        )
+
+    dates = _dates(X)
+    if dates is not None:
+        splitter: Any = _FCS(dates, n_splits=int(n_splits))
+    else:
+        splitter = get_cv_splitter(
+            "regression",
+            n_splits=int(n_splits),
+            seed=int(seed),
+            group_aware=groups is not None,
+        )
+
+    for train_idx, val_idx in splitter.split(X, y, groups):
+        if groups is not None:
+            assert_disjoint_splits(
+                np.asarray(groups)[train_idx],
+                np.asarray(groups)[val_idx],
+                label_a="meta train window",
+                label_b="meta validation block",
+            )
+        # One base fit per fold, reused by both meta-learners.
+        base_val = np.column_stack(
+            [
+                np.asarray(
+                    fit_chronologically(
+                        clone(estimator),
+                        X.iloc[train_idx],
+                        y.iloc[train_idx],
+                    ).predict(X.iloc[val_idx]),
+                    dtype="float64",
+                )
+                for _name, estimator in bases
+            ]
+        )
+        train_mask = np.zeros(n_rows, dtype=bool)
+        train_mask[np.asarray(train_idx)] = True
+        meta_rows = np.asarray(valid, dtype=bool) & train_mask
+        if int(meta_rows.sum()) < 2:
+            continue
+        meta = clone(final_estimator)
+        meta.fit(oof_matrix[meta_rows], target[meta_rows])
+        stack_pred = np.asarray(meta.predict(base_val), dtype="float64")
+        stack_oof[val_idx] = stack_pred
+        stack_folds.append(regression_metrics(y.iloc[val_idx], stack_pred))
+        weights = _l1_simplex_weights(oof_matrix[meta_rows], target[meta_rows])
+        blend_pred = base_val @ weights
+        blend_oof[val_idx] = blend_pred
+        blend_folds.append(regression_metrics(y.iloc[val_idx], blend_pred))
+
+    return (
+        {
+            "StackingRegressor": _summarise_folds(stack_folds),
+            "WeightedBlending": _summarise_folds(blend_folds),
+        },
+        {"StackingRegressor": stack_oof, "WeightedBlending": blend_oof},
+    )
+
+
 @trace_stage
 def run_ensembles(
     X_train: pd.DataFrame,
@@ -1756,25 +2287,12 @@ def run_ensembles(
     ]
     print(f"[ensemble] bases (diverse): {base_labels}")
 
-    # Forward-chaining, group-disjoint OOF predictions per base model.
-    # Reused by both stacking and blending; valid rows exclude the first
-    # forward block (no prediction exists there).
-    oof_columns: list[np.ndarray] = []
-    for name, info in top.items():
-        _, oof = cross_validate_pipeline(
-            make_pipeline(
-                factories[name](**info["best_params"]), numeric_cols, categorical_cols,
-                model_name=name,
-            ),
-            X_train,
-            y_train,
-            n_splits,
-            seed,
-            groups=groups,
-        )
-        oof_columns.append(np.asarray(oof, dtype="float64"))
-    oof_matrix = np.column_stack(oof_columns) if oof_columns else np.zeros((len(X_train), 0))
     target = np.asarray(y_train, dtype="float64")
+    # One forward-chaining OOF run per base (k CV runs, reused by stacking
+    # and blending instead of recomputing 5 x 5 x k refits).
+    oof_matrix = _forward_chain_oof_matrix(
+        base_estimators, X_train, y_train, n_splits, seed, groups=groups
+    )
     if oof_matrix.size:
         valid = np.isfinite(oof_matrix).all(axis=1) & np.isfinite(target)
     else:
@@ -1784,17 +2302,24 @@ def run_ensembles(
         f"(first block excluded, no leakage)"
     )
 
-    def _evaluate(name: str, model: Any, params: dict[str, Any], family: str) -> None:
+    def _evaluate(
+        name: str,
+        model: Any,
+        params: dict[str, Any],
+        family: str,
+        cv_summary: dict[str, float] | None = None,
+    ) -> None:
         # Ensemble members are already full pipelines (each base carries its
         # own family preprocessor). Wrapping them again in make_pipeline
         # would feed a preprocessed array into FeatureEngineeringTransformer,
         # which needs the raw frame. Evaluate the member directly on raw X.
         pipeline: Any = model
         started = time.time()
-        cv_summary, _ = cross_validate_pipeline(
-            pipeline, X_train, y_train, n_splits, seed, groups=groups
-        )
-        pipeline.fit(X_train, y_train)
+        if cv_summary is None:
+            cv_summary, _ = cross_validate_pipeline(
+                pipeline, X_train, y_train, n_splits, seed, groups=groups
+            )
+        fit_chronologically(pipeline, X_train, y_train)
         train_time = time.time() - started
 
         started = time.time()
@@ -1839,6 +2364,21 @@ def run_ensembles(
         model_family_from_name("VotingRegressor"),
     )
 
+    # Stacking and blending: score on strictly in-fold meta-features. One
+    # base fit per outer fold, and weights/meta-learner fitted only on the
+    # outer-train OOF rows.
+    meta_summaries, _meta_oofs = _meta_forward_chain_evaluation(
+        base_estimators,
+        X_train,
+        y_train,
+        n_splits,
+        seed,
+        groups,
+        oof_matrix,
+        valid,
+        HuberRegressor(alpha=10.0, max_iter=500),
+    )
+
     print("[ensemble] StackingRegressor (forward-chain OOF, Huber meta-learner)")
     stacking = _ForwardChainingOOFStacking(
         estimators=fresh_bases(),
@@ -1846,10 +2386,8 @@ def run_ensembles(
         n_splits=n_splits,
         seed=seed,
         groups=groups,
-        # Reuse the single forward-chain OOF computed above for blending:
-        # the stacking fit on the full training frame no longer recomputes
-        # OOF predictions per base model. Outer-CV fold subsets still
-        # recompute inside fit() (row-count mismatch), so no leakage.
+        # Reuse the single forward-chain OOF computed above for the final
+        # full-train fit; the outer evaluation above never calls this fit.
         oof_matrix=oof_matrix if oof_matrix.size else None,
         oof_valid_mask=valid if oof_matrix.size else None,
     )
@@ -1863,12 +2401,20 @@ def run_ensembles(
             "meta_rows": int(valid.sum()),
         },
         model_family_from_name("StackingRegressor"),
+        cv_summary=meta_summaries["StackingRegressor"],
     )
 
-    print("[ensemble] WeightedBlending (L1 simplex on forward-chain OOF)")
+    print("[ensemble] WeightedBlending (L1 simplex fit inside each fold)")
+    # Full-train weights are for reporting only; the CV score above refit the
+    # weights per fold, so those folds never saw their own targets.
     weights = _l1_simplex_weights(oof_matrix, target)
-    blender = WeightedAverageRegressor(
-        estimators=fresh_bases(), weights=[float(w) for w in weights]
+    blender = WeightedBlendingRegressor(
+        estimators=fresh_bases(),
+        n_splits=n_splits,
+        seed=seed,
+        groups=groups,
+        oof_matrix=oof_matrix if oof_matrix.size else None,
+        oof_valid_mask=valid if oof_matrix.size else None,
     )
     _evaluate(
         "WeightedBlending",
@@ -1876,10 +2422,11 @@ def run_ensembles(
         {
             "estimators": list(top.keys()),
             "weights": [round(float(w), 6) for w in weights],
-            "optimization": "l1_simplex_on_forward_chain_oof",
+            "optimization": "l1_simplex_in_fold_oof",
             "meta_rows": int(valid.sum()),
         },
         model_family_from_name("WeightedBlending"),
+        cv_summary=meta_summaries["WeightedBlending"],
     )
 
     return results
@@ -2085,6 +2632,119 @@ def winsorize_target(y: pd.Series, percentile: float = 99.9) -> pd.Series:
     return pd.Series(capped, index=y.index, name=y.name)
 
 
+def _constructor_params_for(name: str, params: dict[str, Any] | None) -> dict[str, Any]:
+    """Keep only keys the model factory accepts (drops protocol params)."""
+    factories = available_model_factories()
+    if name not in factories:
+        return {}
+    try:
+        accepted = set(factories[name]().get_params(deep=False))
+    except Exception:
+        return {}
+    return {
+        key: value
+        for key, value in (params or {}).items()
+        if key in accepted and key not in _NON_CONSTRUCTOR_KEYS
+    }
+
+
+def _load_artifact_pipeline(artifact_root: str | Path, model_name: str, stage: str) -> Any | None:
+    """Best-effort load of a previously promoted pipeline from the store.
+
+    Reads are read-only; a missing or unreadable artifact simply means the
+    stage refits its bases from the loaded hyperparameters.
+    """
+    try:
+        import joblib
+
+        suffix = {"baseline": "baseline", "optimized": "tuned", "ensemble": "ensemble"}.get(
+            stage, stage
+        )
+        candidate = Path(artifact_root) / f"regression_{model_name}_{suffix}.joblib"
+        if candidate.is_file():
+            return joblib.load(candidate)
+    except Exception:
+        return None
+    return None
+
+
+def load_best_configs_from_store(
+    mlflow_uri: str,
+    artifact_root: str | Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Load the best-by-CV-MAE config per model from an existing MLflow store.
+
+    Used by ``--stage ensemble`` and by Colab ``--resume``: the tuning stage is
+    not re-run, but its promoted hyperparameters (and, when the artifact is
+    readable, its fitted pipeline) are recovered so downstream stages continue
+    cleanly. Selection is still CV MAE, never the holdout.
+    """
+    import json as _json
+
+    os.environ["MLFLOW_TRACKING_URI"] = str(mlflow_uri)
+    try:
+        frame = ExperimentTracker.fetch_runs_df("regression")
+    except Exception:
+        return {}
+    if frame is None or frame.empty:
+        return {}
+    ensemble_names = {"VotingRegressor", "StackingRegressor", "WeightedBlending"}
+    best: dict[str, dict[str, Any]] = {}
+    for row in frame.itertuples(index=False):
+        row_map = row._asdict()
+        if str(row_map.get("is_trial", "false")).lower() != "false":
+            continue
+        stage = str(row_map.get("stage", ""))
+        name = str(row_map.get("model_name", ""))
+        if stage not in {"baseline", "optimized"} or not name or name in ensemble_names:
+            continue
+        try:
+            metrics = _json.loads(row_map.get("metrics") or "{}")
+        except Exception:
+            metrics = {}
+        mae = metrics.get("mae_cv_mean")
+        if mae is None:
+            continue
+        if name in best and float(mae) >= float(best[name]["cv_metrics"]["mae_cv_mean"]):
+            continue
+        try:
+            raw_params = _json.loads(row_map.get("params") or "{}")
+        except Exception:
+            raw_params = {}
+        best[name] = {
+            "run_id": row_map.get("run_id"),
+            "stage": stage,
+            "params": raw_params,
+            "cv_metrics": metrics,
+        }
+
+    factories = available_model_factories()
+    restored: dict[str, dict[str, Any]] = {}
+    for name, info in best.items():
+        if name not in factories:
+            continue
+        constructor = _constructor_params_for(name, info["params"])
+        pipeline = None
+        if artifact_root is not None:
+            pipeline = _load_artifact_pipeline(artifact_root, name, str(info["stage"]))
+        restored[name] = {
+            "run_id": info["run_id"],
+            "model_family": model_family_from_name(name),
+            "params": {"model": name},
+            "best_params": constructor,
+            "cv_metrics": info["cv_metrics"],
+            "promotion": f"loaded_from_store:{info['stage']}",
+            "pipeline": pipeline,
+            "loaded_from_store": True,
+        }
+    if restored:
+        print(
+            f"[store] loaded {len(restored)} promoted config(s) from the existing "
+            f"MLflow store: {sorted(restored)}"
+        )
+    return restored
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -2165,9 +2825,9 @@ def run_regression_pipeline(
     # store this invocation writes to.
     os.environ["MLFLOW_TRACKING_URI"] = str(mlflow_uri)
     do_baseline = stage in {"all", "baseline"}
-    # "ensemble" needs tuned bases: fall back to default-params bases from
-    # the baseline registry when no tuning ran in this invocation.
-    do_optimize = stage in {"all", "optimize", "ensemble"}
+    # "ensemble" is not "optimize": it loads the best configs from the store
+    # (or falls back to baseline factories) instead of forcing a fresh study.
+    do_optimize = stage in {"all", "optimize"}
     do_ensemble = stage in {"all", "ensemble"} and run_ensemble
     if quick:
         # Smoke profile: at most three trials per family (still forward-
@@ -2187,6 +2847,11 @@ def run_regression_pipeline(
         if info.get("status") != "FAILED"
         and (info.get("cv_metrics") or {}).get("mae_cv_mean") is not None
     }
+    baseline_cv_metrics = {
+        name: dict(info.get("cv_metrics") or {})
+        for name, info in baseline_result.items()
+        if info.get("status") != "FAILED"
+    }
     effective_tuning_names: list[str] | None = tuning_model_names
     if effective_tuning_names is None and do_optimize:
         effective_tuning_names = select_tuning_candidates(baseline_result, tune_top_k=tune_top_k)
@@ -2198,6 +2863,7 @@ def run_regression_pipeline(
         cv_folds=n_splits, seed=seed, groups=groups,
         use_pca=use_pca, n_components=n_components, use_select_k=use_select_k, k=k,
         baseline_cv_mae=baseline_cv_mae or None,
+        baseline_cv_metrics=baseline_cv_metrics or None,
     ) if do_optimize else {}
 
     # Step 5 — Ensembles. Bases are the best-by-CV config per model across
@@ -2207,6 +2873,10 @@ def run_regression_pipeline(
     if do_ensemble and not ensemble_bases and baseline_result:
         passed = {n: i for n, i in baseline_result.items() if i.get("status") != "FAILED"}
         ensemble_bases = _baseline_as_bases(passed)
+    if do_ensemble and not ensemble_bases:
+        # --stage ensemble (or a resumed Colab run): recover the promoted
+        # configs from the store instead of forcing a fresh tuning study.
+        ensemble_bases = load_best_configs_from_store(mlflow_uri, artifact_root)
     if do_ensemble and ensemble_bases:
         ensemble_results = run_ensembles(
             X_train, X_test, y_train, y_test, feature_cols, mlflow_uri, artifact_root,

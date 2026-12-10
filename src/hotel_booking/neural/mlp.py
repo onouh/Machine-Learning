@@ -109,8 +109,12 @@ class MLPConfig:
         }
 
 
-def _sigmoid(values: np.ndarray) -> np.ndarray:
-    out = np.empty_like(values, dtype=np.float64)
+def _sigmoid(values: np.ndarray, dtype: Any = None) -> np.ndarray:
+    """Numerically stable logistic; output follows the model dtype."""
+    target_dtype = dtype if dtype is not None else getattr(values, "dtype", np.float64)
+    if not np.issubdtype(np.dtype(target_dtype), np.floating):
+        target_dtype = np.float64
+    out = np.empty_like(values, dtype=target_dtype)
     positive = values >= 0
     out[positive] = 1.0 / (1.0 + np.exp(-values[positive]))
     exponent = np.exp(values[~positive])
@@ -118,26 +122,31 @@ def _sigmoid(values: np.ndarray) -> np.ndarray:
     return out
 
 
-def _activate(name: str, z: np.ndarray) -> np.ndarray:
+def _activate(name: str, z: np.ndarray, dtype: Any = None) -> np.ndarray:
     if name == "relu":
         return np.maximum(z, 0.0)
     if name == "tanh":
         return np.tanh(z)
     if name == "silu":
-        return z * _sigmoid(z)
+        return z * _sigmoid(z, dtype)
     if name == "gelu":
         # tanh approximation of GELU (same formula used in the gradient below).
         return 0.5 * z * (1.0 + np.tanh(0.7978845608028654 * (z + 0.044715 * z**3)))
     raise ValueError(f"Unsupported activation {name!r}.")
 
 
-def _activation_grad(name: str, z: np.ndarray, activated: np.ndarray) -> np.ndarray:
+def _activation_grad(
+    name: str, z: np.ndarray, activated: np.ndarray, dtype: Any = None
+) -> np.ndarray:
+    target_dtype = dtype if dtype is not None else getattr(z, "dtype", np.float64)
+    if not np.issubdtype(np.dtype(target_dtype), np.floating):
+        target_dtype = np.float64
     if name == "relu":
-        return (z > 0).astype(np.float64)
+        return (z > 0).astype(target_dtype)
     if name == "tanh":
         return 1.0 - activated**2
     if name == "silu":
-        sigmoid = _sigmoid(z)
+        sigmoid = _sigmoid(z, target_dtype)
         return sigmoid + z * sigmoid * (1.0 - sigmoid)
     if name == "gelu":
         inner = 0.7978845608028654 * (z + 0.044715 * z**3)
@@ -255,11 +264,11 @@ class MLP:
                 entry["mode"] = "none"
 
             if layer < self.n_layers - 1:
-                activated = _activate(self.config.activation, z_eff)
+                activated = _activate(self.config.activation, z_eff, self.dtype)
                 dropout = self._dropout[layer]
                 if training and dropout > 0.0:
                     keep = 1.0 - dropout
-                    mask = (rng.random(activated.shape) < keep).astype(np.float64) / keep
+                    mask = (rng.random(activated.shape) < keep).astype(self.dtype) / keep
                     activated = activated * mask
                     entry["mask"] = mask
                 entry["activated"] = activated
@@ -283,7 +292,7 @@ class MLP:
             # Numerically stable BCEWithLogits.
             loss = np.maximum(output, 0) - output * target + np.log1p(np.exp(-np.abs(output)))
             loss = float(np.mean(weights * loss))
-            grad = weights * (_sigmoid(output) - target) / n_rows
+            grad = weights * (_sigmoid(output, self.dtype) - target) / n_rows
             return loss, grad.reshape(-1, 1)
 
         residual = output.reshape(-1) - target.reshape(-1)
@@ -312,10 +321,10 @@ class MLP:
                 z_eff = entry["z_eff"]
                 # Recompute the pre-dropout activation instead of dividing by the
                 # dropout mask (which would divide 0 by 0 on deactivated nodes).
-                base = _activate(self.config.activation, z_eff)
+                base = _activate(self.config.activation, z_eff, self.dtype)
                 d_z_eff = (
                     d_z_eff
-                    * _activation_grad(self.config.activation, z_eff, base)
+                    * _activation_grad(self.config.activation, z_eff, base, self.dtype)
                     * entry.get("mask", 1.0)
                 )
 
@@ -378,7 +387,10 @@ class MLP:
             val_X = np.asarray(X_val, dtype=self.dtype)
             val_target = np.asarray(y_val, dtype=self.dtype).reshape(-1, 1)
 
-        state_keys = ("W", "b", "g", "beta")
+        # BatchNorm running statistics are learned state too: restoring only
+        # W/b/g/beta would keep the last epoch's running mean/var, so the
+        # "best epoch" model would normalise with statistics it never saw.
+        state_keys = ("W", "b", "g", "beta", "running_mean", "running_var")
         best_state = self._snapshot(state_keys)
         best_val = float("inf")
         best_epoch = 0

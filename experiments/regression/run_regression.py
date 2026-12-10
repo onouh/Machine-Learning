@@ -18,6 +18,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "shared"))
 
+import contract as C
 import joblib
 import numpy as np
 import optuna
@@ -29,8 +30,6 @@ from sklearn.feature_selection import SelectKBest, f_regression
 from sklearn.inspection import permutation_importance
 from sklearn.linear_model import ElasticNet, Ridge
 from sklearn.metrics import mean_absolute_error
-
-import contract as C
 
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
