@@ -903,8 +903,12 @@ def select_tuning_candidates(
     """
     installed = set(available_model_factories()) if available is None else set(available)
     pool = [name for name in TUNING_ORDER if name in installed]
+    limit = int(tune_top_k) if tune_top_k is not None and tune_top_k > 0 else None
     if not baseline_result:
-        return pool
+        # No baseline scores (e.g. a --stage optimize-only invocation after
+        # a checkpoint resume): the top-k budget still applies, so cap the
+        # static pool instead of silently tuning every family.
+        return pool[:limit] if limit else pool
     scored: list[tuple[str, float]] = []
     for name, info in baseline_result.items():
         if info.get("status") == "FAILED" or name in NEVER_TUNE_BY_DEFAULT:
@@ -914,7 +918,7 @@ def select_tuning_candidates(
             continue
         scored.append((name, float(mae)))
     if not scored:
-        return pool
+        return pool[:limit] if limit else pool
     best_mae = min(mae for _, mae in scored)
     kept = [
         (name, mae)
@@ -952,7 +956,9 @@ def select_tuning_candidates(
                 break
             if name not in picked:
                 picked.append(name)
-        return picked or pool
+        # Never fall back to the full pool here: a top-k budget that expires
+        # into "tune everything" defeats the budget it exists to protect.
+        return picked or names[:limit]
     # No top-k cap: every kept family is tuned; still guarantee the core set.
     for required in CORE_TUNING_FAMILIES:
         if (
@@ -1824,6 +1830,11 @@ def run_optimization(
     factories = available_model_factories()
     # Use all TUNING_ORDER models (no arbitrary truncation)
     candidates = [name for name in (model_names or TUNING_ORDER) if name in factories]
+    # Optuna studies live next to the MLflow artifacts of this run, never in
+    # a CWD-relative "artifacts/" dir (which may not exist on Colab / CI).
+    optuna_root = Path(artifact_root).expanduser().resolve()
+    optuna_root.mkdir(parents=True, exist_ok=True)
+    optuna_storage_uri = f"sqlite:///{optuna_root / 'optuna_studies.db'}"
     numeric_cols, categorical_cols = split_feature_types(X_train, feature_cols)
     results: dict[str, dict[str, Any]] = {}
 
@@ -1938,6 +1949,7 @@ def run_optimization(
             timeout_sec=timeout_sec,
             seed=seed,
             tracker=tracker,
+            storage_uri=optuna_storage_uri,
             primary_metric="mae",
             # Score every trial on held-out folds, never on its own training rows.
             objective_fn=objective,

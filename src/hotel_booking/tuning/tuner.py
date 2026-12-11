@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
@@ -134,6 +135,14 @@ class OptunaTuner:
         self.seed = seed
         self.tracker = tracker
         self.storage_uri = storage_uri or "sqlite:///artifacts/optuna_studies.db"
+        # A relative SQLite path fails with "unable to open database file"
+        # unless its parent directory exists (fresh Colab VM / CI CWD). Create
+        # it; in-memory "sqlite://" and remote URIs have no local parent.
+        if self.storage_uri.startswith("sqlite:///"):
+            db_path = Path(self.storage_uri[len("sqlite:///"):]).expanduser()
+            if str(db_path) not in ("", ":memory:"):
+                db_path.parent.mkdir(parents=True, exist_ok=True)
+                self.storage_uri = f"sqlite:///{db_path.resolve()}"
         self.pruner = pruner
         self.objective_fn = objective_fn
         self.primary_metric = primary_metric

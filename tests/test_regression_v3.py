@@ -293,3 +293,27 @@ def test_select_tuning_candidates_protects_core_families():
         "CatBoostRegressor", "HuberRegressor",
         "HistGradientBoostingRegressor", "LinearSVR",
     ]
+
+
+def test_select_tuning_candidates_empty_baseline_caps_top_k():
+    # Colab stage-wise invocations re-run optimize with an empty baseline;
+    # --tune-top-k must still cap the pool (smoke tuned all 10 families).
+    pool = [n for n in reg.TUNING_ORDER if n in reg.available_model_factories()]
+    assert reg.select_tuning_candidates(None, tune_top_k=4) == pool[:4]
+    assert reg.select_tuning_candidates({}, tune_top_k=4) == pool[:4]
+    assert reg.select_tuning_candidates(None, tune_top_k=None) == pool
+
+
+def test_optuna_tuner_creates_sqlite_parent_dir(tmp_path):
+    from hotel_booking.tuning.tuner import OptunaTuner
+
+    db = tmp_path / "missing" / "nested" / "optuna.db"
+    tuner = OptunaTuner(
+        task="regression",
+        model_family="ridge",
+        model_name="Ridge",
+        estimator_fn=lambda trial: None,
+        storage_uri=f"sqlite:///{db}",
+    )
+    assert db.parent.is_dir()
+    assert tuner.storage_uri.endswith(str(db.resolve()))
