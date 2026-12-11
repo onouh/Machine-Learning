@@ -45,7 +45,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from pandas.api.types import is_numeric_dtype
-from sklearn.base import BaseEstimator, RegressorMixin, clone
+from sklearn.base import BaseEstimator, RegressorMixin, check_is_fitted, clone
 from sklearn.ensemble import (
     ExtraTreesRegressor,
     HistGradientBoostingRegressor,
@@ -70,10 +70,14 @@ from hotel_booking.experiment.tracker import (
     loggable_metrics,
 )
 from hotel_booking.preprocessing.leakage import (
+    CATEGORICAL_INTERACTION_COLUMNS,
     PREDICTOR_FEATURE_COLUMNS,
+    TARGET_ENCODED_COLUMNS,
     FeatureEngineeringTransformer,
+    FoldSafeTargetEncoder,
     NativeCategoricalCaster,
     NativeToCatBoostText,
+    arrival_dates_from_features,
     assert_disjoint_splits,
     build_linear_preprocessor,
     build_native_preprocessor,
@@ -84,6 +88,7 @@ from hotel_booking.preprocessing.leakage import (
     leakage_columns_for_task,
     near_duplicate_groups,
     select_k_best_features,
+    target_encoded_feature_names,
 )
 from hotel_booking.reporting.leaderboard import (  # noqa: E402
     generate_leaderboard,
@@ -199,7 +204,7 @@ def available_model_factories() -> dict[str, Callable[..., Any]]:
         "Lasso": lambda **kw: Lasso(random_state=SEED, max_iter=5000, **kw),
         "ElasticNet": lambda **kw: ElasticNet(random_state=SEED, max_iter=5000, **kw),
         "LinearSVR": lambda **kw: LinearSVR(random_state=SEED, max_iter=5000, **kw),
-        "HuberRegressor": lambda **kw: HuberRegressor(**{"alpha": 10.0, "max_iter": 500, **kw}),
+        "HuberRegressor": lambda **kw: HuberRegressor(**{"alpha": 10.0, "max_iter": 1000, **kw}),
         "RandomForestRegressor": _factory(
             RandomForestRegressor,
             n_estimators=80,
@@ -334,6 +339,346 @@ class TrendResidualRegressor(RegressorMixin, BaseEstimator):
     def predict(self, X: Any) -> np.ndarray:
         values = np.asarray(X, dtype="float64")
         return self.trend_.predict(self._design(values)) + self.residual_.predict(values)
+
+
+class WinsorizedTargetRegressor(RegressorMixin, BaseEstimator):
+    """Clip extreme training-fold target values inside ``fit`` before fitting.
+
+    Thresholds are learned exclusively on the active training fold ``y`` so
+    validation and holdout target distributions are never inspected or modified.
+    """
+
+    def __init__(
+        self,
+        estimator: Any = None,
+        lower_quantile: float = 0.0,
+        upper_quantile: float = 0.995,
+    ) -> None:
+        self.estimator = estimator
+        self.lower_quantile = lower_quantile
+        self.upper_quantile = upper_quantile
+
+    def fit(self, X: Any, y: Any) -> "WinsorizedTargetRegressor":
+        if self.estimator is None:
+            raise ValueError("WinsorizedTargetRegressor requires an estimator instance.")
+        yt = np.asarray(y, dtype="float64")
+        finite = np.isfinite(yt)
+        self.lower_bound_ = (
+            float(np.quantile(yt[finite], self.lower_quantile))
+            if (0.0 < float(self.lower_quantile) < 1.0 and finite.any())
+            else -np.inf
+        )
+        self.upper_bound_ = (
+            float(np.quantile(yt[finite], self.upper_quantile))
+            if (0.0 < float(self.upper_quantile) < 1.0 and finite.any())
+            else np.inf
+        )
+        y_clipped = np.clip(yt, self.lower_bound_, self.upper_bound_)
+        self.estimator_ = clone(self.estimator).fit(X, y_clipped)
+        if hasattr(X, "shape") and len(X.shape) > 1:
+            self.n_features_in_ = X.shape[1]
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        check_is_fitted(self, "estimator_")
+        return np.asarray(self.estimator_.predict(X), dtype="float64")
+
+
+class ChronologicalEarlyStoppingXGB(RegressorMixin, BaseEstimator):
+    """Raw-frame XGBoost wrapper with chronological group-disjoint early stopping.
+
+    Splits only the active training fold into an earlier chronological prefix
+    and a recent group-disjoint validation tail to choose ``best_iteration_``,
+    optionally refitting on 100% of the active training fold afterwards.
+    """
+
+    def __init__(
+        self,
+        numeric_cols: list[str] | tuple[str, ...] | None = None,
+        categorical_cols: list[str] | tuple[str, ...] | None = None,
+        xgb_params: dict[str, Any] | None = None,
+        val_fraction: float = 0.15,
+        early_stopping_rounds: int = 50,
+        include_interactions: bool = True,
+        use_target_encoding: bool = False,
+        te_smoothing: float = 50.0,
+        log_target: bool = False,
+        y_clip_quantile: float | None = None,
+        refit_full: bool = True,
+        random_state: int = SEED,
+    ) -> None:
+        self.numeric_cols = numeric_cols
+        self.categorical_cols = categorical_cols
+        self.xgb_params = xgb_params
+        self.val_fraction = val_fraction
+        self.early_stopping_rounds = early_stopping_rounds
+        self.include_interactions = include_interactions
+        self.use_target_encoding = use_target_encoding
+        self.te_smoothing = te_smoothing
+        self.log_target = log_target
+        self.y_clip_quantile = y_clip_quantile
+        self.refit_full = refit_full
+        self.random_state = random_state
+
+    def _resolved_params(self) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "n_estimators": 1500,
+            "learning_rate": 0.04,
+            "max_depth": 5,
+            "min_child_weight": 30,
+            "subsample": 0.8,
+            "colsample_bytree": 0.6,
+            "reg_alpha": 1.0,
+            "reg_lambda": 5.0,
+            "tree_method": "hist",
+            "objective": "reg:absoluteerror",
+            "enable_categorical": True,
+            "n_jobs": -1,
+            "random_state": self.random_state,
+        }
+        if cuda_available():
+            params["device"] = "cuda"
+        if self.xgb_params:
+            params.update(self.xgb_params)
+        return params
+
+    def _build_prep_pipeline(
+        self, num_cols: list[str], cat_cols: list[str]
+    ) -> Pipeline:
+        steps, _, _ = _build_feature_and_prep_steps(
+            num_cols,
+            cat_cols,
+            native_cat=True,
+            include_interactions=self.include_interactions,
+            use_target_encoding=self.use_target_encoding,
+            te_smoothing=self.te_smoothing,
+        )
+        return Pipeline(steps=steps)
+
+    def _transform_target(self, yt: np.ndarray, upper_bound: float) -> np.ndarray:
+        clipped = np.clip(yt, None, upper_bound) if np.isfinite(upper_bound) else yt
+        if self.log_target:
+            return np.log1p(np.clip(clipped, 0.0, None))
+        return clipped
+
+    def _chronological_inner_split(
+        self, frame: pd.DataFrame
+    ) -> tuple[np.ndarray, np.ndarray]:
+        n_rows = len(frame)
+        if n_rows < 20:
+            return np.arange(n_rows), np.empty(0, dtype=int)
+        dates = arrival_dates_from_features(frame)
+        if dates is not None and dates.notna().any():
+            order = np.argsort(dates.to_numpy(dtype="datetime64[ns]"), kind="mergesort")
+        else:
+            order = np.arange(n_rows)
+        split_at = max(1, min(n_rows - 1, int(round(n_rows * (1.0 - self.val_fraction)))))
+        tr_pos = order[:split_at]
+        va_pos = order[split_at:]
+        if dates is not None and dates.notna().any():
+            cut_date = dates.iloc[order[split_at]]
+            prefix = np.where((dates < cut_date).to_numpy())[0]
+            tail = np.where((dates >= cut_date).to_numpy())[0]
+            if len(prefix) >= 20 and len(tail) >= 10:
+                tr_pos, va_pos = prefix, tail
+        groups = near_duplicate_groups(frame)
+        tr_groups = set(np.unique(groups[tr_pos]))
+        va_clean = np.array([p for p in va_pos if groups[p] not in tr_groups], dtype=int)
+        return tr_pos, va_clean
+
+    def fit(self, X: Any, y: Any) -> "ChronologicalEarlyStoppingXGB":
+        import xgboost as xgb
+
+        frame = X.copy() if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        yt = np.asarray(y, dtype="float64")
+        if self.numeric_cols is None or self.categorical_cols is None:
+            num_cols, cat_cols = split_feature_types(frame, list(frame.columns))
+        else:
+            num_cols = list(self.numeric_cols)
+            cat_cols = list(self.categorical_cols)
+        self.numeric_cols_ = num_cols
+        self.categorical_cols_ = cat_cols
+        self.feature_names_in_ = np.asarray(frame.columns, dtype=object)
+        self.n_features_in_ = frame.shape[1]
+
+        base_params = self._resolved_params()
+        tr_pos, va_pos = self._chronological_inner_split(frame)
+        clip_q = self.y_clip_quantile
+        has_clip = clip_q is not None and 0.0 < float(clip_q) < 1.0
+
+        if len(va_pos) >= 10:
+            y_tr_raw = yt[tr_pos]
+            finite_tr = np.isfinite(y_tr_raw)
+            tr_upper = (
+                float(np.quantile(y_tr_raw[finite_tr], float(clip_q)))
+                if (has_clip and finite_tr.any())
+                else np.inf
+            )
+            y_tr = self._transform_target(y_tr_raw, tr_upper)
+            y_va = (
+                np.log1p(np.clip(yt[va_pos], 0.0, None))
+                if self.log_target
+                else yt[va_pos]
+            )
+            es_prep = self._build_prep_pipeline(num_cols, cat_cols)
+            X_tr_proc = es_prep.fit_transform(frame.iloc[tr_pos], y_tr)
+            X_va_proc = es_prep.transform(frame.iloc[va_pos])
+            es_model = xgb.XGBRegressor(
+                **base_params,
+                early_stopping_rounds=int(self.early_stopping_rounds),
+                eval_metric="mae",
+            )
+            es_model.fit(
+                X_tr_proc,
+                y_tr,
+                eval_set=[(X_va_proc, y_va)],
+                verbose=False,
+            )
+            best_iter = getattr(es_model, "best_iteration", None)
+            self.best_iteration_ = (
+                int(best_iter)
+                if best_iter is not None
+                else int(base_params.get("n_estimators", 200)) - 1
+            )
+        else:
+            es_prep = None
+            es_model = None
+            self.best_iteration_ = int(base_params.get("n_estimators", 200)) - 1
+
+        if self.refit_full or es_model is None or es_prep is None:
+            finite_full = np.isfinite(yt)
+            self.clip_upper_ = (
+                float(np.quantile(yt[finite_full], float(clip_q)))
+                if (has_clip and finite_full.any())
+                else np.inf
+            )
+            y_full = self._transform_target(yt, self.clip_upper_)
+            full_n = (
+                max(25, int(round((self.best_iteration_ + 1) * 1.1)))
+                if es_model is not None
+                else int(base_params.get("n_estimators", 200))
+            )
+            self.preprocessor_ = self._build_prep_pipeline(num_cols, cat_cols)
+            X_full_proc = self.preprocessor_.fit_transform(frame, y_full)
+            full_params = dict(base_params)
+            full_params["n_estimators"] = full_n
+            self.model_ = xgb.XGBRegressor(**full_params).fit(X_full_proc, y_full)
+        else:
+            self.clip_upper_ = np.inf
+            self.preprocessor_ = es_prep
+            self.model_ = es_model
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        check_is_fitted(self, ["preprocessor_", "model_", "best_iteration_"])
+        frame = X.copy() if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        Xp = self.preprocessor_.transform(frame)
+        pred = np.asarray(self.model_.predict(Xp), dtype="float64")
+        if self.log_target:
+            pred = np.clip(np.expm1(np.clip(pred, -20.0, 20.0)), 0.0, None)
+        return pred
+
+
+class DetrendedGBDTRegressor(RegressorMixin, BaseEstimator):
+    """Two-stage raw-frame estimator: Stage-1 linear trend + Stage-2 L1 GBDT.
+
+    Stage 1 learns linear secular drift (``days_since_start``), cyclical
+    seasonality, and main category shifts inside a scaled linear pipeline
+    (optionally winsorized). Stage 2 fits a native-categorical L1 GBDT on
+    the active training-fold residuals ``y - stage1.predict(X)``.
+    """
+
+    def __init__(
+        self,
+        numeric_cols: list[str] | tuple[str, ...] | None = None,
+        categorical_cols: list[str] | tuple[str, ...] | None = None,
+        stage1_estimator: Any = None,
+        stage2_estimator: Any = None,
+        stage2_name: str = "XGBRegressor",
+        include_interactions: bool = True,
+        use_target_encoding_stage1: bool = False,
+        use_target_encoding_stage2: bool = False,
+        te_smoothing: float = 50.0,
+        y_clip_quantile: float | None = 0.995,
+    ) -> None:
+        self.numeric_cols = numeric_cols
+        self.categorical_cols = categorical_cols
+        self.stage1_estimator = stage1_estimator
+        self.stage2_estimator = stage2_estimator
+        self.stage2_name = stage2_name
+        self.include_interactions = include_interactions
+        self.use_target_encoding_stage1 = use_target_encoding_stage1
+        self.use_target_encoding_stage2 = use_target_encoding_stage2
+        self.te_smoothing = te_smoothing
+        self.y_clip_quantile = y_clip_quantile
+
+    def fit(self, X: Any, y: Any) -> "DetrendedGBDTRegressor":
+        frame = X.copy() if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        yt = np.asarray(y, dtype="float64")
+        if self.numeric_cols is None or self.categorical_cols is None:
+            num_cols, cat_cols = split_feature_types(frame, list(frame.columns))
+        else:
+            num_cols = list(self.numeric_cols)
+            cat_cols = list(self.categorical_cols)
+        self.numeric_cols_ = num_cols
+        self.categorical_cols_ = cat_cols
+        self.feature_names_in_ = np.asarray(frame.columns, dtype=object)
+        self.n_features_in_ = frame.shape[1]
+
+        s1_base = (
+            clone(self.stage1_estimator)
+            if self.stage1_estimator is not None
+            else HuberRegressor(alpha=10.0, max_iter=1000)
+        )
+        s1_name = type(s1_base).__name__
+        if self.y_clip_quantile is not None and 0.0 < float(self.y_clip_quantile) < 1.0:
+            s1_model: Any = WinsorizedTargetRegressor(
+                s1_base, upper_quantile=float(self.y_clip_quantile)
+            )
+        else:
+            s1_model = s1_base
+        self.stage1_ = make_pipeline(
+            s1_model,
+            num_cols,
+            cat_cols,
+            model_name=s1_name,
+            include_interactions=self.include_interactions,
+            use_target_encoding=self.use_target_encoding_stage1,
+            te_smoothing=self.te_smoothing,
+        )
+        self.stage1_.fit(frame, yt)
+
+        residuals = yt - np.asarray(self.stage1_.predict(frame), dtype="float64")
+        if self.stage2_estimator is not None:
+            s2_base = clone(self.stage2_estimator)
+        else:
+            factories = available_model_factories()
+            if self.stage2_name in factories:
+                s2_base = factories[self.stage2_name]()
+            else:
+                s2_base = HistGradientBoostingRegressor(
+                    loss="absolute_error",
+                    random_state=SEED,
+                    categorical_features="from_dtype",
+                )
+        self.stage2_ = make_pipeline(
+            s2_base,
+            num_cols,
+            cat_cols,
+            model_name=self.stage2_name,
+            include_interactions=self.include_interactions,
+            use_target_encoding=self.use_target_encoding_stage2,
+            te_smoothing=self.te_smoothing,
+        )
+        self.stage2_.fit(frame, residuals)
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        check_is_fitted(self, ["stage1_", "stage2_"])
+        frame = X.copy() if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        p1 = np.asarray(self.stage1_.predict(frame), dtype="float64")
+        p2 = np.asarray(self.stage2_.predict(frame), dtype="float64")
+        return p1 + p2
 
 
 # Hyperparameter search spaces for the diverse top families.
@@ -625,6 +970,17 @@ LINEAR_FAMILY_PREFIXES: tuple[str, ...] = (
 )
 
 
+def _unwrap_estimator(model: Any) -> Any:
+    """Return the innermost wrapped regressor for preprocessing routing."""
+    cur = model
+    for _ in range(4):
+        inner = getattr(cur, "estimator", getattr(cur, "regressor", None))
+        if inner is None:
+            break
+        cur = inner
+    return cur
+
+
 def model_family_kind(model: Any, model_name: str = "") -> str:
     """Classify a regressor for preprocessing: ``native_cat`` or ``linear``.
 
@@ -633,8 +989,9 @@ def model_family_kind(model: Any, model_name: str = "") -> str:
     the scaled one-hot design. Forest models work with either; they stay on
     the one-hot path to keep their tuned spaces valid.
     """
-    name = (model_name or type(model).__name__).lower()
-    cls = type(model).__name__.lower()
+    inner = _unwrap_estimator(model)
+    name = (model_name or type(inner).__name__).lower()
+    cls = type(inner).__name__.lower()
     if any(k in name or k in cls for k in ("lgbm", "lightgbm", "histgradient", "catboost")):
         return "native_cat"
     if "xgb" in name or "xgb" in cls:
@@ -705,35 +1062,18 @@ class _CatBoostCategoricalFit(BaseEstimator):
         return self
 
 
-def make_pipeline(
-    model: Any,
+def _build_feature_and_prep_steps(
     numeric_cols: list[str],
     categorical_cols: list[str],
-    use_pca: bool = False,
-    n_components: float | int = 0.95,
-    use_select_k: bool = False,
-    k: int = 20,
-    model_name: str = "",
-) -> Pipeline:
-    """Wrap *model* behind a leakage-free preprocessor inside one ``Pipeline``.
-
-    The ``FeatureEngineeringTransformer`` is placed as the first step so that
-    all feature engineering (sin/cos encodings, log-LeadTime, domain features)
-    is fit strictly inside each CV fold.
-
-    Model-family-specific preprocessing (item 2):
-
-    * **Linear / SVR / MLP** (default): ``RobustScaler`` + ``OneHotEncoder``
-      (``min_frequency=50``). Sinusoidal harmonics and ``LeadTime_log`` are
-      routed in as numeric predictors.
-    * **Native-categorical GBDTs** (LightGBM, HistGradientBoosting, CatBoost,
-      XGBoost): categoricals are cast to pandas ``category`` dtype with
-      ``__MISSING__`` for blanks. No one-hot encoding and no scaling. Raw
-      ``ArrivalDateMonth`` / ``ArrivalDateDayOfMonth`` are retained alongside
-      ``days_since_start`` and ``LeadTime_log``.
-
-    ``PreviousBookingsNotCanceled`` is always numeric.
-    """
+    *,
+    native_cat: bool,
+    catboost_text: bool = False,
+    include_interactions: bool = True,
+    use_target_encoding: bool = False,
+    target_encoded_cols: tuple[str, ...] = TARGET_ENCODED_COLUMNS,
+    te_smoothing: float = 50.0,
+) -> tuple[list[tuple[str, Any]], list[str], list[str]]:
+    """Construct fold-local feature engineering, target encoding, and preprocessing steps."""
     numeric_cols = list(numeric_cols)
     categorical_cols = list(categorical_cols)
 
@@ -747,44 +1087,103 @@ def make_pipeline(
     ):
         numeric_cols.append("PreviousBookingsNotCanceled")
 
-    # The feature step *adds* engineered columns; the raw columns stay.
-    # Dropping ArrivalDate* here (the 2026-12 regression) removed the only
-    # trend the holdout could extrapolate. The preprocessor must name every
-    # column transform() emits: the raw numeric/categorical lists plus the
-    # engineered numerics, which are all numeric by construction.
     numeric_cols = list(dict.fromkeys([*numeric_cols, *PREDICTOR_FEATURE_COLUMNS]))
-    # ``IsRepeatedGuest`` is re-emitted by the feature step as a float.
+    if include_interactions:
+        categorical_cols = list(
+            dict.fromkeys([*categorical_cols, *CATEGORICAL_INTERACTION_COLUMNS])
+        )
     if "IsRepeatedGuest" in categorical_cols:
         categorical_cols = [c for c in categorical_cols if c != "IsRepeatedGuest"]
         numeric_cols.append("IsRepeatedGuest")
 
-    features_step = FeatureEngineeringTransformer(include_cyclical=True, include_logleadtime=True)
-    kind = model_family_kind(model, model_name)
-
+    features_step = FeatureEngineeringTransformer(
+        include_cyclical=True,
+        include_logleadtime=True,
+        include_interactions=include_interactions,
+    )
     steps: list[tuple[str, Any]] = [("features", features_step)]
-    if kind == "native_cat":
-        # Keep raw month/day (categorical month, numeric day) with the
-        # engineered trend/log features. Cast first, then ColumnTransformer.
+    if use_target_encoding:
+        available_sources = set(numeric_cols) | set(categorical_cols)
+        active_te_cols = tuple(c for c in target_encoded_cols if c in available_sources)
+        if active_te_cols:
+            steps.append(
+                (
+                    "target_enc",
+                    FoldSafeTargetEncoder(
+                        cols=active_te_cols,
+                        smoothing=float(te_smoothing),
+                        enabled=True,
+                    ),
+                )
+            )
+            numeric_cols = list(
+                dict.fromkeys([*numeric_cols, *target_encoded_feature_names(active_te_cols)])
+            )
+
+    if native_cat:
         cat_cols = [c for c in categorical_cols if c not in numeric_cols]
         steps.append(("native_cat", NativeCategoricalCaster(cat_cols)))
-        preprocessor = build_native_preprocessor(numeric_cols, cat_cols)
-        steps.append(("preprocessor", preprocessor))
-        if "catboost" in (model_name or type(model).__name__).lower():
+        steps.append(("preprocessor", build_native_preprocessor(numeric_cols, cat_cols)))
+        if catboost_text:
             steps.append(("to_text", NativeToCatBoostText()))
-            model = _CatBoostCategoricalFit(model)
+        categorical_cols = cat_cols
     else:
-        # Drop the redundant calendar year from the linear branch when the
-        # engineered trend column is present: both encode the same trend,
-        # and on the first forward-chaining fold the year is constant
-        # (2015), so the pair can cancel/amplify out of window. The trend
-        # column is StandardScaler-scaled (see build_linear_preprocessor).
         linear_numeric = numeric_cols
         if "days_since_start" in numeric_cols and "ArrivalDateYear" in numeric_cols:
             linear_numeric = [c for c in numeric_cols if c != "ArrivalDateYear"]
-        preprocessor = build_linear_preprocessor(
-            linear_numeric, categorical_cols, min_frequency=50
+        steps.append(
+            (
+                "preprocessor",
+                build_linear_preprocessor(linear_numeric, categorical_cols, min_frequency=50),
+            )
         )
-        steps.append(("preprocessor", preprocessor))
+    return steps, numeric_cols, categorical_cols
+
+
+def make_pipeline(
+    model: Any,
+    numeric_cols: list[str],
+    categorical_cols: list[str],
+    use_pca: bool = False,
+    n_components: float | int = 0.95,
+    use_select_k: bool = False,
+    k: int = 20,
+    model_name: str = "",
+    include_interactions: bool = True,
+    use_target_encoding: bool = False,
+    target_encoded_cols: tuple[str, ...] = TARGET_ENCODED_COLUMNS,
+    te_smoothing: float = 50.0,
+) -> Pipeline:
+    """Wrap *model* behind a leakage-free preprocessor inside one ``Pipeline``.
+
+    The ``FeatureEngineeringTransformer`` is placed as the first step so that
+    all feature engineering (sin/cos encodings, log-LeadTime, domain features,
+    non-calendar categorical interactions) is fit strictly inside each CV fold,
+    followed by optional ``FoldSafeTargetEncoder`` out-of-fold statistics.
+
+    Raw-DataFrame hybrid wrappers (``DetrendedGBDTRegressor`` and
+    ``ChronologicalEarlyStoppingXGB``) construct their own fold-local
+    pipelines internally and are wrapped directly without double transformation.
+    """
+    if isinstance(model, (DetrendedGBDTRegressor, ChronologicalEarlyStoppingXGB)):
+        return Pipeline(steps=[("regressor", model)])
+
+    kind = model_family_kind(model, model_name)
+    is_catboost = kind == "native_cat" and (
+        "catboost" in (model_name or type(_unwrap_estimator(model)).__name__).lower()
+    )
+    steps, _, _ = _build_feature_and_prep_steps(
+        numeric_cols,
+        categorical_cols,
+        native_cat=(kind == "native_cat"),
+        catboost_text=is_catboost,
+        include_interactions=include_interactions,
+        use_target_encoding=use_target_encoding,
+        target_encoded_cols=target_encoded_cols,
+        te_smoothing=te_smoothing,
+    )
+    if is_catboost:
+        model = _CatBoostCategoricalFit(model)
 
     if use_pca:
         steps.append(("pca", build_pca_transformer(n_components=n_components)))

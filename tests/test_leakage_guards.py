@@ -23,8 +23,12 @@ from sklearn.pipeline import Pipeline
 
 from hotel_booking.data.validate import EXPECTED_COLUMNS
 from hotel_booking.preprocessing.leakage import (
+    CATEGORICAL_INTERACTION_COLUMNS,
+    PREDICTOR_FEATURE_COLUMNS,
+    TARGET_ENCODED_COLUMNS,
     BlockVarianceBalancer,
     FeatureEngineeringTransformer,
+    FoldSafeTargetEncoder,
     ForwardChainingSplit,
     NativeCategoricalCaster,
     NativeCategoricalEncoder,
@@ -34,7 +38,10 @@ from hotel_booking.preprocessing.leakage import (
     near_duplicate_groups,
 )
 from hotel_booking.regression.runner import (
+    ChronologicalEarlyStoppingXGB,
+    DetrendedGBDTRegressor,
     L1SimplexBlender,
+    WinsorizedTargetRegressor,
     _ForwardChainingOOFStacking,
     get_feature_columns,
     make_pipeline,
@@ -167,6 +174,8 @@ class TestUnfittedGuards:
 
         with pytest.raises(NotFittedError):
             FeatureEngineeringTransformer().transform(X)
+        with pytest.raises(NotFittedError):
+            FoldSafeTargetEncoder().transform(X)
         with pytest.raises(NotFittedError):
             NativeCategoricalCaster(["Country"]).transform(X)
         with pytest.raises(NotFittedError):
@@ -303,3 +312,229 @@ class TestFeatureEngineeringFixes:
         out = fe.fit_transform(X)
         expected = np.array([0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0])
         np.testing.assert_array_equal(out["has_parking"].to_numpy(), expected)
+
+    def test_domain_and_interaction_features_work_with_or_without_cyclical(self) -> None:
+        frame = _chronological_frame(n_rows=12, seed=9)
+        frame["Meal"] = ["SC", "BB", "HB", "FB"] * 3
+        frame["Adults"] = [2, 1, 2, 3] * 3
+        frame["Children"] = [0, 1, 0, 0] * 3
+        frame["Babies"] = [0, 0, 1, 0] * 3
+        frame["MarketSegment"] = ["Direct", "Complementary", "Online TA", "Groups"] * 3
+        frame["ReservedRoomType"] = ["A", "D", "E", "G"] * 3
+        X = frame[get_feature_columns(frame)]
+
+        fe = FeatureEngineeringTransformer(include_cyclical=False, include_interactions=True)
+        out = fe.fit_transform(X)
+        np.testing.assert_array_equal(out["board_level"].to_numpy()[:4], [0.0, 1.0, 2.0, 3.0])
+        np.testing.assert_array_equal(out["total_guests"].to_numpy()[:4], [2.0, 2.0, 3.0, 3.0])
+        np.testing.assert_array_equal(out["board_x_guests"].to_numpy()[:4], [0.0, 2.0, 6.0, 9.0])
+        np.testing.assert_array_equal(
+            out["is_direct_booking"].to_numpy()[:4], [1.0, 0.0, 0.0, 0.0]
+        )
+        np.testing.assert_array_equal(
+            out["is_complementary"].to_numpy()[:4], [0.0, 1.0, 0.0, 0.0]
+        )
+        assert out["room_x_meal"].iloc[0] == "A__SC"
+        assert out["segment_x_room"].iloc[1] == "Complementary__D"
+
+
+class TestFoldSafeTargetEncoder:
+    def test_oof_group_isolation_prevents_self_and_duplicate_target_leakage(self) -> None:
+        frame = _chronological_frame(n_rows=30, seed=17)
+        # Create two near-duplicate rows sharing an exclusive rare Agent ID and huge ADR.
+        row_a = frame.iloc[0].copy()
+        row_a["Agent"] = 999001
+        row_a["ADR"] = 9999.0
+        row_b = row_a.copy()
+        row_b["TotalOfSpecialRequests"] = int(row_b["TotalOfSpecialRequests"]) + 1
+        frame = pd.concat([frame, pd.DataFrame([row_a, row_b])], ignore_index=True)
+
+        X = frame[get_feature_columns(frame)].copy()
+        y = frame["ADR"].astype("float64")
+        enc = FoldSafeTargetEncoder(cols=("Agent",), smoothing=1.0, n_splits=5, random_state=42)
+        out = enc.fit_transform(X, y)
+
+        # Because near-duplicates share the same inner fold, neither row may
+        # encode the 9999.0 target into its own training representation.
+        dup_te = out.iloc[-2:]["Agent__te_mean"].to_numpy()
+        assert np.all(dup_te < 500.0)
+
+        # Unseen category at inference falls back strictly to training-fold globals.
+        unseen = X.iloc[[0]].copy()
+        unseen["Agent"] = "UNSEEN_AGENT_XYZ"
+        unseen_out = enc.transform(unseen)
+        np.testing.assert_allclose(unseen_out["Agent__te_mean"].iloc[0], enc.global_mean_)
+        np.testing.assert_allclose(unseen_out["Agent__te_median"].iloc[0], enc.global_median_)
+        assert unseen_out["Agent__te_freq"].iloc[0] == 0.0
+
+    def test_pipeline_with_target_encoding_invariant_to_holdout_target_mutation(self) -> None:
+        frame = _chronological_frame(n_rows=150, seed=41)
+        feature_cols = get_feature_columns(frame)
+        X = frame[feature_cols].copy()
+        y = frame["ADR"].astype("float64")
+
+        X_train, X_holdout, y_train, _ = split_data(X, y, test_size=0.2, seed=42)
+        holdout_pos = X.index.get_indexer(X_holdout.index)
+        y_mut = y.copy()
+        y_mut.iloc[holdout_pos] = 9_999_999.0
+        X_mut = X.copy()
+        X_mut.iloc[holdout_pos, X_mut.columns.get_loc("Country")] = "ZZZ_MUTATED"
+
+        num_cols, cat_cols = split_feature_types(X_train, feature_cols)
+        pipe_a = make_pipeline(
+            Ridge(alpha=10.0),
+            num_cols,
+            cat_cols,
+            model_name="Ridge",
+            include_interactions=True,
+            use_target_encoding=True,
+        )
+        pipe_b = clone(pipe_a)
+
+        X_fold = X_train.iloc[:80]
+        y_fold = y_train.iloc[:80]
+        X_probe = X_train.iloc[80:95]
+        pipe_a.fit(X_fold, y_fold)
+        pipe_b.fit(X_mut.loc[X_fold.index], y_mut.loc[X_fold.index])
+
+        np.testing.assert_allclose(pipe_a.predict(X_probe), pipe_b.predict(X_probe))
+
+
+class TestIteration3LeakageGuards:
+    def test_pruned_calendar_concatenations_absent(self) -> None:
+        assert "month_x_room" not in CATEGORICAL_INTERACTION_COLUMNS
+        assert "month_x_room" not in TARGET_ENCODED_COLUMNS
+        assert "lead_time_weeks" not in PREDICTOR_FEATURE_COLUMNS
+
+    def test_winsorized_target_regressor_unfitted_and_canary(self) -> None:
+        frame = _chronological_frame(n_rows=140, seed=55)
+        feature_cols = get_feature_columns(frame)
+        X = frame[feature_cols].copy()
+        y = frame["ADR"].astype("float64")
+        y.iloc[10] = 5000.0  # Extreme training outlier inside training slice
+
+        with pytest.raises(NotFittedError):
+            WinsorizedTargetRegressor(Ridge(alpha=10.0)).predict(np.ones((5, 3)))
+
+        X_train, X_holdout, y_train, _ = split_data(X, y, test_size=0.2, seed=42)
+        holdout_pos = X.index.get_indexer(X_holdout.index)
+        y_mut = y.copy()
+        y_mut.iloc[holdout_pos] = 9_999_999.0
+        X_mut = X.copy()
+        X_mut.iloc[holdout_pos, X_mut.columns.get_loc("LeadTime")] = 999_999.0
+
+        num_cols, cat_cols = split_feature_types(X_train, feature_cols)
+        pipe_a = make_pipeline(
+            WinsorizedTargetRegressor(Ridge(alpha=10.0), upper_quantile=0.95),
+            num_cols,
+            cat_cols,
+            model_name="Ridge",
+        )
+        pipe_b = clone(pipe_a)
+
+        X_fold = X_train.iloc[:80]
+        y_fold = y_train.iloc[:80]
+        X_probe = X_train.iloc[80:95]
+        pipe_a.fit(X_fold, y_fold)
+        pipe_b.fit(X_mut.loc[X_fold.index], y_mut.loc[X_fold.index])
+
+        reg_a = pipe_a.named_steps["regressor"]
+        reg_b = pipe_b.named_steps["regressor"]
+        assert reg_a.upper_bound_ < 5000.0
+        np.testing.assert_allclose(reg_a.upper_bound_, reg_b.upper_bound_)
+        np.testing.assert_allclose(pipe_a.predict(X_probe), pipe_b.predict(X_probe))
+
+    def test_detrended_gbdt_unfitted_clone_and_canary(self) -> None:
+        from sklearn.ensemble import HistGradientBoostingRegressor
+
+        frame = _chronological_frame(n_rows=140, seed=61)
+        feature_cols = get_feature_columns(frame)
+        X = frame[feature_cols].copy()
+        y = frame["ADR"].astype("float64")
+        X_train, X_holdout, y_train, _ = split_data(X, y, test_size=0.2, seed=42)
+        num_cols, cat_cols = split_feature_types(X_train, feature_cols)
+
+        det = DetrendedGBDTRegressor(
+            numeric_cols=num_cols,
+            categorical_cols=cat_cols,
+            stage1_estimator=Ridge(alpha=10.0),
+            stage2_estimator=HistGradientBoostingRegressor(
+                loss="absolute_error",
+                max_iter=15,
+                random_state=42,
+                categorical_features="from_dtype",
+            ),
+            stage2_name="HistGradientBoostingRegressor",
+            y_clip_quantile=0.98,
+        )
+        with pytest.raises(NotFittedError):
+            det.predict(X_train.iloc[:5])
+
+        holdout_pos = X.index.get_indexer(X_holdout.index)
+        y_mut = y.copy()
+        y_mut.iloc[holdout_pos] = 9_999_999.0
+        X_mut = X.copy()
+        X_mut.iloc[holdout_pos, X_mut.columns.get_loc("Country")] = "ZZZ_BAD"
+
+        pipe_a = make_pipeline(det, num_cols, cat_cols, model_name="DetrendedHGB")
+        pipe_b = clone(pipe_a)
+
+        X_fold = X_train.iloc[:80]
+        y_fold = y_train.iloc[:80]
+        X_probe = X_train.iloc[80:95]
+        pipe_a.fit(X_fold, y_fold)
+        pipe_b.fit(X_mut.loc[X_fold.index], y_mut.loc[X_fold.index])
+        np.testing.assert_allclose(pipe_a.predict(X_probe), pipe_b.predict(X_probe))
+
+    def test_chronological_early_stopping_xgb_unfitted_clone_and_canary(self) -> None:
+        pytest.importorskip("xgboost")
+        frame = _chronological_frame(n_rows=160, seed=73)
+        feature_cols = get_feature_columns(frame)
+        X = frame[feature_cols].copy()
+        y = frame["ADR"].astype("float64")
+        X_train, X_holdout, y_train, _ = split_data(X, y, test_size=0.2, seed=42)
+        num_cols, cat_cols = split_feature_types(X_train, feature_cols)
+
+        est = ChronologicalEarlyStoppingXGB(
+            numeric_cols=num_cols,
+            categorical_cols=cat_cols,
+            xgb_params={
+                "n_estimators": 20,
+                "max_depth": 4,
+                "learning_rate": 0.1,
+                "device": "cpu",
+                "tree_method": "hist",
+                "objective": "reg:absoluteerror",
+                "enable_categorical": True,
+                "random_state": 42,
+            },
+            val_fraction=0.2,
+            early_stopping_rounds=5,
+            log_target=True,
+            y_clip_quantile=0.98,
+        )
+        with pytest.raises(NotFittedError):
+            est.predict(X_train.iloc[:5])
+
+        holdout_pos = X.index.get_indexer(X_holdout.index)
+        y_mut = y.copy()
+        y_mut.iloc[holdout_pos] = 9_999_999.0
+        X_mut = X.copy()
+        X_mut.iloc[holdout_pos, X_mut.columns.get_loc("LeadTime")] = 888_888.0
+
+        pipe_a = make_pipeline(est, num_cols, cat_cols, model_name="ChronoXGB")
+        pipe_b = clone(pipe_a)
+
+        X_fold = X_train.iloc[:90]
+        y_fold = y_train.iloc[:90]
+        X_probe = X_train.iloc[90:105]
+        pipe_a.fit(X_fold, y_fold)
+        pipe_b.fit(X_mut.loc[X_fold.index], y_mut.loc[X_fold.index])
+
+        reg_a = pipe_a.named_steps["regressor"]
+        reg_b = pipe_b.named_steps["regressor"]
+        assert reg_a.best_iteration_ == reg_b.best_iteration_
+        np.testing.assert_allclose(reg_a.clip_upper_, reg_b.clip_upper_)
+        preds = pipe_a.predict(X_probe)
+        assert np.all(preds >= 0.0)
+        np.testing.assert_allclose(preds, pipe_b.predict(X_probe))

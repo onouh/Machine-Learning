@@ -1130,8 +1130,13 @@ ENGINEERED_FEATURE_COLUMNS: tuple[str, ...] = (
     "book_doy_sin1", "book_doy_cos1",
     "days_since_start",
     "LeadTime_log", "is_same_day_booking",
-    "total_nights", "weekend_ratio", "total_guests",
-    "has_children", "has_parking", "prior_cancel_rate", "has_agent",
+    "total_nights", "weekend_ratio", "is_weekend_only", "is_long_stay",
+    "total_guests", "adults_ratio", "nights_x_guests",
+    "has_children", "has_babies", "has_parking", "prior_cancel_rate",
+    "has_agent",
+    "is_direct_booking", "is_complementary",
+    "board_level", "board_x_guests",
+    "special_requests_per_guest",
     "PreviousBookingsNotCanceled_log1p",
 )
 
@@ -1150,10 +1155,38 @@ PREDICTOR_FEATURE_COLUMNS: tuple[str, ...] = (
     "doy_sin1", "doy_cos1", "month_sin", "month_cos", "dow_sin", "dow_cos",
     "days_since_start",
     "LeadTime_log", "is_same_day_booking",
-    "total_nights", "weekend_ratio", "total_guests",
-    "has_children", "has_parking", "prior_cancel_rate", "has_agent",
+    "total_nights", "weekend_ratio", "is_weekend_only", "is_long_stay",
+    "total_guests", "adults_ratio", "nights_x_guests",
+    "has_children", "has_babies", "has_parking", "prior_cancel_rate",
+    "has_agent",
+    "is_direct_booking", "is_complementary",
+    "board_level", "board_x_guests",
+    "special_requests_per_guest",
     "PreviousBookingsNotCanceled_log1p",
 )
+
+CATEGORICAL_INTERACTION_COLUMNS: tuple[str, ...] = (
+    "room_x_meal",
+    "segment_x_room",
+    "channel_x_segment",
+)
+
+TARGET_ENCODED_COLUMNS: tuple[str, ...] = (
+    "Agent",
+    "Country",
+    "room_x_meal",
+    "segment_x_room",
+)
+
+
+def target_encoded_feature_names(
+    cols: tuple[str, ...] | list[str] = TARGET_ENCODED_COLUMNS,
+) -> tuple[str, ...]:
+    """Return deterministic output column names for ``FoldSafeTargetEncoder``."""
+    names: list[str] = []
+    for col in cols:
+        names.extend((f"{col}__te_mean", f"{col}__te_median", f"{col}__te_freq"))
+    return tuple(names)
 
 
 class FeatureEngineeringTransformer(BaseEstimator, TransformerMixin):
@@ -1163,17 +1196,23 @@ class FeatureEngineeringTransformer(BaseEstimator, TransformerMixin):
     1. Reconstructs arrival_date from ArrivalDateYear/Month/DayOfMonth
     2. Encodes calendar cycles using Fourier sin/cos pairs
     3. Adds a monotonic trend feature days_since_start (origin fit on train only)
-    4. Transforms LeadTime with log1p and adds an is_same_day_booking indicator
-    5. Computes booking-time domain features (total_nights, weekend_ratio,
-       total_guests, has_children, has_parking, prior_cancel_rate, has_agent,
-       PreviousBookingsNotCanceled_log1p)
+    4. Transforms LeadTime with log1p and adds booking-window indicators
+    5. Computes booking-time domain features (party composition, stay structure,
+       board surcharge proxy, segment flags, corporate/agent indicators) and
+       categorical interaction keys (when ``include_interactions=True``)
 
     All statistics are fit strictly inside each CV fold via the enclosing Pipeline.
     """
 
-    def __init__(self, include_cyclical: bool = True, include_logleadtime: bool = True):
+    def __init__(
+        self,
+        include_cyclical: bool = True,
+        include_logleadtime: bool = True,
+        include_interactions: bool = True,
+    ):
         self.include_cyclical = include_cyclical
         self.include_logleadtime = include_logleadtime
+        self.include_interactions = include_interactions
 
     def fit(self, X: pd.DataFrame, y: pd.Series | None = None) -> FeatureEngineeringTransformer:
         # Learn the minimum arrival date from the training fold for days_since_start.
@@ -1197,6 +1236,32 @@ class FeatureEngineeringTransformer(BaseEstimator, TransformerMixin):
             if col in frame.columns:
                 return pd.to_numeric(frame[col], errors="coerce").astype("float64")
             return pd.Series(default, index=frame.index, dtype="float64")
+
+        def _cat_str_series(col: str) -> pd.Series:
+            if col in frame.columns:
+                s = frame[col].astype("string").str.strip().fillna("__MISSING__")
+                return s.replace(
+                    {
+                        "": "__MISSING__",
+                        "NULL": "__MISSING__",
+                        "nan": "__MISSING__",
+                        "None": "__MISSING__",
+                        "<NA>": "__MISSING__",
+                    }
+                )
+            return pd.Series("__MISSING__", index=frame.index, dtype="string")
+
+        def _non_empty_id_indicator(col: str, default_when_missing: float) -> pd.Series:
+            if col not in frame.columns:
+                return pd.Series(default_when_missing, index=frame.index, dtype="float64")
+            raw = frame[col].astype("string").str.strip()
+            return (
+                raw.notna()
+                & (raw != "")
+                & (raw != "NULL")
+                & (raw != "0")
+                & (raw.str.replace(".", "", regex=False) != "0")
+            ).astype("float64")
 
         if self.include_cyclical:
             arrival_dates = arrival_dates_from_features(frame)
@@ -1256,70 +1321,84 @@ class FeatureEngineeringTransformer(BaseEstimator, TransformerMixin):
                 frame["book_doy_cos1"] = 1.0
                 frame["days_since_start"] = 0.0
 
-            # Logarithm transformation of LeadTime
-            if self.include_logleadtime and "LeadTime" in frame.columns:
-                lt = _num_series("LeadTime", 0.0)
-                lt_clipped = np.clip(lt, 0.0, None)
-                frame["LeadTime_log"] = np.log1p(lt_clipped)
-                frame["is_same_day_booking"] = ((lt == 0.0) | lt.isna()).astype("float64")
-            elif "LeadTime" in frame.columns:
-                frame["LeadTime_log"] = np.nan * np.zeros(len(frame), dtype="float64")
-                frame["is_same_day_booking"] = np.zeros(len(frame), dtype="float64")
+        # Logarithm transformation of LeadTime
+        if self.include_logleadtime and "LeadTime" in frame.columns:
+            lt = _num_series("LeadTime", 0.0)
+            lt_clipped = np.clip(lt.fillna(0.0), 0.0, None)
+            frame["LeadTime_log"] = np.log1p(lt_clipped)
+            frame["is_same_day_booking"] = ((lt == 0.0) | lt.isna()).astype("float64")
+        elif "LeadTime" in frame.columns:
+            frame["LeadTime_log"] = np.nan * np.zeros(len(frame), dtype="float64")
+            frame["is_same_day_booking"] = np.zeros(len(frame), dtype="float64")
+        else:
+            frame["LeadTime_log"] = np.zeros(len(frame), dtype="float64")
+            frame["is_same_day_booking"] = np.zeros(len(frame), dtype="float64")
+
+        # Booking-time domain features
+        weekend = _num_series("StaysInWeekendNights", 0.0).fillna(0.0)
+        week = _num_series("StaysInWeekNights", 0.0).fillna(0.0)
+        frame["total_nights"] = weekend + week
+        frame["weekend_ratio"] = weekend / np.maximum(frame["total_nights"], 1.0)
+        frame["is_weekend_only"] = ((weekend > 0.0) & (week == 0.0)).astype("float64")
+        frame["is_long_stay"] = (frame["total_nights"] >= 7.0).astype("float64")
+
+        adults = _num_series("Adults", 0.0).fillna(0.0)
+        children = _num_series("Children", 0.0).fillna(0.0)
+        babies = _num_series("Babies", 0.0).fillna(0.0)
+        frame["total_guests"] = adults + children + babies
+        frame["adults_ratio"] = adults / np.maximum(frame["total_guests"], 1.0)
+        frame["nights_x_guests"] = frame["total_nights"] * frame["total_guests"]
+        frame["has_children"] = (children > 0.0).astype("float64")
+        frame["has_babies"] = (babies > 0.0).astype("float64")
+
+        parking = _num_series("RequiredCarParkingSpaces", 0.0).fillna(0.0)
+        frame["has_parking"] = (parking > 0.0).astype("float64")
+
+        prev_canc = _num_series("PreviousCancellations", 0.0).fillna(0.0)
+        prev_booked = _num_series("PreviousBookingsNotCanceled", 0.0).fillna(0.0)
+        frame["prior_cancel_rate"] = prev_canc / np.maximum(prev_booked + 1.0, 1.0)
+
+        frame["has_agent"] = _non_empty_id_indicator("Agent", default_when_missing=1.0)
+
+        seg_norm = _cat_str_series("MarketSegment")
+        frame["is_direct_booking"] = (seg_norm == "Direct").astype("float64")
+        frame["is_complementary"] = (seg_norm == "Complementary").astype("float64")
+
+        meal_norm = _cat_str_series("Meal")
+        meal_map = {"SC": 0.0, "Undefined": 1.0, "BB": 1.0, "HB": 2.0, "FB": 3.0}
+        frame["board_level"] = meal_norm.map(meal_map).fillna(1.0).astype("float64")
+        frame["board_x_guests"] = frame["board_level"] * frame["total_guests"]
+
+        requests = np.clip(_num_series("TotalOfSpecialRequests", 0.0).fillna(0.0), 0.0, None)
+        frame["special_requests_per_guest"] = requests / np.maximum(frame["total_guests"], 1.0)
+
+        # PreviousBookingsNotCanceled numeric + log1p
+        frame["PreviousBookingsNotCanceled_log1p"] = np.log1p(np.clip(prev_booked, 0.0, None))
+        if "PreviousBookingsNotCanceled" in frame.columns:
+            frame["PreviousBookingsNotCanceled"] = prev_booked
+
+        # Clean up IsRepeatedGuest
+        if "IsRepeatedGuest" in frame.columns:
+            irg = frame["IsRepeatedGuest"]
+            if pd.api.types.is_numeric_dtype(irg):
+                frame["IsRepeatedGuest"] = irg.astype("float64")
             else:
-                frame["LeadTime_log"] = np.zeros(len(frame), dtype="float64")
-                frame["is_same_day_booking"] = np.zeros(len(frame), dtype="float64")
+                guest_map = {"Yes": 1.0, "No": 0.0, "yes": 1.0, "no": 0.0, 1: 1.0, 0: 0.0}
+                frame["IsRepeatedGuest"] = irg.map(guest_map).fillna(0.0).astype("float64")
 
-            # Booking-time domain features
-            weekend = _num_series("StaysInWeekendNights", 0.0).fillna(0.0)
-            week = _num_series("StaysInWeekNights", 0.0).fillna(0.0)
-            frame["total_nights"] = weekend + week
-            frame["weekend_ratio"] = weekend / np.maximum(frame["total_nights"], 1.0)
-
-            adults = _num_series("Adults", 0.0).fillna(0.0)
-            children = _num_series("Children", 0.0).fillna(0.0)
-            babies = _num_series("Babies", 0.0).fillna(0.0)
-            frame["total_guests"] = adults + children + babies
-            frame["has_children"] = (children > 0.0).astype("float64")
-
-            parking = _num_series("RequiredCarParkingSpaces", 0.0).fillna(0.0)
-            frame["has_parking"] = (parking > 0.0).astype("float64")
-
-            prev_canc = _num_series("PreviousCancellations", 0.0).fillna(0.0)
-            prev_booked = _num_series("PreviousBookingsNotCanceled", 0.0).fillna(0.0)
-            frame["prior_cancel_rate"] = prev_canc / np.maximum(prev_booked + 1.0, 1.0)
-
-            # Missing-agent indicator (Agent is 0 / NULL when absent)
-            if "Agent" in frame.columns:
-                agent_raw = frame["Agent"].astype("string").str.strip()
-                frame["has_agent"] = (
-                    agent_raw.notna()
-                    & (agent_raw != "")
-                    & (agent_raw != "NULL")
-                    & (agent_raw != "0")
-                    & (agent_raw.str.replace(".", "", regex=False) != "0")
-                ).astype("float64")
-            else:
-                frame["has_agent"] = np.ones(len(frame), dtype="float64")
-
-            # PreviousBookingsNotCanceled numeric + log1p
-            frame["PreviousBookingsNotCanceled_log1p"] = np.log1p(np.clip(prev_booked, 0.0, None))
-            if "PreviousBookingsNotCanceled" in frame.columns:
-                frame["PreviousBookingsNotCanceled"] = prev_booked
-
-            # Clean up IsRepeatedGuest
-            if "IsRepeatedGuest" in frame.columns:
-                irg = frame["IsRepeatedGuest"]
-                if pd.api.types.is_numeric_dtype(irg):
-                    frame["IsRepeatedGuest"] = irg.astype("float64")
-                else:
-                    guest_map = {"Yes": 1.0, "No": 0.0, "yes": 1.0, "no": 0.0, 1: 1.0, 0: 0.0}
-                    frame["IsRepeatedGuest"] = irg.map(guest_map).fillna(0.0).astype("float64")
+        # Interaction categoricals capture joint non-calendar rate-card segments.
+        if self.include_interactions:
+            room_norm = _cat_str_series("ReservedRoomType")
+            channel_norm = _cat_str_series("DistributionChannel")
+            frame["room_x_meal"] = (room_norm + "__" + meal_norm).astype("object")
+            frame["segment_x_room"] = (seg_norm + "__" + room_norm).astype("object")
+            frame["channel_x_segment"] = (channel_norm + "__" + seg_norm).astype("object")
 
         # Select engineered features and remaining original features.
         # Raw arrival-date columns are kept for tree/catboost/trend compatibility.
         engineered_cols = list(ENGINEERED_FEATURE_COLUMNS) + (
-            ["IsRepeatedGuest"] if "IsRepeatedGuest" in frame.columns else []
-        )
+            list(CATEGORICAL_INTERACTION_COLUMNS) if self.include_interactions else []
+        ) + (["IsRepeatedGuest"] if "IsRepeatedGuest" in frame.columns else [])
         engineered_set = set(engineered_cols)
         exclude_from_orig = {"arrival_date"}
         remaining_orig = [
@@ -1341,17 +1420,220 @@ class FeatureEngineeringTransformer(BaseEstimator, TransformerMixin):
         # transform() emits the engineered columns first, then every original
         # column it was given (minus the internal ``arrival_date`` helper).
         # Mirror that order. ``feature_names_in_`` is learned at fit time.
+        base = list(ENGINEERED_FEATURE_COLUMNS) + (
+            list(CATEGORICAL_INTERACTION_COLUMNS) if self.include_interactions else []
+        )
+        base_set = set(base)
         if input_features is not None:
             originals = [c for c in input_features]
         elif hasattr(self, "feature_names_in_"):
             originals = list(self.feature_names_in_)
         else:
-            return np.asarray(ENGINEERED_FEATURE_COLUMNS, dtype=object)
+            return np.asarray(base, dtype=object)
         return np.asarray(
-            list(ENGINEERED_FEATURE_COLUMNS)
-            + [c for c in originals if c not in ENGINEERED_FEATURE_COLUMNS and c != "arrival_date"],
+            base + [c for c in originals if c not in base_set and c != "arrival_date"],
             dtype=object,
         )
+
+
+def _normalize_te_keys(series: pd.Series) -> np.ndarray:
+    """Normalize a categorical/ID column to string keys for target encoding."""
+    s = series.astype("string").str.strip().fillna("__MISSING__")
+    s = s.replace(
+        {
+            "": "__MISSING__",
+            "NULL": "__MISSING__",
+            "nan": "__MISSING__",
+            "None": "__MISSING__",
+            "<NA>": "__MISSING__",
+        }
+    )
+    return s.to_numpy(dtype=object)
+
+
+def _smoothed_category_stats(
+    keys: np.ndarray,
+    target: np.ndarray,
+    smoothing: float,
+    global_mean: float,
+    global_median: float,
+) -> tuple[dict[str, float], dict[str, float], dict[str, float]]:
+    """Compute Bayesian-smoothed mean, median, and log1p(count) on one fold."""
+    finite = np.isfinite(target)
+    if not finite.any():
+        return {}, {}, {}
+    grp = (
+        pd.DataFrame({"k": keys[finite], "y": target[finite]})
+        .groupby("k", sort=False)["y"]
+        .agg(["count", "mean", "median"])
+    )
+    m = max(float(smoothing), 0.0)
+    counts = grp["count"].to_numpy(dtype="float64")
+    means = (counts * grp["mean"].to_numpy(dtype="float64") + m * global_mean) / np.maximum(
+        counts + m, 1e-12
+    )
+    medians = (counts * grp["median"].to_numpy(dtype="float64") + m * global_median) / np.maximum(
+        counts + m, 1e-12
+    )
+    freqs = np.log1p(counts)
+    idx = [str(k) for k in grp.index]
+    return (
+        dict(zip(idx, means.tolist(), strict=True)),
+        dict(zip(idx, medians.tolist(), strict=True)),
+        dict(zip(idx, freqs.tolist(), strict=True)),
+    )
+
+
+class FoldSafeTargetEncoder(BaseEstimator, TransformerMixin):
+    """Out-of-fold Bayesian-smoothed target encoder for high-cardinality columns.
+
+    During ``fit_transform(X, y)`` (called strictly on the active training fold
+    by scikit-learn ``Pipeline.fit``), each training row receives smoothed mean,
+    median, and log1p(count) computed *out-of-fold* from the remaining training
+    groups so a row (and its near-duplicates) never encodes its own target.
+    ``transform(X)`` uses the statistics fitted on the full active training fold.
+    """
+
+    def __init__(
+        self,
+        cols: tuple[str, ...] | list[str] = TARGET_ENCODED_COLUMNS,
+        smoothing: float = 50.0,
+        n_splits: int = 5,
+        random_state: int = 42,
+        enabled: bool = True,
+    ) -> None:
+        self.cols = cols
+        self.smoothing = smoothing
+        self.n_splits = n_splits
+        self.random_state = random_state
+        self.enabled = enabled
+
+    def fit(self, X: pd.DataFrame, y: Any = None) -> FoldSafeTargetEncoder:
+        frame = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        self.feature_names_in_ = np.asarray(frame.columns, dtype=object)
+        self.n_features_in_ = frame.shape[1]
+
+        if not self.enabled:
+            self.active_cols_: list[str] = []
+            self.mappings_: dict[
+                str, tuple[dict[str, float], dict[str, float], dict[str, float]]
+            ] = {}
+            self.global_mean_ = 0.0
+            self.global_median_ = 0.0
+            self.has_target_ = False
+            return self
+
+        self.active_cols_ = [c for c in self.cols if c in frame.columns]
+        if y is None:
+            self.mappings_ = {}
+            self.global_mean_ = 0.0
+            self.global_median_ = 0.0
+            self.has_target_ = False
+            return self
+
+        yt = np.asarray(y, dtype="float64")
+        finite = np.isfinite(yt)
+        self.global_mean_ = float(np.mean(yt[finite])) if finite.any() else 0.0
+        self.global_median_ = float(np.median(yt[finite])) if finite.any() else 0.0
+        self.has_target_ = True
+        self.mappings_ = {}
+        for col in self.active_cols_:
+            keys = _normalize_te_keys(frame[col])
+            self.mappings_[col] = _smoothed_category_stats(
+                keys, yt, self.smoothing, self.global_mean_, self.global_median_
+            )
+        return self
+
+    def fit_transform(self, X: pd.DataFrame, y: Any = None) -> pd.DataFrame:
+        self.fit(X, y)
+        frame = X.copy() if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        if not self.enabled or not self.has_target_ or not self.active_cols_:
+            return self.transform(frame)
+
+        yt = np.asarray(y, dtype="float64")
+        n_rows = len(frame)
+        mean_out = {
+            c: np.full(n_rows, self.global_mean_, dtype="float64") for c in self.active_cols_
+        }
+        med_out = {
+            c: np.full(n_rows, self.global_median_, dtype="float64") for c in self.active_cols_
+        }
+        freq_out = {c: np.zeros(n_rows, dtype="float64") for c in self.active_cols_}
+        key_cache = {c: _normalize_te_keys(frame[c]) for c in self.active_cols_}
+
+        # Keep near-duplicate bookings together inside inner target-encoding folds.
+        groups = near_duplicate_groups(frame)
+        n_unique = int(len(np.unique(groups))) if n_rows else 0
+        if n_rows >= 2 and self.n_splits >= 2:
+            if n_unique >= 2:
+                k_splits = min(self.n_splits, n_unique)
+                splits = GroupKFold(n_splits=k_splits).split(frame, yt, groups)
+            else:
+                k_splits = min(self.n_splits, n_rows)
+                splits = KFold(
+                    n_splits=k_splits, shuffle=True, random_state=self.random_state
+                ).split(frame, yt)
+
+            for tr_idx, va_idx in splits:
+                tr_y = yt[tr_idx]
+                tr_finite = np.isfinite(tr_y)
+                g_mean = float(np.mean(tr_y[tr_finite])) if tr_finite.any() else self.global_mean_
+                g_med = (
+                    float(np.median(tr_y[tr_finite])) if tr_finite.any() else self.global_median_
+                )
+                for col in self.active_cols_:
+                    m_map, md_map, f_map = _smoothed_category_stats(
+                        key_cache[col][tr_idx], tr_y, self.smoothing, g_mean, g_med
+                    )
+                    va_keys = pd.Series(key_cache[col][va_idx], dtype=object)
+                    mean_out[col][va_idx] = (
+                        va_keys.map(m_map).fillna(g_mean).to_numpy(dtype="float64")
+                    )
+                    med_out[col][va_idx] = (
+                        va_keys.map(md_map).fillna(g_med).to_numpy(dtype="float64")
+                    )
+                    freq_out[col][va_idx] = (
+                        va_keys.map(f_map).fillna(0.0).to_numpy(dtype="float64")
+                    )
+
+        for col in self.active_cols_:
+            frame[f"{col}__te_mean"] = pd.Series(mean_out[col], index=frame.index, dtype="float64")
+            frame[f"{col}__te_median"] = pd.Series(med_out[col], index=frame.index, dtype="float64")
+            frame[f"{col}__te_freq"] = pd.Series(freq_out[col], index=frame.index, dtype="float64")
+        return frame
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        check_is_fitted(self, ["mappings_", "active_cols_", "global_mean_", "global_median_"])
+        frame = X.copy() if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        if not self.enabled:
+            return frame
+        for col in self.active_cols_:
+            if col not in frame.columns:
+                frame[f"{col}__te_mean"] = np.full(len(frame), self.global_mean_, dtype="float64")
+                frame[f"{col}__te_median"] = np.full(
+                    len(frame), self.global_median_, dtype="float64"
+                )
+                frame[f"{col}__te_freq"] = np.zeros(len(frame), dtype="float64")
+                continue
+            keys = pd.Series(_normalize_te_keys(frame[col]), index=frame.index, dtype=object)
+            m_map, md_map, f_map = self.mappings_.get(col, ({}, {}, {}))
+            frame[f"{col}__te_mean"] = keys.map(m_map).fillna(self.global_mean_).astype("float64")
+            frame[f"{col}__te_median"] = (
+                keys.map(md_map).fillna(self.global_median_).astype("float64")
+            )
+            frame[f"{col}__te_freq"] = keys.map(f_map).fillna(0.0).astype("float64")
+        return frame
+
+    def get_feature_names_out(self, input_features: Any = None) -> np.ndarray:
+        if input_features is not None:
+            cols = [c for c in input_features]
+        elif hasattr(self, "feature_names_in_"):
+            cols = list(self.feature_names_in_)
+        else:
+            cols = []
+        active = getattr(self, "active_cols_", list(self.cols) if self.enabled else [])
+        te_cols = list(target_encoded_feature_names(active)) if self.enabled else []
+        return np.asarray(cols + [c for c in te_cols if c not in cols], dtype=object)
 
 # ---------------------------------------------------------------------------
 # CV splitters
