@@ -21,6 +21,7 @@ from sklearn.exceptions import NotFittedError
 from sklearn.linear_model import Ridge
 from sklearn.pipeline import Pipeline
 
+from hotel_booking.data.validate import EXPECTED_COLUMNS
 from hotel_booking.preprocessing.leakage import (
     BlockVarianceBalancer,
     FeatureEngineeringTransformer,
@@ -41,7 +42,58 @@ from hotel_booking.regression.runner import (
     split_feature_types,
     train_groups,
 )
-from tests.test_regression import _synthetic_frame
+
+
+def _synthetic_frame(n_rows: int = 180, seed: int = 42) -> pd.DataFrame:
+    """Build a small frame with the full H2 schema and a learnable ADR signal."""
+    rng = np.random.default_rng(seed)
+    lead_time = rng.integers(0, 300, n_rows)
+    nights = rng.integers(0, 10, n_rows)
+    adults = rng.integers(1, 4, n_rows)
+    frame = pd.DataFrame(
+        {
+            "IsCanceled": rng.integers(0, 2, n_rows),
+            "LeadTime": lead_time,
+            "ArrivalDateYear": rng.choice([2015, 2016, 2017], n_rows),
+            "ArrivalDateMonth": rng.choice(["January", "March", "July", "December"], n_rows),
+            "ArrivalDateWeekNumber": rng.integers(1, 52, n_rows),
+            "ArrivalDateDayOfMonth": rng.integers(1, 28, n_rows),
+            "StaysInWeekendNights": rng.integers(0, 4, n_rows),
+            "StaysInWeekNights": nights,
+            "Adults": adults,
+            "Children": rng.integers(0, 3, n_rows),
+            "Babies": rng.integers(0, 2, n_rows),
+            "Meal": rng.choice(["BB", "HB", "SC"], n_rows),
+            "Country": rng.choice(["PRT", "GBR", "FRA", "ESP"], n_rows),
+            "MarketSegment": rng.choice(["Online TA", "Direct", "Groups"], n_rows),
+            "DistributionChannel": rng.choice(["TA/TO", "Direct", "Corporate"], n_rows),
+            "IsRepeatedGuest": rng.integers(0, 2, n_rows),
+            "PreviousCancellations": rng.integers(0, 5, n_rows),
+            "PreviousBookingsNotCanceled": rng.integers(0, 5, n_rows),
+            "ReservedRoomType": rng.choice(["A", "D", "E"], n_rows),
+            "AssignedRoomType": rng.choice(["A", "D", "E"], n_rows),
+            "BookingChanges": rng.integers(0, 5, n_rows),
+            "DepositType": rng.choice(["No Deposit", "Non Refund"], n_rows),
+            "Agent": rng.integers(1, 200, n_rows),
+            "Company": rng.integers(0, 50, n_rows),
+            "DaysInWaitingList": rng.integers(0, 20, n_rows),
+            "CustomerType": rng.choice(["Transient", "Contract", "Group"], n_rows),
+            "RequiredCarParkingSpaces": rng.integers(0, 2, n_rows),
+            "TotalOfSpecialRequests": rng.integers(0, 4, n_rows),
+            "ReservationStatus": rng.choice(["Check-Out", "Canceled"], n_rows),
+            "ReservationStatusDate": "2017-01-01",
+        }
+    )
+    adr = (
+        60.0
+        + 0.15 * lead_time
+        + 8.0 * nights
+        + 12.0 * adults
+        + 25.0 * (frame["ArrivalDateMonth"] == "July")
+        + rng.normal(0, 3, n_rows)
+    )
+    frame["ADR"] = np.round(np.clip(adr, 5.0, 400.0), 2)
+    return frame[list(EXPECTED_COLUMNS)]
 
 
 def _chronological_frame(n_rows: int = 240, seed: int = 7) -> pd.DataFrame:
