@@ -1,0 +1,253 @@
+"""Automated data-leakage guard tests for the ADR regression pipeline.
+
+Covers:
+1. Disjointness, near-duplicate group isolation, and strict chronology in
+   ``split_data`` and ``ForwardChainingSplit``.
+2. Unfitted guard (``NotFittedError``) across custom transformers.
+3. Canary / invariance checks verifying that extreme mutations to validation
+   or holdout features/targets never alter fitted training-fold parameters.
+4. Ensemble fold-isolation checks for ``L1SimplexBlender`` and
+   ``_ForwardChainingOOFStacking`` inside ``cross_validate_pipeline``.
+5. Correctness of ``has_parking`` from ``RequiredCarParkingSpaces``.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytest
+from sklearn.base import clone
+from sklearn.exceptions import NotFittedError
+from sklearn.linear_model import Ridge
+from sklearn.pipeline import Pipeline
+
+from hotel_booking.preprocessing.leakage import (
+    BlockVarianceBalancer,
+    FeatureEngineeringTransformer,
+    ForwardChainingSplit,
+    NativeCategoricalCaster,
+    NativeCategoricalEncoder,
+    NativeToCatBoostText,
+    QuantileClipper,
+    arrival_dates_from_features,
+    near_duplicate_groups,
+)
+from hotel_booking.regression.runner import (
+    L1SimplexBlender,
+    _ForwardChainingOOFStacking,
+    get_feature_columns,
+    make_pipeline,
+    split_data,
+    split_feature_types,
+    train_groups,
+)
+from tests.test_regression import _synthetic_frame
+
+
+def _chronological_frame(n_rows: int = 240, seed: int = 7) -> pd.DataFrame:
+    """Create a synthetic frame with ordered arrival dates across 2015-2017."""
+    frame = _synthetic_frame(n_rows=n_rows, seed=seed)
+    dates = pd.date_range("2015-07-01", periods=n_rows, freq="3D")
+    frame["ArrivalDateYear"] = dates.year
+    frame["ArrivalDateMonth"] = dates.strftime("%B")
+    frame["ArrivalDateDayOfMonth"] = dates.day
+    return frame
+
+
+class TestSplitDisjointnessAndChronology:
+    def test_split_data_chronological_and_near_duplicate_disjoint(self) -> None:
+        frame = _chronological_frame(n_rows=200, seed=11)
+        # Inject a near-duplicate booking at the cut boundary with a altered
+        # peripheral column (TotalOfSpecialRequests) to ensure grouping holds.
+        row_cut = frame.iloc[160].copy()
+        row_dup = row_cut.copy()
+        row_dup["TotalOfSpecialRequests"] = int(row_cut["TotalOfSpecialRequests"]) + 2
+        frame = pd.concat([frame, pd.DataFrame([row_dup])], ignore_index=True)
+
+        feature_cols = get_feature_columns(frame)
+        X = frame[feature_cols].copy()
+        y = frame["ADR"].astype("float64")
+
+        X_train, X_test, y_train, y_test = split_data(X, y, test_size=0.2, seed=42)
+
+        assert set(X_train.index).isdisjoint(set(X_test.index))
+        assert len(X_train) + len(X_test) == len(X)
+        assert len(y_train) == len(X_train)
+        assert len(y_test) == len(X_test)
+
+        train_dates = arrival_dates_from_features(X_train)
+        test_dates = arrival_dates_from_features(X_test)
+        assert train_dates is not None and test_dates is not None
+        assert train_dates.max() < test_dates.min()
+
+        groups = near_duplicate_groups(X)
+        train_grp = set(np.unique(groups[X.index.get_indexer(X_train.index)]))
+        test_grp = set(np.unique(groups[X.index.get_indexer(X_test.index)]))
+        assert train_grp.isdisjoint(test_grp)
+
+    def test_forward_chaining_split_strict_temporal_and_group_disjoint(self) -> None:
+        frame = _chronological_frame(n_rows=180, seed=19)
+        feature_cols = get_feature_columns(frame)
+        X = frame[feature_cols].copy()
+        # Duplicate a booking across time (same stay key, different Agent)
+        X_dup = X.iloc[[40]].copy()
+        X_dup["Agent"] = 999
+        X = pd.concat([X, X_dup], ignore_index=True)
+        y = pd.Series(np.linspace(50.0, 200.0, len(X)))
+
+        dates = arrival_dates_from_features(X)
+        assert dates is not None
+        groups = near_duplicate_groups(X)
+        splitter = ForwardChainingSplit(dates, n_splits=5)
+
+        folds = list(splitter.split(X, y, groups))
+        assert len(folds) == 5
+        for train_idx, val_idx in folds:
+            assert dates.iloc[train_idx].max() < dates.iloc[val_idx].min()
+            assert set(groups[train_idx]).isdisjoint(set(groups[val_idx]))
+
+
+class TestUnfittedGuards:
+    def test_unfitted_transformers_raise_not_fitted_error(self) -> None:
+        frame = _chronological_frame(n_rows=20)
+        feature_cols = get_feature_columns(frame)
+        X = frame[feature_cols]
+
+        with pytest.raises(NotFittedError):
+            FeatureEngineeringTransformer().transform(X)
+        with pytest.raises(NotFittedError):
+            NativeCategoricalCaster(["Country"]).transform(X)
+        with pytest.raises(NotFittedError):
+            NativeCategoricalEncoder().transform(X)
+        with pytest.raises(NotFittedError):
+            NativeToCatBoostText().transform(X)
+        with pytest.raises(NotFittedError):
+            QuantileClipper().transform(np.ones((5, 3)))
+        with pytest.raises(NotFittedError):
+            BlockVarianceBalancer().transform(np.ones((5, 3)))
+
+
+class TestCanaryInvariance:
+    def test_pipeline_fit_invariant_to_validation_and_holdout_mutations(self) -> None:
+        frame = _chronological_frame(n_rows=150, seed=23)
+        feature_cols = get_feature_columns(frame)
+        X = frame[feature_cols].copy()
+        y = frame["ADR"].astype("float64")
+
+        X_train, X_holdout, y_train, y_holdout = split_data(X, y, test_size=0.2, seed=42)
+        groups_clean = train_groups(X, X_train)
+
+        # Mutate holdout with extreme values, unseen categories, and year 2099
+        X_mut = X.copy()
+        holdout_pos = X.index.get_indexer(X_holdout.index)
+        X_mut.iloc[holdout_pos, X_mut.columns.get_loc("LeadTime")] = 1_000_000.0
+        X_mut.iloc[holdout_pos, X_mut.columns.get_loc("ArrivalDateYear")] = 2099
+        X_mut.iloc[holdout_pos, X_mut.columns.get_loc("Country")] = "ZZZ_UNSEEN"
+        y_mut = y.copy()
+        y_mut.iloc[holdout_pos] = 9_999_999.0
+
+        X_train_mut = X_mut.loc[X_train.index]
+        groups_mut = train_groups(X_mut, X_train_mut)
+        np.testing.assert_array_equal(groups_clean, groups_mut)
+
+        num_cols, cat_cols = split_feature_types(X_train, feature_cols)
+        pipe_clean = make_pipeline(Ridge(alpha=10.0), num_cols, cat_cols, model_name="Ridge")
+        pipe_mut = clone(pipe_clean)
+
+        # Fit on first 80 rows of train, probe on fixed subset
+        X_fold = X_train.iloc[:80]
+        y_fold = y_train.iloc[:80]
+        X_probe = X_train.iloc[80:95]
+
+        pipe_clean.fit(X_fold, y_fold)
+        pipe_mut.fit(X_train_mut.iloc[:80], y_mut.loc[X_fold.index])
+
+        fe_clean = pipe_clean.named_steps["features"]
+        fe_mut = pipe_mut.named_steps["features"]
+        assert fe_clean._train_min_arrival_ == fe_mut._train_min_arrival_
+
+        pre_clean = pipe_clean.named_steps["preprocessor"]
+        pre_mut = pipe_mut.named_steps["preprocessor"]
+        np.testing.assert_allclose(
+            pre_clean.named_transformers_["num"].named_steps["scaler"].center_,
+            pre_mut.named_transformers_["num"].named_steps["scaler"].center_,
+        )
+        np.testing.assert_allclose(
+            pipe_clean.predict(X_probe),
+            pipe_mut.predict(X_probe),
+        )
+
+
+class TestEnsembleFoldIsolation:
+    def test_blender_and_stacker_isolated_from_outer_val_fold_mutations(self) -> None:
+        frame = _chronological_frame(n_rows=180, seed=31)
+        feature_cols = get_feature_columns(frame)
+        X = frame[feature_cols].copy()
+        y = frame["ADR"].astype("float64")
+        num_cols, cat_cols = split_feature_types(X, feature_cols)
+
+        def make_bases() -> list[tuple[str, Pipeline]]:
+            p1 = make_pipeline(Ridge(alpha=1.0), num_cols, cat_cols, model_name="Ridge")
+            p2 = make_pipeline(Ridge(alpha=50.0), num_cols, cat_cols, model_name="Ridge")
+            return [("ridge1", p1), ("ridge2", p2)]
+
+        dates = arrival_dates_from_features(X)
+        assert dates is not None
+        splitter = ForwardChainingSplit(dates, n_splits=3)
+        train_idx, val_idx = next(splitter.split(X, y))
+
+        # Construct ensembles with full-length dummy precomputed OOF to ensure
+        # outer CV folds (subset length < full length) NEVER reuse full-train OOF.
+        dummy_oof = np.full((len(X), 2), 12345.0, dtype="float64")
+        dummy_mask = np.ones(len(X), dtype=bool)
+
+        blender_a = L1SimplexBlender(
+            estimators=make_bases(),
+            n_splits=2,
+            seed=42,
+            oof_matrix=dummy_oof,
+            oof_valid_mask=dummy_mask,
+        )
+        blender_b = clone(blender_a)
+
+        stacker_a = _ForwardChainingOOFStacking(
+            estimators=make_bases(),
+            final_estimator=Ridge(alpha=10.0, positive=True),
+            n_splits=2,
+            seed=42,
+            oof_matrix=dummy_oof,
+            oof_valid_mask=dummy_mask,
+        )
+        stacker_b = clone(stacker_a)
+
+        # Mutate outer validation fold wildly for run B
+        X_mut = X.copy()
+        y_mut = y.copy()
+        X_mut.iloc[val_idx, X_mut.columns.get_loc("LeadTime")] = 99999.0
+        y_mut.iloc[val_idx] = -50000.0
+
+        blender_a.fit(X.iloc[train_idx], y.iloc[train_idx])
+        blender_b.fit(X_mut.iloc[train_idx], y_mut.iloc[train_idx])
+        np.testing.assert_allclose(blender_a.weights_, blender_b.weights_)
+        assert blender_a.oof_valid_rows_ < len(train_idx)
+
+        stacker_a.fit(X.iloc[train_idx], y.iloc[train_idx])
+        stacker_b.fit(X_mut.iloc[train_idx], y_mut.iloc[train_idx])
+        np.testing.assert_allclose(
+            stacker_a.final_estimator_.coef_,
+            stacker_b.final_estimator_.coef_,
+        )
+        assert stacker_a.oof_valid_rows_ < len(train_idx)
+
+
+class TestFeatureEngineeringFixes:
+    def test_has_parking_reads_required_car_parking_spaces(self) -> None:
+        frame = _chronological_frame(n_rows=10, seed=5)
+        frame["RequiredCarParkingSpaces"] = [0, 1, 2, 0, 0, 1, 0, 3, 0, 0]
+        feature_cols = get_feature_columns(frame)
+        X = frame[feature_cols]
+
+        fe = FeatureEngineeringTransformer()
+        out = fe.fit_transform(X)
+        expected = np.array([0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0])
+        np.testing.assert_array_equal(out["has_parking"].to_numpy(), expected)

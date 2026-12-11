@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import os
 import time
+import zlib
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -240,6 +241,7 @@ def available_model_factories() -> dict[str, Callable[..., Any]]:
             "n_jobs": -1,
             "tree_method": "hist",
             "objective": "reg:absoluteerror",
+            "enable_categorical": True,
         }
         if cuda_available():
             # Colab GPU runtime: hist + cuda; CPU fallback is the default path.
@@ -594,19 +596,13 @@ def split_data(
 
 
 def train_groups(X: pd.DataFrame, X_train: pd.DataFrame) -> np.ndarray:
-    """Return duplicate group ids for the training rows of *X*.
+    """Return duplicate group ids for *X_train* without touching holdout rows.
 
-    Group ids are hashed once on the whole feature frame and then sliced to the
-    training rows, so every exact duplicate booking shares one id.     Folds built
-    from these ids cannot put a booking in both the fitting and validation part.
-    Uses ``near_duplicate_groups`` (the same stay key as ``split_data``), so a
-    near-duplicate cannot straddle a fold either.
+    Uses ``near_duplicate_groups`` (the same stay key as ``split_data``) on
+    ``X_train`` directly, so fold splitting never inspects the holdout frame.
     """
-    # Group ids are hashed once on the whole feature frame and then sliced to
-    # the training rows, so ids are deterministic and independent of row order.
-    groups = near_duplicate_groups(X)
-    train_groups_arr = groups[X.index.get_indexer(X_train.index)]
-    return train_groups_arr
+    del X  # Kept in signature for caller/test compatibility.
+    return near_duplicate_groups(X_train)
 
 
 def split_feature_types(
@@ -1321,11 +1317,14 @@ class WeightedAverageRegressor(RegressorMixin, BaseEstimator):
         self.weights = weights
 
     def fit(self, X: Any, y: Any) -> WeightedAverageRegressor:
-        for _, estimator in self.estimators:
-            estimator.fit(X, y)
+        fitted_estimators: list[tuple[str, Any]] = []
+        for name, estimator in self.estimators:
+            est = clone(estimator)
+            est.fit(X, y)
+            fitted_estimators.append((name, est))
         # Fitted attribute required by sklearn's ``check_is_fitted``.
-        self.estimators_ = list(self.estimators)
-        self.n_features_in_ = np.asarray(X).shape[1]
+        self.estimators_ = fitted_estimators
+        self.n_features_in_ = X.shape[1] if hasattr(X, "shape") else np.asarray(X).shape[1]
         return self
 
     def predict(self, X: Any) -> np.ndarray:
@@ -1510,6 +1509,96 @@ def best_per_model_configs(
     return bases
 
 
+def _target_crc32(target: np.ndarray) -> int:
+    return int(zlib.crc32(np.ascontiguousarray(target, dtype="float64").tobytes()))
+
+
+def _compute_forward_chaining_oof(
+    estimators: list[tuple[str, Any]] | None,
+    X: Any,
+    y: Any,
+    *,
+    n_splits: int = 5,
+    seed: int = SEED,
+    groups: Any = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Forward-chaining, group-disjoint OOF predictions on *X*/*y* rows."""
+    from hotel_booking.preprocessing.leakage import (
+        ForwardChainingSplit as _FCS,
+    )
+    from hotel_booking.preprocessing.leakage import (
+        arrival_dates_from_features as _dates,
+    )
+
+    frame = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+    target = np.asarray(y, dtype="float64")
+    if groups is not None and len(groups) == len(frame):
+        group_arr: np.ndarray | None = np.asarray(groups)
+    elif isinstance(X, pd.DataFrame):
+        # Outer CV folds have fewer rows than full X_train; recompute stay
+        # groups on the active fold so inner OOF stays strictly group-disjoint.
+        group_arr = near_duplicate_groups(frame)
+    else:
+        group_arr = None
+    dates = _dates(frame) if isinstance(X, pd.DataFrame) else None
+    matrix = np.full((len(frame), len(estimators or [])), np.nan)
+    if dates is not None:
+        splitter: Any = _FCS(dates, n_splits=int(n_splits))
+    else:
+        splitter = get_cv_splitter(
+            "regression",
+            n_splits=int(n_splits),
+            seed=int(seed),
+            group_aware=group_arr is not None,
+        )
+    for train_idx, val_idx in splitter.split(frame, target, group_arr):
+        if group_arr is not None:
+            assert_disjoint_splits(
+                group_arr[train_idx],
+                group_arr[val_idx],
+                label_a="stacking train window",
+                label_b="stacking validation block",
+            )
+        for j, (_, est) in enumerate(estimators or []):
+            fold_est = clone(est)
+            fold_est.fit(frame.iloc[train_idx], target[train_idx])
+            matrix[val_idx, j] = np.asarray(
+                fold_est.predict(frame.iloc[val_idx]), dtype="float64"
+            )
+    valid = np.isfinite(matrix).all(axis=1) & np.isfinite(target)
+    return matrix, valid
+
+
+def _resolve_oof_for_fit(
+    estimators: list[tuple[str, Any]] | None,
+    X: Any,
+    y: Any,
+    *,
+    n_splits: int,
+    seed: int,
+    groups: Any,
+    oof_matrix: Any,
+    oof_valid_mask: Any,
+    oof_target_crc: int | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Reuse precomputed OOF only for exact full-train refits; recompute otherwise."""
+    target = np.asarray(y, dtype="float64")
+    if (
+        oof_matrix is not None
+        and np.asarray(oof_matrix).shape == (len(target), len(estimators or []))
+        and (oof_target_crc is None or _target_crc32(target) == int(oof_target_crc))
+    ):
+        matrix = np.asarray(oof_matrix, dtype="float64")
+        if oof_valid_mask is not None and len(oof_valid_mask) == len(target):
+            valid = np.asarray(oof_valid_mask, dtype=bool)
+        else:
+            valid = np.isfinite(matrix).all(axis=1) & np.isfinite(target)
+        return matrix, valid
+    return _compute_forward_chaining_oof(
+        estimators, X, y, n_splits=n_splits, seed=seed, groups=groups
+    )
+
+
 class _ForwardChainingOOFStacking(BaseEstimator, RegressorMixin):
     """Stacking wrapper with forward-chaining, group-disjoint OOF meta-features.
 
@@ -1519,19 +1608,13 @@ class _ForwardChainingOOFStacking(BaseEstimator, RegressorMixin):
     Forward chaining is therefore applied one level up, where it belongs:
 
     1. ``fit`` runs its own forward-chaining, group-disjoint OOF loop over
-       the exact rows it is handed (``_oofs`` below): every base model is
-       cloned and fit on the expanding train window, then predicts the next
-       block. No row ever trains its own meta-feature.
-    2. The meta-learner (HuberRegressor, MAE-robust) is fit on the valid
-       OOF rows only. Rows in the first forward block have no OOF
-       prediction and are excluded from meta-training, never leaked in.
+       the exact rows it is handed: every base model is cloned and fit on the
+       expanding train window, then predicts the next block. No row ever
+       trains its own meta-feature.
+    2. The meta-learner is fit on the valid OOF rows only. Rows in the first
+       forward block have no OOF prediction and are excluded from
+       meta-training, never leaked in.
     3. Base models are refit on all handed rows for inference.
-
-    Because ``fit`` recomputes OOF on whatever rows the outer CV hands it,
-    the wrapper is safe under ``cross_validate_pipeline`` refits (outer
-    folds, holdout refit) — there is no stored full-train mask to mismatch.
-    The standalone OOF matrix in ``run_ensembles`` is used only for the L1
-    blending weights; this class always recomputes its own.
     """
 
     def __init__(
@@ -1544,77 +1627,41 @@ class _ForwardChainingOOFStacking(BaseEstimator, RegressorMixin):
         groups: Any = None,
         oof_matrix: Any = None,
         oof_valid_mask: Any = None,
+        oof_target_crc: int | None = None,
     ) -> None:
         self.estimators = estimators
         self.final_estimator = final_estimator
         self.n_splits = n_splits
         self.seed = seed
         self.groups = groups
-        # Precomputed forward-chain OOF (same rows ORDER as X handed to fit
-        # on the full training frame). When given and the row count matches,
-        # fit() reuses it instead of recomputing OOF per base model; the
-        # outer-CV fold subsets (row count differs) always recompute.
         self.oof_matrix = oof_matrix
         self.oof_valid_mask = oof_valid_mask
+        self.oof_target_crc = oof_target_crc
 
     def _oofs(self, X: Any, y: Any) -> tuple[np.ndarray, np.ndarray]:
         """Forward-chaining, group-disjoint OOF predictions on *X*/*y* rows."""
-        from hotel_booking.preprocessing.leakage import (
-            ForwardChainingSplit as _FCS,
+        return _compute_forward_chaining_oof(
+            self.estimators,
+            X,
+            y,
+            n_splits=self.n_splits,
+            seed=self.seed,
+            groups=self.groups,
         )
-        from hotel_booking.preprocessing.leakage import (
-            arrival_dates_from_features as _dates,
-        )
-
-        frame = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
-        target = np.asarray(y, dtype="float64")
-        groups = None if self.groups is None else np.asarray(self.groups)
-        # Groups must align with the rows handed to fit(); a length mismatch
-        # (outer-CV fold subset) means the stored groups do not apply.
-        if groups is not None and len(groups) != len(frame):
-            groups = None
-        dates = _dates(frame) if isinstance(X, pd.DataFrame) else None
-        matrix = np.full((len(frame), len(self.estimators or [])), np.nan)
-        if dates is not None:
-            splitter: Any = _FCS(dates, n_splits=int(self.n_splits))
-        else:
-            splitter = get_cv_splitter(
-                "regression",
-                n_splits=int(self.n_splits),
-                seed=int(self.seed),
-                group_aware=groups is not None,
-            )
-        for train_idx, val_idx in splitter.split(frame, target, groups):
-            if groups is not None:
-                assert_disjoint_splits(
-                    groups[train_idx],
-                    groups[val_idx],
-                    label_a="stacking train window",
-                    label_b="stacking validation block",
-                )
-            for j, (_, est) in enumerate(self.estimators or []):
-                fold_est = clone(est)
-                fold_est.fit(frame.iloc[train_idx], target[train_idx])
-                matrix[val_idx, j] = np.asarray(
-                    fold_est.predict(frame.iloc[val_idx]), dtype="float64"
-                )
-        valid = np.isfinite(matrix).all(axis=1) & np.isfinite(target)
-        return matrix, valid
 
     def fit(self, X: Any, y: Any) -> "_ForwardChainingOOFStacking":
         target = np.asarray(y, dtype="float64")
-        precomputed = self.oof_matrix
-        if (
-            precomputed is not None
-            and np.asarray(precomputed).shape == (len(target), len(self.estimators or []))
-        ):
-            matrix = np.asarray(precomputed, dtype="float64")
-            if self.oof_valid_mask is not None and len(self.oof_valid_mask) == len(target):
-                valid = np.asarray(self.oof_valid_mask, dtype=bool)
-            else:
-                valid = np.isfinite(matrix).all(axis=1) & np.isfinite(target)
-        else:
-            matrix, valid = self._oofs(X, y)
+        matrix, valid = _resolve_oof_for_fit(
+            self.estimators,
+            X,
+            y,
+            n_splits=self.n_splits,
+            seed=self.seed,
+            groups=self.groups,
+            oof_matrix=self.oof_matrix,
+            oof_valid_mask=self.oof_valid_mask,
+            oof_target_crc=self.oof_target_crc,
+        )
         self.oof_valid_rows_ = int(valid.sum())
         self.final_estimator_ = clone(self.final_estimator)
         self.final_estimator_.fit(matrix[valid], target[valid])
@@ -1636,6 +1683,67 @@ class _ForwardChainingOOFStacking(BaseEstimator, RegressorMixin):
             [np.asarray(est.predict(X), dtype="float64") for _, est in self.estimators_]
         )
         return np.asarray(self.final_estimator_.predict(base_preds), dtype="float64")
+
+
+class L1SimplexBlender(BaseEstimator, RegressorMixin):
+    """Fold-local L1-simplex blending over forward-chaining group-disjoint OOF.
+
+    Weights are learned inside ``fit(X, y)`` exclusively on inner OOF
+    predictions of the handed training rows, so outer CV validation folds
+    never influence the blend weights.
+    """
+
+    def __init__(
+        self,
+        estimators: list[tuple[str, Any]] | None = None,
+        *,
+        n_splits: int = 5,
+        seed: int = SEED,
+        groups: Any = None,
+        oof_matrix: Any = None,
+        oof_valid_mask: Any = None,
+        oof_target_crc: int | None = None,
+    ) -> None:
+        self.estimators = estimators
+        self.n_splits = n_splits
+        self.seed = seed
+        self.groups = groups
+        self.oof_matrix = oof_matrix
+        self.oof_valid_mask = oof_valid_mask
+        self.oof_target_crc = oof_target_crc
+
+    def fit(self, X: Any, y: Any) -> "L1SimplexBlender":
+        target = np.asarray(y, dtype="float64")
+        matrix, valid = _resolve_oof_for_fit(
+            self.estimators,
+            X,
+            y,
+            n_splits=self.n_splits,
+            seed=self.seed,
+            groups=self.groups,
+            oof_matrix=self.oof_matrix,
+            oof_valid_mask=self.oof_valid_mask,
+            oof_target_crc=self.oof_target_crc,
+        )
+        self.oof_valid_rows_ = int(valid.sum())
+        self.weights_ = _l1_simplex_weights(matrix[valid], target[valid])
+        self.estimators_ = []
+        for name, est in self.estimators or []:
+            fitted = clone(est)
+            fitted.fit(X, y)
+            self.estimators_.append((name, fitted))
+        self.n_features_in_ = (
+            X.shape[1] if hasattr(X, "shape") else len(self.estimators_ or [])
+        )
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        if getattr(self, "estimators_", None) is None:
+            raise RuntimeError("L1SimplexBlender is not fitted")
+        base_preds = np.column_stack(
+            [np.asarray(est.predict(X), dtype="float64") for _, est in self.estimators_]
+        )
+        return base_preds @ np.asarray(self.weights_, dtype="float64")
 
 
 
@@ -1839,36 +1947,41 @@ def run_ensembles(
         model_family_from_name("VotingRegressor"),
     )
 
-    print("[ensemble] StackingRegressor (forward-chain OOF, Huber meta-learner)")
+    target_crc = _target_crc32(target) if oof_matrix.size else None
+
+    print("[ensemble] StackingRegressor (forward-chain OOF, non-negative Ridge meta-learner)")
     stacking = _ForwardChainingOOFStacking(
         estimators=fresh_bases(),
-        final_estimator=HuberRegressor(alpha=10.0, max_iter=500),
+        final_estimator=Ridge(alpha=100.0, positive=True, random_state=seed),
         n_splits=n_splits,
         seed=seed,
         groups=groups,
-        # Reuse the single forward-chain OOF computed above for blending:
-        # the stacking fit on the full training frame no longer recomputes
-        # OOF predictions per base model. Outer-CV fold subsets still
-        # recompute inside fit() (row-count mismatch), so no leakage.
         oof_matrix=oof_matrix if oof_matrix.size else None,
         oof_valid_mask=valid if oof_matrix.size else None,
+        oof_target_crc=target_crc,
     )
     _evaluate(
         "StackingRegressor",
         stacking,
         {
             "estimators": [name for name, _ in base_estimators],
-            "final_estimator": "HuberRegressor",
+            "final_estimator": "Ridge(alpha=100.0, positive=True)",
             "cv": "forward_chaining_group_disjoint_oof",
             "meta_rows": int(valid.sum()),
         },
         model_family_from_name("StackingRegressor"),
     )
 
-    print("[ensemble] WeightedBlending (L1 simplex on forward-chain OOF)")
+    print("[ensemble] WeightedBlending (fold-local L1 simplex on forward-chain OOF)")
     weights = _l1_simplex_weights(oof_matrix, target)
-    blender = WeightedAverageRegressor(
-        estimators=fresh_bases(), weights=[float(w) for w in weights]
+    blender = L1SimplexBlender(
+        estimators=fresh_bases(),
+        n_splits=n_splits,
+        seed=seed,
+        groups=groups,
+        oof_matrix=oof_matrix if oof_matrix.size else None,
+        oof_valid_mask=valid if oof_matrix.size else None,
+        oof_target_crc=target_crc,
     )
     _evaluate(
         "WeightedBlending",
@@ -1876,7 +1989,7 @@ def run_ensembles(
         {
             "estimators": list(top.keys()),
             "weights": [round(float(w), 6) for w in weights],
-            "optimization": "l1_simplex_on_forward_chain_oof",
+            "optimization": "fold_local_l1_simplex_on_forward_chain_oof",
             "meta_rows": int(valid.sum()),
         },
         model_family_from_name("WeightedBlending"),

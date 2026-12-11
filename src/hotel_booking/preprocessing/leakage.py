@@ -10,6 +10,7 @@ from sklearn.feature_selection import (
     SelectKBest,
     f_regression,
     mutual_info_classif,
+    mutual_info_regression,
 )
 from sklearn.impute import SimpleImputer
 from sklearn.model_selection import (
@@ -176,27 +177,6 @@ def near_duplicate_groups(frame: pd.DataFrame) -> np.ndarray:
     hashed = pd.util.hash_pandas_object(frame[available], index=False)
     codes, _ = pd.factorize(hashed, sort=False)
     return codes.astype("int64")
-
-_MONTH_NUMBERS = {
-    name: index
-    for index, name in enumerate(
-        (
-            "January",
-            "February",
-            "March",
-            "April",
-            "May",
-            "June",
-            "July",
-            "August",
-            "September",
-            "October",
-            "November",
-            "December",
-        ),
-        start=1,
-    )
-}
 
 def arrival_dates_from_features(frame: pd.DataFrame) -> pd.Series | None:
     """Reconstruct the stay date from the arrival columns in the feature frame.
@@ -649,6 +629,7 @@ class QuantileClipper(BaseEstimator, TransformerMixin):
         return self
 
     def transform(self, X: Any) -> np.ndarray:
+        check_is_fitted(self, "lower_")
         values = np.asarray(X, dtype="float64")
         return np.clip(values, self.lower_, self.upper_)
 
@@ -682,8 +663,8 @@ class BlockVarianceBalancer(BaseEstimator, TransformerMixin):
         n_features = values.shape[1]
         if 0 < self.n_numeric < n_features:
             blocks = [
-                np.arange(0, self.numeric),
-                np.arange(self.numeric, n_features),
+                np.arange(0, self.n_numeric),
+                np.arange(self.n_numeric, n_features),
             ]
         else:
             blocks = [np.arange(n_features)]
@@ -699,6 +680,7 @@ class BlockVarianceBalancer(BaseEstimator, TransformerMixin):
         return self
 
     def transform(self, X: Any) -> np.ndarray:
+        check_is_fitted(self, "weights_")
         return np.asarray(X, dtype="float64") * self.weights_
 
     def get_feature_names_out(self, input_features: Any = None) -> np.ndarray:
@@ -1038,7 +1020,9 @@ def select_k_best_features(
     X: pd.DataFrame | np.ndarray,
     y: pd.Series | np.ndarray,
     k: int,
-    score_func: Literal["f_regression", "mutual_info_classif"] = "f_regression",
+    score_func: Literal[
+        "f_regression", "mutual_info_classif", "mutual_info_regression"
+    ] = "f_regression",
 ) -> SelectKBest:
     """Select *k* best features using the given scoring function.
 
@@ -1050,10 +1034,10 @@ def select_k_best_features(
         Feature matrix.
     y : pd.Series or np.ndarray
         Target vector (class labels for ``mutual_info_classif``, numeric for
-        ``f_regression``).
+        ``f_regression`` / ``mutual_info_regression``).
     k : int
         Number of top features to select. Must be in ``[1, X.shape[1]]``.
-    score_func : {"f_regression", "mutual_info_classif"}
+    score_func : {"f_regression", "mutual_info_classif", "mutual_info_regression"}
         Scoring function to determine feature importance.
 
     Returns
@@ -1078,6 +1062,8 @@ def select_k_best_features(
         _score_func = f_regression
     elif score_func == "mutual_info_classif":
         _score_func = mutual_info_classif
+    elif score_func == "mutual_info_regression":
+        _score_func = mutual_info_regression
     else:
         raise ValueError(f"Unknown score_func: {score_func!r}")
 
@@ -1174,10 +1160,11 @@ class FeatureEngineeringTransformer(BaseEstimator, TransformerMixin):
     This transformer:
     1. Reconstructs arrival_date from ArrivalDateYear/Month/DayOfMonth
     2. Encodes calendar cycles using Fourier sin/cos pairs
-    3. Adds a monotonic trend feature days_since_start
+    3. Adds a monotonic trend feature days_since_start (origin fit on train only)
     4. Transforms LeadTime with log1p and adds an is_same_day_booking indicator
-    5. Drops raw cyclic integers once sin/cos replacements are active
-    6. Routes *_sin and *_cos columns through a passthrough branch (no clipping/scaling)
+    5. Computes booking-time domain features (total_nights, weekend_ratio,
+       total_guests, has_children, has_parking, prior_cancel_rate, has_agent,
+       PreviousBookingsNotCanceled_log1p)
 
     All statistics are fit strictly inside each CV fold via the enclosing Pipeline.
     """
@@ -1185,195 +1172,166 @@ class FeatureEngineeringTransformer(BaseEstimator, TransformerMixin):
     def __init__(self, include_cyclical: bool = True, include_logleadtime: bool = True):
         self.include_cyclical = include_cyclical
         self.include_logleadtime = include_logleadtime
-        self._fitted = False
-        self._train_min_arrival_ = pd.Timestamp("1900-01-01")
 
     def fit(self, X: pd.DataFrame, y: pd.Series | None = None) -> FeatureEngineeringTransformer:
-        # Learn the minimum arrival date from the training fold for days_since_start
-        # This is computed inside fit() so it never sees validation/test data.
-        arrival_dates = None
-        if self.include_cyclical:
-            year = X.get("ArrivalDateYear")
-            month = X.get("ArrivalDateMonth")
-            day = X.get("ArrivalDateDayOfMonth")
-            if year is not None and month is not None and day is not None:
-                _MONTH_MAP = {
-                    "January": 1, "February": 2, "March": 3, "April": 4, "May": 5,
-                    "June": 6, "July": 7, "August": 8, "September": 9, "October": 10,
-                    "November": 11, "December": 12
-                }
-                month_num = month.astype("string").str.strip().str.title().map(_MONTH_NUMBERS)
-                month_num = pd.to_numeric(month_num, errors="coerce")
-                try:
-                    parts = pd.DataFrame({
-                        "year": pd.to_numeric(year, errors="coerce"),
-                        "month": month_num,
-                        "day": pd.to_numeric(day, errors="coerce"),
-                    }, index=X.index).astype("Int64")
-                    arrival_dates = pd.to_datetime(parts.astype("int64"), errors="coerce")
-                except Exception:
-                    arrival_dates = None
+        # Learn the minimum arrival date from the training fold for days_since_start.
+        # Computed inside fit() so it never sees validation/test data.
+        frame = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        self.feature_names_in_ = np.asarray(frame.columns, dtype=object)
+        self.n_features_in_ = frame.shape[1]
 
-        if arrival_dates is not None:
-            self._train_min_arrival_ = arrival_dates.min()
+        arrival_dates = arrival_dates_from_features(frame) if self.include_cyclical else None
+        if arrival_dates is not None and arrival_dates.notna().any():
+            self._train_min_arrival_ = pd.Timestamp(arrival_dates.min())
         else:
             self._train_min_arrival_ = pd.Timestamp("1900-01-01")
-        self._fitted = True
         return self
 
     def transform(self, X: pd.DataFrame) -> pd.DataFrame:
-        if not self._fitted:
-            self.fit(X, y=None)
+        check_is_fitted(self, "_train_min_arrival_")
+        frame = X.copy() if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
 
-        X = X.copy()
+        def _num_series(col: str, default: float = 0.0) -> pd.Series:
+            if col in frame.columns:
+                return pd.to_numeric(frame[col], errors="coerce").astype("float64")
+            return pd.Series(default, index=frame.index, dtype="float64")
 
         if self.include_cyclical:
-            # --- Reconstruct arrival_date from raw date columns ---
-            year = X.get("ArrivalDateYear")
-            month = X.get("ArrivalDateMonth")
-            day = X.get("ArrivalDateDayOfMonth")
-
-            if year is not None and month is not None and day is not None:
-                _MONTH_MAP = {
-                    "January": 1, "February": 2, "March": 3, "April": 4, "May": 5,
-                    "June": 6, "July": 7, "August": 8, "September": 9, "October": 10,
-                    "November": 11, "December": 12
-                }
-                month_num = month.astype("string").str.strip().str.title().map(_MONTH_NUMBERS)
-                month_num = pd.to_numeric(month_num, errors="coerce")
-
-                try:
-                    parts = pd.DataFrame({
-                        "year": pd.to_numeric(year, errors="coerce"),
-                        "month": month_num,
-                        "day": pd.to_numeric(day, errors="coerce"),
-                    }, index=X.index).astype("Int64")
-                    arrival_dates = pd.to_datetime(parts.astype("int64"), errors="coerce")
-                    X["arrival_date"] = arrival_dates
-                except Exception:
-                    pass
-
-            # --- Sinusoidal date transformations ---
-            if "arrival_date" in X.columns:
-                dates = X["arrival_date"]
+            arrival_dates = arrival_dates_from_features(frame)
+            if arrival_dates is not None:
+                frame["arrival_date"] = arrival_dates
                 days_in_year = 366  # handle leap years (2016 was a leap year)
 
                 # Annual cycle (1st & 2nd harmonics)
-                doy = dates.dt.dayofyear
-                X["doy_sin1"] = np.sin(2 * np.pi * doy / days_in_year)
-                X["doy_cos1"] = np.cos(2 * np.pi * doy / days_in_year)
-                X["doy_sin2"] = np.sin(4 * np.pi * doy / days_in_year)
-                X["doy_cos2"] = np.cos(4 * np.pi * doy / days_in_year)
+                doy = arrival_dates.dt.day_of_year
+                frame["doy_sin1"] = np.sin(2 * np.pi * doy / days_in_year)
+                frame["doy_cos1"] = np.cos(2 * np.pi * doy / days_in_year)
+                frame["doy_sin2"] = np.sin(4 * np.pi * doy / days_in_year)
+                frame["doy_cos2"] = np.cos(4 * np.pi * doy / days_in_year)
 
                 # Monthly cycle
-                X["month_sin"] = np.sin(2 * np.pi * (dates.dt.month - 1) / 12)
-                X["month_cos"] = np.cos(2 * np.pi * (dates.dt.month - 1) / 12)
+                frame["month_sin"] = np.sin(2 * np.pi * (arrival_dates.dt.month - 1) / 12)
+                frame["month_cos"] = np.cos(2 * np.pi * (arrival_dates.dt.month - 1) / 12)
 
                 # Weekly cycle (weekday vs. weekend pricing)
-                X["dow_sin"] = np.sin(2 * np.pi * dates.dt.weekday / 7)
-                X["dow_cos"] = np.cos(2 * np.pi * dates.dt.weekday / 7)
+                dow = arrival_dates.dt.day_of_week
+                frame["dow_sin"] = np.sin(2 * np.pi * dow / 7)
+                frame["dow_cos"] = np.cos(2 * np.pi * dow / 7)
 
                 # Day-of-month cycle
-                days_in_month = dates.dt.days_in_month
-                X["dom_sin"] = np.sin(2 * np.pi * (dates.dt.day - 1) / days_in_month)
-                X["dom_cos"] = np.cos(2 * np.pi * (dates.dt.day - 1) / days_in_month)
+                days_in_month = arrival_dates.dt.days_in_month
+                frame["dom_sin"] = np.sin(2 * np.pi * (arrival_dates.dt.day - 1) / days_in_month)
+                frame["dom_cos"] = np.cos(2 * np.pi * (arrival_dates.dt.day - 1) / days_in_month)
 
                 # Booking-date annual cycle (captures early-bird vs. in-season booking windows)
-                leadtime = X.get("LeadTime")
-                if leadtime is not None:
-                    booking_dates = dates - pd.to_timedelta(leadtime, unit="D")
-                    book_doy = booking_dates.dt.dayofyear
-                    X["book_doy_sin1"] = np.sin(2 * np.pi * book_doy / days_in_year)
-                    X["book_doy_cos1"] = np.cos(2 * np.pi * book_doy / days_in_year)
+                if "LeadTime" in frame.columns:
+                    lt_days = _num_series("LeadTime", 0.0).fillna(0.0)
+                    booking_dates = arrival_dates - pd.to_timedelta(lt_days, unit="D")
+                    book_doy = booking_dates.dt.day_of_year
+                    frame["book_doy_sin1"] = np.sin(2 * np.pi * book_doy / days_in_year)
+                    frame["book_doy_cos1"] = np.cos(2 * np.pi * book_doy / days_in_year)
                 else:
-                    X["book_doy_sin1"] = 0.0
-                    X["book_doy_cos1"] = 1.0
+                    frame["book_doy_sin1"] = 0.0
+                    frame["book_doy_cos1"] = 1.0
 
-            # --- Decouple secular trend from seasonality ---
-            if "arrival_date" in X.columns:
-                X["days_since_start"] = (X["arrival_date"] - self._train_min_arrival_).dt.days
-
-            # Bounded harmonics bypass clipping/scaling downstream.
-
-            # --- Logarithm transformation of LeadTime ---
-            if self.include_logleadtime and "LeadTime" in X.columns:
-                lt = X["LeadTime"].astype(float)
-                lt_clipped = np.clip(lt, 0, None)
-                X["LeadTime_log"] = np.log1p(lt_clipped)
-                X["is_same_day_booking"] = ((lt == 0) | (lt.isna())).astype(float)
+                # Decouple secular trend from seasonality
+                frame["days_since_start"] = (
+                    (arrival_dates - self._train_min_arrival_).dt.days.astype("float64")
+                )
             else:
-                if "LeadTime" in X.columns:
-                    X["LeadTime_log"] = np.nan * np.zeros(len(X))
-                    X["is_same_day_booking"] = np.zeros(len(X))
+                # Neutral fallback constants for synthetic frames lacking arrival dates.
+                frame["doy_sin1"] = 0.0
+                frame["doy_cos1"] = 1.0
+                frame["doy_sin2"] = 0.0
+                frame["doy_cos2"] = 1.0
+                frame["month_sin"] = 0.0
+                frame["month_cos"] = 1.0
+                frame["dow_sin"] = 0.0
+                frame["dow_cos"] = 1.0
+                frame["dom_sin"] = 0.0
+                frame["dom_cos"] = 1.0
+                frame["book_doy_sin1"] = 0.0
+                frame["book_doy_cos1"] = 1.0
+                frame["days_since_start"] = 0.0
 
-            # --- Add booking-time domain features ---
-            X["total_nights"] = (
-                X.get("StaysInWeekendNights", 0) + X.get("StaysInWeekNights", 0)
-            )
-            X["weekend_ratio"] = X.get("StaysInWeekendNights", 0) / np.maximum(
-                X.get("total_nights", 1), 1
-            )
-            X["total_guests"] = X.get("Adults", 0) + X.get("Children", 0) + X.get("Babies", 0)
-            X["has_children"] = (X.get("Children", 0) > 0).astype(float)
-            X["has_parking"] = X.get("PreviousCarParkingSpaces", 0).apply(
-                lambda v: 1 if v > 0 else 0
-            ) if "PreviousCarParkingSpaces" in X.columns else np.zeros(len(X))
-            prev_canc = X.get("PreviousCancellations", 0)
-            prev_booked = X.get("PreviousBookingsNotCanceled", 0)
-            X["prior_cancel_rate"] = prev_canc / np.maximum(prev_booked + 1, 1)
-
-            # --- Missing-agent indicator (Agent is 0 / NULL when absent) ---
-            if "Agent" in X.columns:
-                agent_raw = X["Agent"].astype("string").str.strip()
-                X["has_agent"] = (
-                    agent_raw.notna() & (agent_raw != "") & (agent_raw != "NULL")
-                    & (agent_raw != "0") & (agent_raw.str.replace(".", "", regex=False) != "0")
-                ).astype(float)
+            # Logarithm transformation of LeadTime
+            if self.include_logleadtime and "LeadTime" in frame.columns:
+                lt = _num_series("LeadTime", 0.0)
+                lt_clipped = np.clip(lt, 0.0, None)
+                frame["LeadTime_log"] = np.log1p(lt_clipped)
+                frame["is_same_day_booking"] = ((lt == 0.0) | lt.isna()).astype("float64")
+            elif "LeadTime" in frame.columns:
+                frame["LeadTime_log"] = np.nan * np.zeros(len(frame), dtype="float64")
+                frame["is_same_day_booking"] = np.zeros(len(frame), dtype="float64")
             else:
-                X["has_agent"] = np.ones(len(X), dtype=float)
+                frame["LeadTime_log"] = np.zeros(len(frame), dtype="float64")
+                frame["is_same_day_booking"] = np.zeros(len(frame), dtype="float64")
 
-            # --- Move PreviousBookingsNotCanceled to numeric ---
-            pbn = X.get("PreviousBookingsNotCanceled", 0)
-            X["PreviousBookingsNotCanceled_log1p"] = np.log1p(np.clip(pbn.astype(float), 0, None))
-            X["PreviousBookingsNotCanceled"] = pbn.astype(float)
+            # Booking-time domain features
+            weekend = _num_series("StaysInWeekendNights", 0.0).fillna(0.0)
+            week = _num_series("StaysInWeekNights", 0.0).fillna(0.0)
+            frame["total_nights"] = weekend + week
+            frame["weekend_ratio"] = weekend / np.maximum(frame["total_nights"], 1.0)
 
-            # --- Clean up IsRepeatedGuest ---
-            irg = X.get("IsRepeatedGuest", 0)
-            if pd.api.types.is_numeric_dtype(irg):
-                X["IsRepeatedGuest"] = irg.astype(float)
+            adults = _num_series("Adults", 0.0).fillna(0.0)
+            children = _num_series("Children", 0.0).fillna(0.0)
+            babies = _num_series("Babies", 0.0).fillna(0.0)
+            frame["total_guests"] = adults + children + babies
+            frame["has_children"] = (children > 0.0).astype("float64")
+
+            parking = _num_series("RequiredCarParkingSpaces", 0.0).fillna(0.0)
+            frame["has_parking"] = (parking > 0.0).astype("float64")
+
+            prev_canc = _num_series("PreviousCancellations", 0.0).fillna(0.0)
+            prev_booked = _num_series("PreviousBookingsNotCanceled", 0.0).fillna(0.0)
+            frame["prior_cancel_rate"] = prev_canc / np.maximum(prev_booked + 1.0, 1.0)
+
+            # Missing-agent indicator (Agent is 0 / NULL when absent)
+            if "Agent" in frame.columns:
+                agent_raw = frame["Agent"].astype("string").str.strip()
+                frame["has_agent"] = (
+                    agent_raw.notna()
+                    & (agent_raw != "")
+                    & (agent_raw != "NULL")
+                    & (agent_raw != "0")
+                    & (agent_raw.str.replace(".", "", regex=False) != "0")
+                ).astype("float64")
             else:
-                guest_map = {"Yes": 1, "No": 0, "yes": 1, "no": 0, 1: 1, 0: 0}
-                X["IsRepeatedGuest"] = irg.map(guest_map).fillna(0.0)
+                frame["has_agent"] = np.ones(len(frame), dtype="float64")
 
-            # --- Restore ReservedRoomType if present ---
-            if "ReservedRoomType" in X.columns:
-                pass  # Keep as categorical; handled by OneHotEncoder
+            # PreviousBookingsNotCanceled numeric + log1p
+            frame["PreviousBookingsNotCanceled_log1p"] = np.log1p(np.clip(prev_booked, 0.0, None))
+            if "PreviousBookingsNotCanceled" in frame.columns:
+                frame["PreviousBookingsNotCanceled"] = prev_booked
+
+            # Clean up IsRepeatedGuest
+            if "IsRepeatedGuest" in frame.columns:
+                irg = frame["IsRepeatedGuest"]
+                if pd.api.types.is_numeric_dtype(irg):
+                    frame["IsRepeatedGuest"] = irg.astype("float64")
+                else:
+                    guest_map = {"Yes": 1.0, "No": 0.0, "yes": 1.0, "no": 0.0, 1: 1.0, 0: 0.0}
+                    frame["IsRepeatedGuest"] = irg.map(guest_map).fillna(0.0).astype("float64")
 
         # Select engineered features and remaining original features.
-        # The raw arrival-date columns are KEPT (audit of the 2026-12 MAE
-        # regression): the untouched baseline scored them directly
-        # (ArrivalDateYear numeric, ArrivalDateMonth one-hot), and dropping
-        # them handed the holdout a trend it could not extrapolate. The
-        # sin/cos terms are *additions*, not replacements.
-        engineered_cols = list(ENGINEERED_FEATURE_COLUMNS) + ["IsRepeatedGuest"]
-        # Keep engineered features + original columns not excluded.
-        # ``arrival_date`` (datetime, created above) is an internal helper:
-        # the preprocessor cannot one-hot/scale it, so it never leaves here.
+        # Raw arrival-date columns are kept for tree/catboost/trend compatibility.
+        engineered_cols = list(ENGINEERED_FEATURE_COLUMNS) + (
+            ["IsRepeatedGuest"] if "IsRepeatedGuest" in frame.columns else []
+        )
         engineered_set = set(engineered_cols)
         exclude_from_orig = {"arrival_date"}
         remaining_orig = [
-            c for c in X.columns
+            c for c in frame.columns
             if c not in engineered_set and c not in exclude_from_orig
         ]
 
-        # Build final output: engineered features + remaining original features
-        output = pd.DataFrame(index=X.index)
+        output = pd.DataFrame(index=frame.index)
         for c in engineered_cols:
-            if c in X.columns:
-                output[c] = X[c]
+            if c in frame.columns:
+                output[c] = frame[c]
         for c in remaining_orig:
-            if c in X.columns:
-                output[c] = X[c].copy()
+            if c in frame.columns:
+                output[c] = frame[c].copy()
 
         return output
 
