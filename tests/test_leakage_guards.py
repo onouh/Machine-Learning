@@ -41,6 +41,10 @@ from hotel_booking.regression.runner import (
     ChronologicalEarlyStoppingXGB,
     DetrendedGBDTRegressor,
     L1SimplexBlender,
+    LogDetrendedGBDTRegressor,
+    LogTargetRegressor,
+    MedianVotingRegressor,
+    ShrunkL1SimplexBlender,
     WinsorizedTargetRegressor,
     _ForwardChainingOOFStacking,
     get_feature_columns,
@@ -538,3 +542,179 @@ class TestIteration3LeakageGuards:
         preds = pipe_a.predict(X_probe)
         assert np.all(preds >= 0.0)
         np.testing.assert_allclose(preds, pipe_b.predict(X_probe))
+
+
+class TestIteration4LeakageGuards:
+    @pytest.mark.parametrize("calib_mode", ["median", "l1_calib", "duan"])
+    def test_log_target_regressor_unfitted_clone_and_canary(self, calib_mode: str) -> None:
+        frame = _chronological_frame(n_rows=140, seed=81)
+        feature_cols = get_feature_columns(frame)
+        X = frame[feature_cols].copy()
+        y = frame["ADR"].astype("float64")
+        y.iloc[5] = 8000.0  # Extreme outlier inside training slice
+
+        with pytest.raises(NotFittedError):
+            LogTargetRegressor(Ridge(alpha=10.0), calib_mode=calib_mode).predict(np.ones((5, 3)))
+
+        X_train, X_holdout, y_train, _ = split_data(X, y, test_size=0.2, seed=42)
+        holdout_pos = X.index.get_indexer(X_holdout.index)
+        y_mut = y.copy()
+        y_mut.iloc[holdout_pos] = 9_999_999.0
+        X_mut = X.copy()
+        X_mut.iloc[holdout_pos, X_mut.columns.get_loc("LeadTime")] = 999_999.0
+
+        num_cols, cat_cols = split_feature_types(X_train, feature_cols)
+        pipe_a = make_pipeline(
+            LogTargetRegressor(Ridge(alpha=10.0), y_clip_quantile=0.95, calib_mode=calib_mode),
+            num_cols,
+            cat_cols,
+            model_name="Ridge",
+        )
+        pipe_b = clone(pipe_a)
+
+        X_fold = X_train.iloc[:80]
+        y_fold = y_train.iloc[:80]
+        X_probe = X_train.iloc[80:95]
+        pipe_a.fit(X_fold, y_fold)
+        pipe_b.fit(X_mut.loc[X_fold.index], y_mut.loc[X_fold.index])
+
+        reg_a = pipe_a.named_steps["regressor"]
+        reg_b = pipe_b.named_steps["regressor"]
+        assert reg_a.upper_bound_ < 8000.0
+        np.testing.assert_allclose(reg_a.upper_bound_, reg_b.upper_bound_)
+        np.testing.assert_allclose(reg_a.scale_, reg_b.scale_)
+        preds = pipe_a.predict(X_probe)
+        assert np.all(preds >= 0.0)
+        np.testing.assert_allclose(preds, pipe_b.predict(X_probe))
+
+    def test_log_detrended_gbdt_unfitted_clone_and_canary(self) -> None:
+        from sklearn.ensemble import HistGradientBoostingRegressor
+
+        frame = _chronological_frame(n_rows=140, seed=91)
+        feature_cols = get_feature_columns(frame)
+        X = frame[feature_cols].copy()
+        y = frame["ADR"].astype("float64")
+        X_train, X_holdout, y_train, _ = split_data(X, y, test_size=0.2, seed=42)
+        num_cols, cat_cols = split_feature_types(X_train, feature_cols)
+
+        est = LogDetrendedGBDTRegressor(
+            numeric_cols=num_cols,
+            categorical_cols=cat_cols,
+            stage1_estimator=Ridge(alpha=10.0),
+            stage2_estimator=HistGradientBoostingRegressor(
+                loss="squared_error",
+                max_iter=15,
+                random_state=42,
+                categorical_features="from_dtype",
+            ),
+            stage2_name="HistGradientBoostingRegressor",
+            y_clip_quantile=0.98,
+            calib_mode="l1_calib",
+        )
+        with pytest.raises(NotFittedError):
+            est.predict(X_train.iloc[:5])
+
+        holdout_pos = X.index.get_indexer(X_holdout.index)
+        y_mut = y.copy()
+        y_mut.iloc[holdout_pos] = 9_999_999.0
+        X_mut = X.copy()
+        X_mut.iloc[holdout_pos, X_mut.columns.get_loc("Country")] = "ZZZ_BAD"
+
+        pipe_a = make_pipeline(est, num_cols, cat_cols, model_name="LogDetrendedHGB")
+        pipe_b = clone(pipe_a)
+
+        X_fold = X_train.iloc[:80]
+        y_fold = y_train.iloc[:80]
+        X_probe = X_train.iloc[80:95]
+        pipe_a.fit(X_fold, y_fold)
+        pipe_b.fit(X_mut.loc[X_fold.index], y_mut.loc[X_fold.index])
+        preds = pipe_a.predict(X_probe)
+        assert np.all(preds >= 0.0)
+        np.testing.assert_allclose(preds, pipe_b.predict(X_probe))
+
+    def test_median_voting_and_shrunk_simplex_guards_and_canary(self) -> None:
+        frame = _chronological_frame(n_rows=180, seed=101)
+        feature_cols = get_feature_columns(frame)
+        X = frame[feature_cols].copy()
+        y = frame["ADR"].astype("float64")
+        num_cols, cat_cols = split_feature_types(X, feature_cols)
+
+        def make_bases() -> list[tuple[str, Pipeline]]:
+            p1 = make_pipeline(Ridge(alpha=1.0), num_cols, cat_cols, model_name="Ridge")
+            p2 = make_pipeline(Ridge(alpha=50.0), num_cols, cat_cols, model_name="Ridge")
+            p3 = make_pipeline(Ridge(alpha=200.0), num_cols, cat_cols, model_name="Ridge")
+            return [("r1", p1), ("r2", p2), ("r3", p3)]
+
+        with pytest.raises(NotFittedError):
+            MedianVotingRegressor(make_bases()).predict(X.iloc[:5])
+        with pytest.raises(NotFittedError):
+            ShrunkL1SimplexBlender(make_bases()).predict(X.iloc[:5])
+
+        dates = arrival_dates_from_features(X)
+        assert dates is not None
+        splitter = ForwardChainingSplit(dates, n_splits=3)
+        train_idx, val_idx = next(splitter.split(X, y))
+
+        # Test min_oof_rows uniform fallback guard when train rows < min_oof_rows.
+        fallback_blender = ShrunkL1SimplexBlender(
+            estimators=make_bases(), n_splits=2, shrinkage=5.0, min_oof_rows=15_000, seed=42
+        ).fit(X.iloc[train_idx], y.iloc[train_idx])
+        assert fallback_blender.oof_valid_rows_ == 0
+        np.testing.assert_allclose(fallback_blender.weights_, np.full(3, 1.0 / 3.0))
+
+        # Test shrunk simplex weights with active inner OOF + canary isolation.
+        dummy_oof = np.full((len(X), 3), 12345.0, dtype="float64")
+        dummy_mask = np.ones(len(X), dtype=bool)
+        shrunk_a = ShrunkL1SimplexBlender(
+            estimators=make_bases(),
+            n_splits=2,
+            shrinkage=2.0,
+            min_oof_rows=10,
+            seed=42,
+            oof_matrix=dummy_oof,
+            oof_valid_mask=dummy_mask,
+        )
+        shrunk_b = clone(shrunk_a)
+        med_a = MedianVotingRegressor(make_bases())
+        med_b = clone(med_a)
+
+        X_mut = X.copy()
+        y_mut = y.copy()
+        X_mut.iloc[val_idx, X_mut.columns.get_loc("LeadTime")] = 99999.0
+        y_mut.iloc[val_idx] = -50000.0
+
+        shrunk_a.fit(X.iloc[train_idx], y.iloc[train_idx])
+        shrunk_b.fit(X_mut.iloc[train_idx], y_mut.iloc[train_idx])
+        np.testing.assert_allclose(shrunk_a.weights_, shrunk_b.weights_)
+        np.testing.assert_allclose(shrunk_a.weights_.sum(), 1.0)
+        assert np.all(shrunk_a.weights_ >= 0.0)
+        assert shrunk_a.oof_valid_rows_ < len(train_idx)
+
+        med_a.fit(X.iloc[train_idx], y.iloc[train_idx])
+        med_b.fit(X_mut.iloc[train_idx], y_mut.iloc[train_idx])
+        np.testing.assert_allclose(
+            med_a.predict(X.iloc[train_idx[:10]]),
+            med_b.predict(X.iloc[train_idx[:10]]),
+        )
+
+    def test_log_target_catboost_wrapping_in_make_pipeline(self) -> None:
+        cb = pytest.importorskip("catboost")
+        frame = _chronological_frame(n_rows=60, seed=111)
+        feature_cols = get_feature_columns(frame)
+        X = frame[feature_cols].copy()
+        y = frame["ADR"].astype("float64")
+        num_cols, cat_cols = split_feature_types(X, feature_cols)
+        pipe = make_pipeline(
+            LogTargetRegressor(
+                cb.CatBoostRegressor(loss_function="RMSE", iterations=5, verbose=0, random_seed=42),
+                y_clip_quantile=0.98,
+                calib_mode="median",
+            ),
+            num_cols,
+            cat_cols,
+            model_name="CatBoostRegressor",
+        )
+        fp = clone(pipe).fit(X.iloc[:45], y.iloc[:45])
+        preds = fp.predict(X.iloc[45:])
+        assert preds.shape == (15,)
+        assert np.all(np.isfinite(preds))

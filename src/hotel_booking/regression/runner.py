@@ -681,6 +681,201 @@ class DetrendedGBDTRegressor(RegressorMixin, BaseEstimator):
         return p1 + p2
 
 
+def _fit_log_calibration(
+    yt: np.ndarray,
+    y_log: np.ndarray,
+    pred_log: np.ndarray,
+    calib_mode: str,
+) -> float:
+    """Fit an optional scalar calibration factor strictly on training-fold values."""
+    if calib_mode == "median":
+        return 1.0
+    if calib_mode == "duan":
+        resid = y_log - pred_log
+        finite = np.isfinite(resid)
+        if not finite.any():
+            return 1.0
+        return float(np.clip(np.mean(np.exp(np.clip(resid[finite], -5.0, 5.0))), 0.5, 5.0))
+    if calib_mode == "l1_calib":
+        pred_raw = np.expm1(np.clip(pred_log, -20.0, 20.0))
+        pos = np.isfinite(yt) & np.isfinite(pred_raw) & (yt > 0.0) & (pred_raw > 1.0)
+        if not pos.any():
+            return 1.0
+        return float(np.clip(np.median(yt[pos] / pred_raw[pos]), 0.85, 1.15))
+    raise ValueError(f"Unsupported calib_mode={calib_mode!r}")
+
+
+def _invert_log_prediction(
+    pred_log: np.ndarray,
+    calib_mode: str,
+    scale: float,
+) -> np.ndarray:
+    """Invert ``log1p`` predictions back to original ADR units."""
+    clipped = np.clip(pred_log, -20.0, 20.0)
+    if calib_mode == "duan":
+        return np.clip(np.exp(clipped) * float(scale) - 1.0, 0.0, None)
+    raw = np.expm1(clipped)
+    if calib_mode == "l1_calib":
+        return np.clip(float(scale) * raw, 0.0, None)
+    if calib_mode == "median":
+        return np.clip(raw, 0.0, None)
+    raise ValueError(f"Unsupported calib_mode={calib_mode!r}")
+
+
+class LogTargetRegressor(RegressorMixin, BaseEstimator):
+    """Fit any regressor on ``log1p(y)`` with fold-local clipping & calibration."""
+
+    def __init__(
+        self,
+        estimator: Any = None,
+        y_clip_quantile: float | None = 0.995,
+        calib_mode: str = "median",
+    ) -> None:
+        self.estimator = estimator
+        self.y_clip_quantile = y_clip_quantile
+        self.calib_mode = calib_mode
+
+    def fit(self, X: Any, y: Any) -> "LogTargetRegressor":
+        if self.estimator is None:
+            raise ValueError("LogTargetRegressor requires an estimator instance.")
+        yt = np.asarray(y, dtype="float64")
+        finite = np.isfinite(yt)
+        q = self.y_clip_quantile
+        self.upper_bound_ = (
+            float(np.quantile(yt[finite], float(q)))
+            if (q is not None and 0.0 < float(q) < 1.0 and finite.any())
+            else np.inf
+        )
+        y_clip = np.clip(yt, None, self.upper_bound_) if np.isfinite(self.upper_bound_) else yt
+        y_log = np.log1p(np.clip(y_clip, 0.0, None))
+        self.estimator_ = clone(self.estimator).fit(X, y_log)
+        pred_log = np.asarray(self.estimator_.predict(X), dtype="float64")
+        self.scale_ = _fit_log_calibration(y_clip, y_log, pred_log, self.calib_mode)
+        if hasattr(X, "shape") and len(X.shape) > 1:
+            self.n_features_in_ = X.shape[1]
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        check_is_fitted(self, ["estimator_", "scale_"])
+        pred_log = np.asarray(self.estimator_.predict(X), dtype="float64")
+        return _invert_log_prediction(pred_log, self.calib_mode, self.scale_)
+
+
+class LogDetrendedGBDTRegressor(RegressorMixin, BaseEstimator):
+    """Two-stage raw-frame log-detrended model: Huber on log1p(y) + L2 GBDT residuals."""
+
+    def __init__(
+        self,
+        numeric_cols: list[str] | tuple[str, ...] | None = None,
+        categorical_cols: list[str] | tuple[str, ...] | None = None,
+        stage1_estimator: Any = None,
+        stage2_estimator: Any = None,
+        stage2_name: str = "XGBRegressor",
+        include_interactions: bool = True,
+        use_target_encoding_stage1: bool = True,
+        use_target_encoding_stage2: bool = False,
+        te_smoothing: float = 100.0,
+        y_clip_quantile: float | None = 0.995,
+        calib_mode: str = "median",
+    ) -> None:
+        self.numeric_cols = numeric_cols
+        self.categorical_cols = categorical_cols
+        self.stage1_estimator = stage1_estimator
+        self.stage2_estimator = stage2_estimator
+        self.stage2_name = stage2_name
+        self.include_interactions = include_interactions
+        self.use_target_encoding_stage1 = use_target_encoding_stage1
+        self.use_target_encoding_stage2 = use_target_encoding_stage2
+        self.te_smoothing = te_smoothing
+        self.y_clip_quantile = y_clip_quantile
+        self.calib_mode = calib_mode
+
+    def fit(self, X: Any, y: Any) -> "LogDetrendedGBDTRegressor":
+        frame = X.copy() if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        yt = np.asarray(y, dtype="float64")
+        if self.numeric_cols is None or self.categorical_cols is None:
+            num_cols, cat_cols = split_feature_types(frame, list(frame.columns))
+        else:
+            num_cols = list(self.numeric_cols)
+            cat_cols = list(self.categorical_cols)
+        self.numeric_cols_ = num_cols
+        self.categorical_cols_ = cat_cols
+        self.feature_names_in_ = np.asarray(frame.columns, dtype=object)
+        self.n_features_in_ = frame.shape[1]
+
+        finite = np.isfinite(yt)
+        q = self.y_clip_quantile
+        self.upper_bound_ = (
+            float(np.quantile(yt[finite], float(q)))
+            if (q is not None and 0.0 < float(q) < 1.0 and finite.any())
+            else np.inf
+        )
+        y_clip = np.clip(yt, None, self.upper_bound_) if np.isfinite(self.upper_bound_) else yt
+        y_log = np.log1p(np.clip(y_clip, 0.0, None))
+
+        s1_base = (
+            clone(self.stage1_estimator)
+            if self.stage1_estimator is not None
+            else HuberRegressor(alpha=10.0, max_iter=1000)
+        )
+        self.stage1_ = make_pipeline(
+            s1_base,
+            num_cols,
+            cat_cols,
+            model_name=type(s1_base).__name__,
+            include_interactions=self.include_interactions,
+            use_target_encoding=self.use_target_encoding_stage1,
+            te_smoothing=self.te_smoothing,
+        )
+        self.stage1_.fit(frame, y_log)
+
+        p1_log = np.asarray(self.stage1_.predict(frame), dtype="float64")
+        log_resid = y_log - p1_log
+
+        if self.stage2_estimator is not None:
+            s2_base = clone(self.stage2_estimator)
+        else:
+            factories = available_model_factories()
+            if self.stage2_name in factories:
+                kw: dict[str, Any] = {}
+                if self.stage2_name == "XGBRegressor":
+                    kw["objective"] = "reg:squarederror"
+                elif self.stage2_name == "LGBMRegressor":
+                    kw["objective"] = "regression"
+                elif self.stage2_name == "CatBoostRegressor":
+                    kw["loss_function"] = "RMSE"
+                s2_base = factories[self.stage2_name](**kw)
+            else:
+                s2_base = HistGradientBoostingRegressor(
+                    loss="squared_error",
+                    random_state=SEED,
+                    categorical_features="from_dtype",
+                )
+        self.stage2_ = make_pipeline(
+            s2_base,
+            num_cols,
+            cat_cols,
+            model_name=self.stage2_name,
+            include_interactions=self.include_interactions,
+            use_target_encoding=self.use_target_encoding_stage2,
+            te_smoothing=self.te_smoothing,
+        )
+        self.stage2_.fit(frame, log_resid)
+
+        pred_log = p1_log + np.asarray(self.stage2_.predict(frame), dtype="float64")
+        self.scale_ = _fit_log_calibration(y_clip, y_log, pred_log, self.calib_mode)
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        check_is_fitted(self, ["stage1_", "stage2_", "scale_"])
+        frame = X.copy() if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        pred_log = (
+            np.asarray(self.stage1_.predict(frame), dtype="float64")
+            + np.asarray(self.stage2_.predict(frame), dtype="float64")
+        )
+        return _invert_log_prediction(pred_log, self.calib_mode, self.scale_)
+
+
 # Hyperparameter search spaces for the diverse top families.
 TUNING_SPACES: dict[str, Callable[[Any], dict[str, Any]]] = {
     "Ridge": lambda t: {"alpha": t.suggest_float("alpha", 1e-2, 1e3, log=True)},
@@ -1161,11 +1356,15 @@ def make_pipeline(
     non-calendar categorical interactions) is fit strictly inside each CV fold,
     followed by optional ``FoldSafeTargetEncoder`` out-of-fold statistics.
 
-    Raw-DataFrame hybrid wrappers (``DetrendedGBDTRegressor`` and
-    ``ChronologicalEarlyStoppingXGB``) construct their own fold-local
-    pipelines internally and are wrapped directly without double transformation.
+    Raw-DataFrame hybrid wrappers (``DetrendedGBDTRegressor``,
+    ``LogDetrendedGBDTRegressor``, and ``ChronologicalEarlyStoppingXGB``)
+    construct their own fold-local pipelines internally and are wrapped
+    directly without double transformation.
     """
-    if isinstance(model, (DetrendedGBDTRegressor, ChronologicalEarlyStoppingXGB)):
+    if isinstance(
+        model,
+        (DetrendedGBDTRegressor, LogDetrendedGBDTRegressor, ChronologicalEarlyStoppingXGB),
+    ):
         return Pipeline(steps=[("regressor", model)])
 
     kind = model_family_kind(model, model_name)
@@ -1183,7 +1382,12 @@ def make_pipeline(
         te_smoothing=te_smoothing,
     )
     if is_catboost:
-        model = _CatBoostCategoricalFit(model)
+        if isinstance(model, (LogTargetRegressor, WinsorizedTargetRegressor)):
+            wrapped = clone(model)
+            wrapped.set_params(estimator=_CatBoostCategoricalFit(wrapped.estimator))
+            model = wrapped
+        else:
+            model = _CatBoostCategoricalFit(model)
 
     if use_pca:
         steps.append(("pca", build_pca_transformer(n_components=n_components)))
@@ -2197,6 +2401,160 @@ def _l1_simplex_weights(oof_matrix: np.ndarray, target: np.ndarray) -> np.ndarra
         if w.sum() > 0:
             return w / w.sum()
     return np.full(n_models, 1.0 / n_models)
+
+
+def _shrunk_l1_simplex_weights(
+    oof_matrix: np.ndarray,
+    target: np.ndarray,
+    shrinkage: float = 5.0,
+) -> np.ndarray:
+    """Fit shrunk simplex weights minimizing smoothed MAE + shrinkage * ||w - 1/K||^2."""
+    from scipy.optimize import minimize
+
+    matrix = np.asarray(oof_matrix, dtype="float64")
+    y = np.asarray(target, dtype="float64")
+    n_models = matrix.shape[1]
+    if n_models == 0:
+        return np.empty(0, dtype="float64")
+    uniform = np.full(n_models, 1.0 / n_models, dtype="float64")
+    valid = np.isfinite(matrix).all(axis=1) & np.isfinite(y)
+    if int(valid.sum()) < 2:
+        return uniform
+    P = matrix[valid]
+    t = y[valid]
+    n = float(len(t))
+    eps = 1e-6
+    lam = max(float(shrinkage), 0.0)
+
+    def obj_and_grad(w: np.ndarray) -> tuple[float, np.ndarray]:
+        resid = P @ w - t
+        denom = np.sqrt(resid * resid + eps)
+        loss = float(np.mean(denom) + lam * np.sum((w - uniform) ** 2))
+        grad = (P.T @ (resid / denom)) / n + 2.0 * lam * (w - uniform)
+        return loss, grad
+
+    res = minimize(
+        obj_and_grad,
+        uniform,
+        jac=True,
+        method="SLSQP",
+        bounds=[(0.0, 1.0)] * n_models,
+        constraints=[{"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0), "jac": np.ones_like}],
+        options={"maxiter": 200, "ftol": 1e-8},
+    )
+    if res.success and res.x is not None:
+        w = np.clip(np.asarray(res.x, dtype="float64"), 0.0, None)
+        if w.sum() > 0:
+            return w / w.sum()
+    return uniform
+
+
+class MedianVotingRegressor(RegressorMixin, BaseEstimator):
+    """Pointwise median ensemble over diverse fitted estimators."""
+
+    def __init__(self, estimators: list[tuple[str, Any]] | None = None) -> None:
+        self.estimators = estimators
+
+    def fit(self, X: Any, y: Any) -> "MedianVotingRegressor":
+        if not self.estimators:
+            raise ValueError("MedianVotingRegressor requires at least one estimator.")
+        fitted_estimators: list[tuple[str, Any]] = []
+        for name, estimator in self.estimators:
+            fitted = clone(estimator).fit(X, y)
+            fitted_estimators.append((name, fitted))
+        self.estimators_ = fitted_estimators
+        self.n_features_in_ = X.shape[1] if hasattr(X, "shape") else np.asarray(X).shape[1]
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        check_is_fitted(self, "estimators_")
+        base_preds = np.column_stack(
+            [np.asarray(est.predict(X), dtype="float64") for _, est in self.estimators_]
+        )
+        return np.median(base_preds, axis=1)
+
+
+class ShrunkL1SimplexBlender(RegressorMixin, BaseEstimator):
+    """Fold-local shrunk L1-simplex blender with low-sample uniform fallback.
+
+    Falls back to uniform ``1/K`` weights whenever fewer than ``min_oof_rows``
+    valid inner OOF predictions are available, eliminating small-fold meta-overfit
+    on early forward-chaining splits.
+    """
+
+    def __init__(
+        self,
+        estimators: list[tuple[str, Any]] | None = None,
+        *,
+        n_splits: int = 5,
+        shrinkage: float = 5.0,
+        min_oof_rows: int = 15_000,
+        seed: int = SEED,
+        groups: Any = None,
+        oof_matrix: Any = None,
+        oof_valid_mask: Any = None,
+        oof_target_crc: int | None = None,
+    ) -> None:
+        self.estimators = estimators
+        self.n_splits = n_splits
+        self.shrinkage = shrinkage
+        self.min_oof_rows = min_oof_rows
+        self.seed = seed
+        self.groups = groups
+        self.oof_matrix = oof_matrix
+        self.oof_valid_mask = oof_valid_mask
+        self.oof_target_crc = oof_target_crc
+
+    def fit(self, X: Any, y: Any) -> "ShrunkL1SimplexBlender":
+        if not self.estimators:
+            raise ValueError("ShrunkL1SimplexBlender requires at least one estimator.")
+        target = np.asarray(y, dtype="float64")
+        n_models = len(self.estimators)
+        uniform = np.full(n_models, 1.0 / n_models, dtype="float64")
+        has_matching_oof = (
+            self.oof_matrix is not None
+            and np.asarray(self.oof_matrix).shape == (len(target), n_models)
+            and (self.oof_target_crc is None or _target_crc32(target) == int(self.oof_target_crc))
+        )
+
+        if not has_matching_oof and len(target) < int(self.min_oof_rows):
+            self.oof_valid_rows_ = 0
+            self.weights_ = uniform
+        else:
+            matrix, valid = _resolve_oof_for_fit(
+                self.estimators,
+                X,
+                y,
+                n_splits=self.n_splits,
+                seed=self.seed,
+                groups=self.groups,
+                oof_matrix=self.oof_matrix,
+                oof_valid_mask=self.oof_valid_mask,
+                oof_target_crc=self.oof_target_crc,
+            )
+            self.oof_valid_rows_ = int(valid.sum())
+            if self.oof_valid_rows_ < int(self.min_oof_rows):
+                self.weights_ = uniform
+            else:
+                self.weights_ = _shrunk_l1_simplex_weights(
+                    matrix[valid], target[valid], shrinkage=self.shrinkage
+                )
+
+        self.estimators_ = []
+        for name, est in self.estimators:
+            fitted = clone(est).fit(X, y)
+            self.estimators_.append((name, fitted))
+        self.n_features_in_ = (
+            X.shape[1] if hasattr(X, "shape") else n_models
+        )
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        check_is_fitted(self, ["estimators_", "weights_"])
+        base_preds = np.column_stack(
+            [np.asarray(est.predict(X), dtype="float64") for _, est in self.estimators_]
+        )
+        return base_preds @ np.asarray(self.weights_, dtype="float64")
 
 
 def _numeric_categorical_cols(X_train, feature_cols):
