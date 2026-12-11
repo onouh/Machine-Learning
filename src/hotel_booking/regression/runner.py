@@ -8,8 +8,8 @@ This pipeline selects the best model for predicting ADR (continuous regression).
 - Selection metric: MAE (minimize) via Optuna hyperparameter search.
 - Optuna tuning searches diverse model families; the best configuration is promoted
   based on CV MAE, with a guard comparing tuned vs. default params.
-- Ensembles: VotingRegressor, StackingRegressor (HuberRegressor meta-learner), and
-  NNLS-weighted blending over the top-3 tuned models.
+- Ensembles: VotingRegressor, StackingRegressor (non-negative Ridge
+  meta-learner), and NNLS-weighted blending over the top-3 tuned models.
 - New: FeatureEngineeringTransformer (sinusoidal date encoding, log-LeadTime,
   booking-time domain features), model-specific preprocessors, and L1 losses.
 
@@ -22,9 +22,9 @@ Stages
 2. **Optimized** — Optuna tuning of the top diverse families, minimizing CV MAE;
    the promoted tuned model is refit on the full training set and scored on the
    untouched holdout.
-3. **Ensemble** — ``VotingRegressor``, ``StackingRegressor`` (HuberRegressor
-   meta-learner) and NNLS-weighted blending whose weights are fit strictly on
-   out-of-fold CV predictions.
+3. **Ensemble** — ``VotingRegressor``, ``StackingRegressor`` (non-negative
+   Ridge meta-learner) and NNLS-weighted blending whose weights are fit
+   strictly on out-of-fold CV predictions.
 4. **PCA Optimized** — Optuna tuning with PCA dimensionality reduction inside CV.
 5. **Feature Selected** — Optuna tuning with SelectKBest feature selection inside CV.
 
@@ -115,6 +115,60 @@ PRIMARY_METRIC = "mae"
 # Rows above this ADR are the sparse service-tier tail; reported separately.
 CORE_ADR_CEILING = 500.0
 
+#: High-cardinality string interactions. XGBoost/LightGBM native-categorical
+#: partitioning overfits these (run-v2-prod XGB collapse); CatBoost ordered
+#: target statistics handle them cleanly, so they stay only for CatBoost
+#: (and for the one-hot linear path, where min_frequency groups rare levels).
+HIGH_CARDINALITY_INTERACTIONS: tuple[str, ...] = ENGINEERED_CATEGORICAL_COLUMNS
+
+#: How far behind the CV leader an ensemble base may be and still enter.
+#: 1.5 admits LinearSVR-class bases (16.833 vs 15.529 leader, delta 1.304)
+#: that a 1.0 margin cut off in run-v2-prod.
+ENSEMBLE_CV_MARGIN = 1.5
+
+#: Cap on log-target inverse predictions: log1p(12000) approx 9.4, so a bad
+#: trial cannot overflow expm1 into astronomic ADR values.
+_LOG_TARGET_MAX = 9.4
+
+
+def _safe_expm1(values: Any) -> np.ndarray:
+    """``expm1`` with clipped log-predictions (overflow-safe inverse)."""
+    return np.expm1(np.clip(np.asarray(values, dtype="float64"), 0.0, _LOG_TARGET_MAX))
+
+
+def _make_log_huber_regressor(**kwargs: Any) -> TransformedTargetRegressor:
+    """Build ``LogHuberRegressor``: Huber on log1p(ADR), fit inside each fold.
+
+    Multiplicative form: errors scale with price, so the log target stops a
+    few luxury rows dominating the fit. Unused transform kwargs that the
+    baseline-params plumbing may pass are ignored; the log1p/safe-expm1 pair
+    is forced so a tuned trial can never change the target transform.
+    """
+    regressor = kwargs.pop("regressor", None)
+    for key in ("func", "inverse_func", "check_inverse"):
+        kwargs.pop(key, None)
+    if regressor is None:
+        huber_params: dict[str, Any] = {"alpha": 10.0, "max_iter": 500}
+        huber_params.update(kwargs)
+        regressor = HuberRegressor(**huber_params)
+    elif kwargs:
+        regressor.set_params(**kwargs)
+    return TransformedTargetRegressor(
+        regressor=regressor, func=np.log1p, inverse_func=_safe_expm1
+    )
+
+
+def _make_stacking_meta_learner() -> Ridge:
+    """Non-negative, regularized stacking meta-learner (no free intercept).
+
+    Replaces the unconstrained Huber meta-learner, which on unscaled
+    collinear OOF predictions assigned opposing signed weights and diverged
+    out of window (run-v2-prod stacking holdout 40.207, R2 -0.890).
+    ``positive=True`` forbids negative coefficients; ``alpha=10`` shrinks
+    toward zero; no intercept stops a constant term amplifying extrapolation.
+    """
+    return Ridge(alpha=10.0, positive=True, fit_intercept=False)
+
 # Split provenance attached to every logged run, so the tracked reports can
 # state the protocol their numbers were produced under instead of leaving the
 # reader to infer it (audit M5). Populated once per pipeline run.
@@ -202,6 +256,11 @@ def available_model_factories() -> dict[str, Callable[..., Any]]:
         "ElasticNet": lambda **kw: ElasticNet(random_state=SEED, max_iter=5000, **kw),
         "LinearSVR": lambda **kw: LinearSVR(random_state=SEED, max_iter=5000, **kw),
         "HuberRegressor": lambda **kw: HuberRegressor(**{"alpha": 10.0, "max_iter": 500, **kw}),
+        # Multiplicative extrapolator: Huber on log1p(ADR). Registered under
+        # its own name so baseline/tuning/ensemble plumbing treats it as a
+        # distinct candidate; the wrapper is fit strictly inside each fold.
+        "LogHuberRegressor": _make_log_huber_regressor,
+        "HuberMLPRegressor": lambda **kw: _make_huber_mlp_regressor(**{"log_target": True, **kw}),
         "RandomForestRegressor": _factory(
             RandomForestRegressor,
             n_estimators=80,
@@ -222,13 +281,34 @@ def available_model_factories() -> dict[str, Callable[..., Any]]:
             HistGradientBoostingRegressor, loss="absolute_error", random_state=SEED,
             categorical_features="from_dtype",
         ),
+        # v2 baseline defaults restored (pre-flight): host regularised MLP
+        # (alpha 1e-2..10, wider nets) scored 23.175 CV in the v3 ablation
+        # versus 19.508 for the v2 default. Stronger regularisation lives
+        # only in TUNING_SPACES["MLPRegressor"], never in this baseline.
         "MLPRegressor": _factory(
             MLPRegressor,
             hidden_layer_sizes=(64, 32),
+            alpha=0.0001,
             max_iter=200,
             early_stopping=True,
             n_iter_no_change=5,
             random_state=SEED,
+        ),
+        "LogMLPRegressor": lambda **kw: TransformedTargetRegressor(
+            regressor=MLPRegressor(
+                hidden_layer_sizes=(128, 64),
+                activation="relu",
+                alpha=1.0,
+                batch_size=256,
+                learning_rate_init=1e-3,
+                max_iter=300,
+                early_stopping=True,
+                n_iter_no_change=10,
+                random_state=SEED,
+                **{k: v for k, v in kw.items() if k != "regressor"},
+            ),
+            func=np.log1p,
+            inverse_func=_safe_expm1,
         ),
         "TrendResidualRegressor": lambda **kw: TrendResidualRegressor(
             **{"alpha": 1.0, "n_estimators": 200, "random_state": SEED, **kw}
@@ -246,6 +326,13 @@ def available_model_factories() -> dict[str, Callable[..., Any]]:
             # Read pandas ``category`` columns natively instead of one-hot.
             # Correct with tree_method="hist" on CPU and CUDA.
             "enable_categorical": True,
+            # Variant B safer defaults (run-v2-prod collapse fix): rare levels
+            # go one-hot at <=16, large categories need support to split, and
+            # leaves need real weight before a split is taken.
+            "max_cat_to_onehot": 16,
+            "max_cat_threshold": 8,
+            "min_child_weight": 10,
+            "reg_lambda": 5.0,
         }
         if cuda_available():
             # Colab GPU runtime: hist + cuda; CPU fallback is the default path.
@@ -264,13 +351,29 @@ def available_model_factories() -> dict[str, Callable[..., Any]]:
             # LightGBM ignores ``subsample`` unless bagging_freq > 0.
             subsample=0.8,
             subsample_freq=1,
+            # Variant B safe defaults: small leaves cannot chase a few rare
+            # interaction levels in the earliest forward-chaining folds.
+            # NOTE: the v3 ablation deconfounded routing vs defaults and
+            # showed the old defaults (min_child_samples=20, reg_lambda=0)
+            # beat these safe ones at the promoted Variant A routing.
+            min_child_samples=20,
+            reg_lambda=0.0,
         )
     # Optional boosted-tree family: registered only when catboost is installed.
     if _import_optional("catboost") is not None:
         from catboost import CatBoostRegressor
 
+        catboost_defaults: dict[str, Any] = {
+            "random_seed": SEED,
+            "loss_function": "MAE",
+            "verbose": 0,
+            "thread_count": -1,
+            "border_count": 128,
+        }
+        if _catboost_gpu_works():
+            catboost_defaults["task_type"] = "GPU"
         factories["CatBoostRegressor"] = _factory(
-            CatBoostRegressor, random_seed=SEED, loss_function="MAE", verbose=0
+            CatBoostRegressor, **catboost_defaults
         )
     else:
         # Faithful to audit: cleanly omit the optional family instead of
@@ -279,6 +382,185 @@ def available_model_factories() -> dict[str, Callable[..., Any]]:
         pass
 
     return factories
+
+
+_CATBOOST_GPU_OK: bool | None = None
+
+
+def _catboost_gpu_works() -> bool:
+    """Probe: True only if a tiny MAE GPU fit with string cats fits cleanly.
+
+    Task rule: enable ``task_type="GPU"`` only when the probe passes on the
+    active machine (Colab GPU). Any failure (no GPU, driver, string-cat
+    refusal) keeps CatBoost on clean multithreaded CPU. Cached; never raises.
+    """
+    global _CATBOOST_GPU_OK
+    if _CATBOOST_GPU_OK is not None:
+        return _CATBOOST_GPU_OK
+    _CATBOOST_GPU_OK = False
+    if not cuda_available():
+        return _CATBOOST_GPU_OK
+    try:
+        from catboost import CatBoostRegressor
+
+        frame = pd.DataFrame(
+            {"x": [0.0, 1.0, 2.0, 3.0], "c": pd.Categorical(["a", "b", "a", "b"])}
+        )
+        probe = CatBoostRegressor(
+            iterations=4,
+            loss_function="MAE",
+            task_type="GPU",
+            verbose=0,
+            random_seed=SEED,
+        )
+        probe.fit(frame, [1.0, 2.0, 3.0, 4.0], cat_features=[1])
+        _CATBOOST_GPU_OK = bool(np.isfinite(probe.predict(frame)).all())
+    except Exception:
+        _CATBOOST_GPU_OK = False
+    return _CATBOOST_GPU_OK
+
+
+class HuberMLPRegressor(BaseEstimator, RegressorMixin):
+    """sklearn wrapper over ``hotel_booking.neural.mlp.MLP`` (NumPy backend).
+
+    Huber loss, ``norm="layer"``, per-layer dropout, AdamW weight decay, and
+    a chronological in-fold validation tail for early stopping (best weights
+    restored). The pipeline puts scaling/one-hot *before* this estimator, so
+    the network only ever sees fold-fit dense features. When ``torch`` is
+    installed the same NumPy backend still drives training (it needs no
+    torch), so Colab and local Mac behave identically; the torch path is
+    deliberately not required. ``loss="l1"`` maps to the backend Huber with
+    a tiny delta (near-L1). Set ``log_target=True`` for the log1p form; the
+    registry exposes that as ``LogMLPRegressor``-style raw/log variants via
+    ``_make_huber_mlp_regressor``.
+
+    All state is created inside ``fit`` on the rows handed to it: zero
+    leakage under CV.
+    """
+
+    _VALID_LOSSES = ("huber", "l1", "mse")
+
+    def __sklearn_tags__(self) -> Any:
+        # sklearn's VotingRegressor validates members via tags; an untagged
+        # wrapper (estimator_type=None) fails "should be a regressor".
+        # Delegate via BaseEstimator to avoid a super() loop
+        # (RegressorMixin.__sklearn_tags__ calls super()).
+        tags = BaseEstimator.__sklearn_tags__(self)
+        tags.estimator_type = "regressor"
+        return tags
+
+    def __init__(
+        self,
+        hidden_layer_sizes: tuple[int, ...] = (128, 64),
+        activation: str = "relu",
+        dropout: float = 0.2,
+        weight_decay: float = 1e-2,
+        norm: str = "layer",
+        loss: str = "huber",
+        huber_delta: float = 1.0,
+        learning_rate: float = 1e-3,
+        batch_size: int = 256,
+        epochs: int = 60,
+        patience: int = 8,
+        log_target: bool = False,
+        random_state: int = SEED,
+    ) -> None:
+        self.hidden_layer_sizes = tuple(hidden_layer_sizes)
+        self.activation = activation
+        self.dropout = dropout
+        self.weight_decay = weight_decay
+        self.norm = norm
+        self.loss = loss
+        self.huber_delta = huber_delta
+        self.learning_rate = learning_rate
+        self.batch_size = batch_size
+        self.epochs = epochs
+        self.patience = patience
+        self.log_target = log_target
+        self.random_state = random_state
+
+    def _config(self) -> Any:
+        from hotel_booking.neural.mlp import MLPConfig
+
+        loss_name = str(self.loss).lower()
+        if loss_name == "l1":
+            backend_loss, delta = "huber", min(float(self.huber_delta), 0.05)
+        elif loss_name == "huber":
+            backend_loss, delta = "huber", float(self.huber_delta)
+        elif loss_name == "mse":
+            backend_loss, delta = "mse", float(self.huber_delta)
+        else:
+            raise ValueError(f"Unsupported loss {self.loss!r}; use one of {self._VALID_LOSSES}.")
+        return MLPConfig(
+            task="regression",
+            hidden=tuple(int(h) for h in self.hidden_layer_sizes),
+            activation=str(self.activation),
+            norm=str(self.norm),
+            dropout=float(self.dropout),
+            weight_decay=float(self.weight_decay),
+            optimizer="adamw",
+            lr=float(self.learning_rate),
+            batch_size=int(self.batch_size),
+            epochs=int(self.epochs),
+            patience=int(self.patience),
+            loss=backend_loss,
+            huber_delta=delta,
+            seed=int(self.random_state),
+            dtype="float32",
+        )
+
+    def fit(self, X: Any, y: Any) -> "HuberMLPRegressor":
+        from hotel_booking.neural.mlp import MLP
+
+        matrix = np.asarray(X, dtype="float64")
+        if matrix.ndim == 1:
+            matrix = matrix.reshape(-1, 1)
+        target = np.asarray(y, dtype="float64").reshape(-1)
+        finite = np.isfinite(target)
+        matrix, target = matrix[finite], target[finite]
+        # Median-impute any residual NaN the preprocessor left through.
+        medians = np.nanmedian(np.where(np.isfinite(matrix), matrix, np.nan), axis=0)
+        medians = np.where(np.isfinite(medians), medians, 0.0)
+        bad = ~np.isfinite(matrix)
+        if bad.any():
+            rows, cols = np.where(bad)
+            matrix[rows, cols] = medians[cols]
+        self.medians_ = medians
+        work = np.log1p(np.clip(target, 0.0, None)) if self.log_target else target
+        # Chronological in-fold tail (rows are date-sorted by the caller) is
+        # the early-stopping monitor; it never contains validation/holdout rows.
+        n_val = int(0.12 * len(work))
+        if len(work) >= 400 and n_val >= 50:
+            X_tr, y_tr = matrix[:-n_val], work[:-n_val]
+            X_val, y_val = matrix[-n_val:], work[-n_val:]
+        else:
+            X_tr, y_tr, X_val, y_val = matrix, work, None, None
+        self.network_ = MLP(self._config())
+        self.network_.fit(X_tr, y_tr, X_val=X_val, y_val=y_val)
+        self.n_features_in_ = matrix.shape[1]
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        if getattr(self, "network_", None) is None:
+            raise RuntimeError("HuberMLPRegressor is not fitted")
+        matrix = np.asarray(X, dtype="float64")
+        if matrix.ndim == 1:
+            matrix = matrix.reshape(-1, 1)
+        bad = ~np.isfinite(matrix)
+        if bad.any():
+            rows, cols = np.where(bad)
+            matrix = matrix.copy()
+            matrix[rows, cols] = self.medians_[cols]
+        pred = np.asarray(self.network_.predict(matrix), dtype="float64").reshape(-1)
+        if self.log_target:
+            pred = _safe_expm1(pred)
+        return pred
+
+
+def _make_huber_mlp_regressor(**kwargs: Any) -> Any:
+    """Huber-MLP factory: raw-by-default, ``log_target=True`` for log variant."""
+    kwargs.pop("regressor", None)
+    return HuberMLPRegressor(**kwargs)
 
 
 #: Column names the detrending design reads by name (never by position).
@@ -489,12 +771,12 @@ TUNING_SPACES: dict[str, Callable[[Any], dict[str, Any]]] = {
         "learning_rate": t.suggest_float("learning_rate", 0.02, 0.3, log=True),
         "subsample": t.suggest_float("subsample", 0.6, 1.0),
         "colsample_bytree": t.suggest_float("colsample_bytree", 0.6, 1.0),
-        "min_child_weight": t.suggest_int("min_child_weight", 1, 20),
+        "min_child_weight": t.suggest_int("min_child_weight", 1, 40),
         # Missing regularisers from the v2 spec.
         "reg_alpha": t.suggest_float("reg_alpha", 1e-8, 10.0, log=True),
         "reg_lambda": t.suggest_float("reg_lambda", 1e-3, 20.0, log=True),
         "max_cat_to_onehot": t.suggest_int("max_cat_to_onehot", 2, 64),
-        "max_cat_threshold": t.suggest_int("max_cat_threshold", 16, 64),
+        "max_cat_threshold": t.suggest_int("max_cat_threshold", 8, 64),
         # L1 loss matches the MAE selection metric.
         "objective": "reg:absoluteerror",
     },
@@ -507,9 +789,9 @@ TUNING_SPACES: dict[str, Callable[[Any], dict[str, Any]]] = {
         "subsample_freq": 1,
         "colsample_bytree": t.suggest_float("colsample_bytree", 0.6, 1.0),
         "colsample_bynode": t.suggest_float("colsample_bynode", 0.4, 1.0),
-        "min_child_samples": t.suggest_int("min_child_samples", 5, 60),
+        "min_child_samples": t.suggest_int("min_child_samples", 10, 100),
         "reg_alpha": t.suggest_float("reg_alpha", 1e-8, 10.0, log=True),
-        "reg_lambda": t.suggest_float("reg_lambda", 1e-8, 10.0, log=True),
+        "reg_lambda": t.suggest_float("reg_lambda", 1e-3, 20.0, log=True),
         # L1 loss matches the MAE selection metric.
         "objective": "regression_l1",
     },
@@ -523,14 +805,45 @@ TUNING_SPACES: dict[str, Callable[[Any], dict[str, Any]]] = {
         "learning_rate": t.suggest_float("learning_rate", 0.02, 0.3, log=True),
         "max_leaf_nodes": t.suggest_int("max_leaf_nodes", 15, 63),
     },
-    # PCA component search (float = fraction of variance)
     "CatBoostRegressor": lambda t: {
-        "depth": t.suggest_int("depth", 4, 10),
-        "learning_rate": t.suggest_float("learning_rate", 0.02, 0.3, log=True),
-        "iterations": t.suggest_int("iterations", 300, 2500, step=100),
-        "l2_leaf_reg": t.suggest_float("l2_leaf_reg", 1e-3, 30.0, log=True),
-        "random_strength": t.suggest_float("random_strength", 0.0, 5.0),
-        "min_data_in_leaf": t.suggest_int("min_data_in_leaf", 1, 50),
+        "depth": t.suggest_int("depth", 5, 8),
+        "learning_rate": t.suggest_float("learning_rate", 0.03, 0.15, log=True),
+        "iterations": t.suggest_int("iterations", 600, 1400, step=200),
+        "l2_leaf_reg": t.suggest_float("l2_leaf_reg", 1.0, 15.0, log=True),
+        "random_strength": t.suggest_float("random_strength", 0.5, 3.0),
+        "rsm": t.suggest_float("rsm", 0.6, 1.0),
+        "thread_count": -1,
+        "border_count": 128,
+    },
+    "MLPRegressor": lambda t: {
+        "hidden_layer_sizes": t.suggest_categorical(
+            "hidden_layer_sizes", [(64, 32), (128, 64), (128, 64, 32), (96, 48)]
+        ),
+        "alpha": t.suggest_float("alpha", 1e-2, 10.0, log=True),
+        "batch_size": t.suggest_categorical("batch_size", [128, 256, 512]),
+        "learning_rate_init": t.suggest_float("learning_rate_init", 3e-4, 3e-3, log=True),
+        "activation": t.suggest_categorical("activation", ["relu", "tanh"]),
+        "early_stopping": True,
+        "n_iter_no_change": 10,
+        "max_iter": 300,
+    },
+    "LogHuberRegressor": lambda t: {
+        "alpha": t.suggest_float("alpha", 0.1, 30.0, log=True),
+        "epsilon": t.suggest_float("epsilon", 1.05, 2.0),
+    },
+    "HuberMLPRegressor": lambda t: {
+        "hidden_layer_sizes": t.suggest_categorical(
+            "hidden_layer_sizes", [(64, 32), (128, 64), (128, 64, 32)]
+        ),
+        "dropout": t.suggest_float("dropout", 0.1, 0.3),
+        "weight_decay": t.suggest_float("weight_decay", 1e-4, 1e-1, log=True),
+        "learning_rate": t.suggest_float("learning_rate", 3e-4, 3e-3, log=True),
+        "batch_size": t.suggest_categorical("batch_size", [128, 256, 512]),
+        "loss": t.suggest_categorical("loss", ["huber", "l1"]),
+        "norm": "layer",
+        "log_target": t.suggest_categorical("log_target", [False, True]),
+        "epochs": 60,
+        "patience": 8,
     },
     "PCA": lambda t: {"n_components": t.suggest_float("n_components", 0.50, 0.99, step=0.05)},
     # SelectKBest k selection
@@ -546,10 +859,27 @@ TUNING_ORDER = (
     "Ridge",
     "LinearSVR",
     "HuberRegressor",
+    "LogHuberRegressor",
     "HistGradientBoostingRegressor",
     "XGBRegressor",
     "LGBMRegressor",
     "CatBoostRegressor",
+    "MLPRegressor",
+    "HuberMLPRegressor",
+)
+
+#: Core diverse families that always receive tuning budget first (when
+#: scored and installed). The slow v3 neural/log additions
+#: (``HuberMLPRegressor``, ``LogHuberRegressor``, ``LogMLP*``) are kept out
+#: of this tuple on purpose: they may fill spare slots only after every
+#: scored core family is in, so they can never displace a stronger model.
+CORE_TUNING_FAMILIES: tuple[str, ...] = (
+    "CatBoostRegressor",
+    "HuberRegressor",
+    "LinearSVR",
+    "HistGradientBoostingRegressor",
+    "LGBMRegressor",
+    "XGBRegressor",
 )
 
 #: Families never tuned by default (baseline score only).
@@ -598,15 +928,33 @@ def select_tuning_candidates(
     ]
     kept.sort(key=lambda item: item[1])
     names = [name for name, _ in kept]
-    if tune_top_k is not None and tune_top_k > 0:
-        names = names[: int(tune_top_k)]
-    # Guarantee the required diverse families are offered tuning when scored.
-    required_families = (
-        "CatBoostRegressor", "XGBRegressor", "LGBMRegressor",
-        "HuberRegressor", "LinearSVR",
-    )
     scored_names = {n for n, _ in scored}
-    for required in required_families:
+    if tune_top_k is not None and tune_top_k > 0:
+        # Budget protection: reserve slots for the scored core families
+        # first (best CV first among them), then fill any remaining slots
+        # by overall CV rank. Slow v3 additions can only take a spare slot;
+        # they never push a core family out of a top-k budget.
+        limit = int(tune_top_k)
+        mae_by_name = dict(scored)
+        core_ranked = sorted(
+            (
+                name
+                for name in CORE_TUNING_FAMILIES
+                if name in scored_names
+                and name in installed
+                and name not in NEVER_TUNE_BY_DEFAULT
+            ),
+            key=lambda name: mae_by_name[name],
+        )
+        picked: list[str] = core_ranked[:limit]
+        for name in names:
+            if len(picked) >= limit:
+                break
+            if name not in picked:
+                picked.append(name)
+        return picked or pool
+    # No top-k cap: every kept family is tuned; still guarantee the core set.
+    for required in CORE_TUNING_FAMILIES:
         if (
             required in scored_names
             and required in installed
@@ -774,6 +1122,14 @@ def model_family_kind(model: Any, model_name: str = "") -> str:
     """
     name = (model_name or type(model).__name__).lower()
     cls = type(model).__name__.lower()
+    # Unwrap target-transformed / tail-stopped wrappers so the inner
+    # estimator decides the family (LogHuber, LogMLP, HuberMLP are linear-phase).
+    inner = getattr(model, "regressor", None) or getattr(model, "model", None)
+    if inner is not None and inner is not model:
+        name = name or type(inner).__name__.lower()
+        cls = type(inner).__name__.lower()
+    if any(k in cls for k in ("hubermlp",)) or "hubermlp" in name:
+        return "linear"
     if any(
         k in name or k in cls
         for k in ("lgbm", "lightgbm", "histgradient", "catboost", "trend", "detrend")
@@ -969,6 +1325,8 @@ def make_pipeline(
     early_stopping: bool = True,
     log_target: bool = False,
     include_engineered: bool = True,
+    drop_high_cardinality: bool | None = None,
+    preprocessor_kind: str | None = None,
 ) -> Pipeline:
     """Wrap *model* behind a leakage-free preprocessor inside one ``Pipeline``.
 
@@ -988,9 +1346,29 @@ def make_pipeline(
       ``days_since_start`` and ``LeadTime_log``.
 
     ``PreviousBookingsNotCanceled`` is always numeric.
+
+    v3 variant routing (promoted by local 5-fold forward-chaining CV):
+
+    * XGB defaults to Variant C (linear one-hot, ``min_frequency=50``,
+      interactions dropped): 18.166 vs B 18.723 vs A 26.570.
+    * LGBM defaults to Variant A (native cat + interactions, old defaults):
+      17.679, beating B 18.220 / C 18.382 (deconfounded: A2, same routing
+      with safe defaults, scored 18.280).
+    * CatBoost keeps its native path with interactions (unchanged).
+    * ``preprocessor_kind`` / ``drop_high_cardinality`` override the routing
+      explicitly (used by the ablation script to force Variant A/B/C).
     """
     numeric_cols = list(numeric_cols)
     categorical_cols = list(categorical_cols)
+    _name_low = (model_name or type(model).__name__).lower()
+    _is_catboost = "catboost" in _name_low
+    _is_xgb = "xgb" in _name_low
+    _is_lgbm = any(k in _name_low for k in ("lgbm", "lightgbm"))
+    _is_xgb_lgbm = _is_xgb or _is_lgbm
+    if drop_high_cardinality is None:
+        # XGB (Variant C) drops the high-cardinality interactions; LGBM
+        # (Variant A) keeps them; CatBoost is unaffected either way.
+        drop_high_cardinality = _is_xgb and not _is_catboost
     # The feature step emits these interactions; they are categorical, so the
     # preprocessor must name them on the categorical branch. Raw mode has no
     # feature step, so it must not name them either.
@@ -998,6 +1376,11 @@ def make_pipeline(
         categorical_cols = list(
             dict.fromkeys([*categorical_cols, *ENGINEERED_CATEGORICAL_COLUMNS])
         )
+        if drop_high_cardinality:
+            categorical_cols = [
+                c for c in categorical_cols
+                if c not in HIGH_CARDINALITY_INTERACTIONS
+            ]
 
     # PreviousBookingsNotCanceled is a count: always numeric, never one-hot.
     if "PreviousBookingsNotCanceled" in categorical_cols:
@@ -1027,6 +1410,11 @@ def make_pipeline(
         include_causal_rates=include_causal_rates,
     )
     kind = model_family_kind(model, model_name)
+    if preprocessor_kind is not None:
+        kind = preprocessor_kind
+    elif _is_xgb and not _is_catboost:
+        # Promoted default: XGB runs Variant C (linear one-hot) by default.
+        kind = "linear"
     if early_stopping and _is_tree_booster(model):
         # Already-constructed estimator: the wrapper owns the eval_set fit.
         model = TailEarlyStoppingRegressor(model)
@@ -1180,6 +1568,7 @@ def cross_validate_pipeline(
     seed: int = SEED,
     groups: Any | None = None,
     fold_callback: Callable[[int, dict[str, float]], None] | None = None,
+    splits: list[tuple[np.ndarray, np.ndarray]] | None = None,
 ) -> tuple[dict[str, float], np.ndarray]:
     """Run leakage-free CV; return aggregated metrics and OOF predictions.
 
@@ -1196,18 +1585,22 @@ def cross_validate_pipeline(
         arrival_dates_from_features as _dates,
     )
 
-    dates = _dates(X)
-    if dates is not None:
-        splitter: Any = _FCS(dates, n_splits=n_splits)
+    if splits is not None:
+        fold_list = list(splits)
     else:
-        splitter = get_cv_splitter(
-            "regression", n_splits=n_splits, seed=seed, group_aware=groups is not None
-        )
+        dates = _dates(X)
+        if dates is not None:
+            splitter: Any = _FCS(dates, n_splits=n_splits)
+        else:
+            splitter = get_cv_splitter(
+                "regression", n_splits=n_splits, seed=seed, group_aware=groups is not None
+            )
+        fold_list = list(splitter.split(X, y, groups))
 
     fold_metrics: list[dict[str, float]] = []
     oof = np.full(len(X), np.nan, dtype="float64")
 
-    for fold_index, (train_idx, val_idx) in enumerate(splitter.split(X, y, groups)):
+    for fold_index, (train_idx, val_idx) in enumerate(fold_list):
         if groups is not None:
             assert_disjoint_splits(
                 np.asarray(groups)[train_idx],
@@ -1434,6 +1827,29 @@ def run_optimization(
     numeric_cols, categorical_cols = split_feature_types(X_train, feature_cols)
     results: dict[str, dict[str, Any]] = {}
 
+    # v3 aligned tuning folds: build the exact cv_folds (5-fold)
+    # forward-chaining splitter once, then score trials on its last
+    # tuning_folds folds (splits[-tuning_folds:]). Training windows match
+    # 5-fold CV, so tuning MAEs track CV MAEs; still strictly chronological
+    # and group-disjoint (hence zero leakage).
+    from hotel_booking.preprocessing.leakage import ForwardChainingSplit as _FCS
+    from hotel_booking.preprocessing.leakage import (
+        arrival_dates_from_features as _dates,
+    )
+
+    _dates_train = _dates(X_train)
+    if _dates_train is not None:
+        _all_splits = list(
+            _FCS(_dates_train, n_splits=int(cv_folds)).split(X_train, y_train, groups)
+        )
+    else:
+        _splitter = get_cv_splitter(
+            "regression", n_splits=int(cv_folds), seed=seed,
+            group_aware=groups is not None,
+        )
+        _all_splits = list(_splitter.split(X_train, y_train, groups))
+    _tuning_splits = _all_splits[-int(tuning_folds):] if tuning_folds else _all_splits
+
     def _guard_pipeline(params: dict[str, Any], name: str) -> Pipeline:
         return make_pipeline(
             factory_for(name)(**params),
@@ -1494,6 +1910,7 @@ def run_optimization(
                 seed,
                 groups=groups,
                 fold_callback=_on_fold,
+                splits=_tuning_splits,
             )
             # Tune on MAE: RMSE is dominated by a handful of extreme ADR rows
             # and its fold-to-fold spread is one observation, not model variance
@@ -1680,29 +2097,20 @@ def _ensemble_family_bucket(name: str, info: dict[str, Any] | None = None) -> st
     return fam or "other"
 
 
-ENSEMBLE_CV_MARGIN = 1.0
+# (defined once near the top; kept in sync here for readers of this section)
+ENSEMBLE_CV_MARGIN = 1.5
 
 
 def _diverse_top_models(
     tuned_models: dict[str, dict[str, Any]],
-    k: int = 3,
+    k: int = 4,
     *,
     margin: float = ENSEMBLE_CV_MARGIN,
 ) -> dict[str, dict[str, Any]]:
-    """Pick ensemble bases by strength first, then family diversity.
+    """Pick ensemble bases by strength first, then family diversity. (v3)
 
-    1. Always pick the #1 overall model by CV MAE.
-    2. Pick the best model from a *different* family bucket (linear/trend vs.
-       GBDT vs. forest vs. neural) by CV MAE.
-    3. Fill the remaining slots with the strongest remaining models by CV
-       MAE, allowing two strong GBDTs (e.g. CatBoost + XGBoost) next to a
-       strong linear model.
-
-    A model is admitted only if it is within ``margin`` MAE of #1, so a weak
-    family (e.g. ExtraTrees/RandomForest > 1.0 MAE behind the leaders) is
-    never forced in for diversity's sake. The TrendResidualRegressor is no
-    longer force-preferred; it enters only when it is strong enough on CV
-    MAE, like every other model.
+    Admits up to ``k=4`` bases within ``margin`` (1.5) MAE of the CV leader,
+    preferring distinct family buckets (GBDT / Linear / Neural / Forest).
     """
     ordered = sorted(
         tuned_models.items(),
@@ -1939,9 +2347,9 @@ class _ForwardChainingOOFStacking(BaseEstimator, RegressorMixin):
        the exact rows it is handed (``_oofs`` below): every base model is
        cloned and fit on the expanding train window, then predicts the next
        block. No row ever trains its own meta-feature.
-    2. The meta-learner (HuberRegressor, MAE-robust) is fit on the valid
-       OOF rows only. Rows in the first forward block have no OOF
-       prediction and are excluded from meta-training, never leaked in.
+    2. The meta-learner (non-negative Ridge, alpha=10, no intercept) is fit
+       on the valid OOF rows only. Rows in the first forward block have no
+       OOF prediction and are excluded from meta-training, never leaked in.
     3. Base models are refit on all handed rows for inference.
 
     Because ``fit`` recomputes OOF on whatever rows the outer CV hands it,
@@ -2056,13 +2464,23 @@ class _ForwardChainingOOFStacking(BaseEstimator, RegressorMixin):
 
 
 
-def _l1_simplex_weights(oof_matrix: np.ndarray, target: np.ndarray) -> np.ndarray:
+def _l1_simplex_weights(
+    oof_matrix: np.ndarray,
+    target: np.ndarray,
+    *,
+    shrinkage: float = 0.25,
+    min_weight: float = 0.10,
+) -> np.ndarray:
     """Fit non-negative blending weights that sum to 1 by minimizing MAE.
 
-    Uses ``scipy.optimize.linprog`` (L1 objective with slack variables,
-    simplex constraints w >= 0, sum(w) == 1) on the valid OOF rows. This
-    replaces L2 ``nnls``: a single outlier booking cannot dominate the
-    weights the way squared loss lets it.
+    L1 simplex fit on valid OOF rows, then regularized toward uniform:
+    ``w = (1 - shrinkage) * w_lp + shrinkage * uniform``, followed by a
+    minimum-weight floor (``w_i >= min_weight``, renormalized to sum 1).
+    The shrinkage and floor stop early forward-chaining folds (few OOF
+    rows) collapsing to extreme single-model weights, which is why
+    unregularized blending (15.686 CV) lost to equal-weight voting
+    (15.160 CV) in run-v2-prod. Floor is capped at ``0.5 / k`` so the
+    constraints stay feasible for any k. Fit strictly inside each fold.
     """
     from scipy import sparse
     from scipy.optimize import linprog
@@ -2105,7 +2523,19 @@ def _l1_simplex_weights(oof_matrix: np.ndarray, target: np.ndarray) -> np.ndarra
     if res.success and res.x is not None:
         w = np.clip(np.asarray(res.x[:n_models], dtype="float64"), 0.0, None)
         if w.sum() > 0:
-            return w / w.sum()
+            w = w / w.sum()
+            uniform = np.full(n_models, 1.0 / n_models)
+            shrink = float(np.clip(shrinkage, 0.0, 1.0))
+            w = (1.0 - shrink) * w + shrink * uniform
+            floor = min(float(min_weight), 0.5 / n_models)
+            if floor > 0:
+                w = np.maximum(w, floor)
+                w = w / w.sum()
+                # One renormalization can dip a weight below the floor when
+                # the sum overshoots; iterate the projection twice.
+                w = np.maximum(w, floor)
+                w = w / w.sum()
+            return w
     return np.full(n_models, 1.0 / n_models)
 
 
@@ -2376,13 +2806,13 @@ def run_ensembles(
         groups,
         oof_matrix,
         valid,
-        HuberRegressor(alpha=10.0, max_iter=500),
+        _make_stacking_meta_learner(),
     )
 
-    print("[ensemble] StackingRegressor (forward-chain OOF, Huber meta-learner)")
+    print("[ensemble] StackingRegressor (forward-chain OOF, non-negative Ridge meta-learner)")
     stacking = _ForwardChainingOOFStacking(
         estimators=fresh_bases(),
-        final_estimator=HuberRegressor(alpha=10.0, max_iter=500),
+        final_estimator=_make_stacking_meta_learner(),
         n_splits=n_splits,
         seed=seed,
         groups=groups,
@@ -2396,7 +2826,7 @@ def run_ensembles(
         stacking,
         {
             "estimators": [name for name, _ in base_estimators],
-            "final_estimator": "HuberRegressor",
+            "final_estimator": "Ridge(positive=True,alpha=10,fit_intercept=False)",
             "cv": "forward_chaining_group_disjoint_oof",
             "meta_rows": int(valid.sum()),
         },

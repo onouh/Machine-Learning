@@ -336,5 +336,14 @@ def test_weighted_blending_refits_weights_per_fit():
 
     assert first.sum() == pytest.approx(1.0)
     assert second.sum() == pytest.approx(1.0)
-    assert first[0] > 0.9 and first[1] < 0.1
-    assert second[1] > 0.9 and second[0] < 0.1
+    # The weights flip between fits (refit per fit), but the v3
+    # regularized simplex caps dominance: shrinkage toward uniform plus a
+    # minimum-weight floor keep the loser at >= ~0.1 and the winner below
+    # the pre-v3 0.9 extreme. Unregularized v2 weights (>0.9/<0.1) lost to
+    # equal-weight voting in run-v2-prod.
+    assert first[0] > first[1]
+    assert second[1] > second[0]
+    assert first.min() >= 0.09
+    assert second.min() >= 0.09
+    assert first.max() < 0.9
+    assert second.max() < 0.9
