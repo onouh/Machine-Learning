@@ -906,9 +906,20 @@ def select_tuning_candidates(
     limit = int(tune_top_k) if tune_top_k is not None and tune_top_k > 0 else None
     if not baseline_result:
         # No baseline scores (e.g. a --stage optimize-only invocation after
-        # a checkpoint resume): the top-k budget still applies, so cap the
-        # static pool instead of silently tuning every family.
-        return pool[:limit] if limit else pool
+        # a checkpoint resume): the top-k budget still applies and the core
+        # families still come first, so cap the static pool accordingly
+        # instead of silently tuning every family (or letting LogHuber /
+        # neural slots displace a core model at k=6).
+        if limit:
+            core = [n for n in CORE_TUNING_FAMILIES if n in pool]
+            picked = core[:limit]
+            for name in pool:
+                if len(picked) >= limit:
+                    break
+                if name not in picked:
+                    picked.append(name)
+            return picked
+        return pool
     scored: list[tuple[str, float]] = []
     for name, info in baseline_result.items():
         if info.get("status") == "FAILED" or name in NEVER_TUNE_BY_DEFAULT:
@@ -918,7 +929,16 @@ def select_tuning_candidates(
             continue
         scored.append((name, float(mae)))
     if not scored:
-        return pool[:limit] if limit else pool
+        if limit:
+            core = [n for n in CORE_TUNING_FAMILIES if n in pool]
+            picked = core[:limit]
+            for name in pool:
+                if len(picked) >= limit:
+                    break
+                if name not in picked:
+                    picked.append(name)
+            return picked
+        return pool
     best_mae = min(mae for _, mae in scored)
     kept = [
         (name, mae)
