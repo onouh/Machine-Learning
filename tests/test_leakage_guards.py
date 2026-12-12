@@ -848,3 +848,27 @@ class TestPhaseBProductionWiring:
             reconstructed = factories[name](**_baseline_params({"params": params}))
             assert type(reconstructed) is type(model)
 
+    def test_voting_from_fitted_matches_fit_and_clone_raises_not_fitted(self) -> None:
+        rng = np.random.default_rng(141)
+        X = pd.DataFrame({"x1": rng.normal(size=60), "x2": rng.normal(size=60)})
+        y = pd.Series(3.0 * X["x1"] - 1.5 * X["x2"] + rng.normal(scale=0.1, size=60))
+        X_tr, X_te = X.iloc[:45], X.iloc[45:]
+        y_tr = y.iloc[:45]
+
+        specs = [(f"r{i}", Ridge(alpha=float(a))) for i, a in enumerate((0.5, 2.0, 10.0, 50.0))]
+        fitted = [(name, clone(est).fit(X_tr, y_tr)) for name, est in specs]
+
+        med_direct = MedianVotingRegressor(estimators=specs).fit(X_tr, y_tr)
+        med_cached = MedianVotingRegressor.from_fitted(fitted, n_features_in=X_tr.shape[1])
+        np.testing.assert_allclose(med_cached.predict(X_te), med_direct.predict(X_te))
+        with pytest.raises(NotFittedError):
+            clone(med_cached).predict(X_te)
+
+        trim_direct = TrimmedMeanVotingRegressor(estimators=specs, trim_count=1).fit(X_tr, y_tr)
+        trim_cached = TrimmedMeanVotingRegressor.from_fitted(
+            fitted, n_features_in=X_tr.shape[1], trim_count=1
+        )
+        np.testing.assert_allclose(trim_cached.predict(X_te), trim_direct.predict(X_te))
+        with pytest.raises(NotFittedError):
+            clone(trim_cached).predict(X_te)
+

@@ -2608,6 +2608,18 @@ class MedianVotingRegressor(RegressorMixin, BaseEstimator):
     def __init__(self, estimators: list[tuple[str, Any]] | None = None) -> None:
         self.estimators = estimators
 
+    @classmethod
+    def from_fitted(
+        cls,
+        fitted_estimators: list[tuple[str, Any]],
+        n_features_in: int,
+    ) -> "MedianVotingRegressor":
+        """Assemble a fitted instance from already-fitted base pipelines."""
+        inst = cls(estimators=[(name, clone(est)) for name, est in fitted_estimators])
+        inst.estimators_ = [(name, est) for name, est in fitted_estimators]
+        inst.n_features_in_ = int(n_features_in)
+        return inst
+
     def fit(self, X: Any, y: Any) -> "MedianVotingRegressor":
         self.estimators_ = _fit_ensemble_members(
             self.estimators, X, y, "MedianVotingRegressor"
@@ -2635,6 +2647,22 @@ class TrimmedMeanVotingRegressor(RegressorMixin, BaseEstimator):
     ) -> None:
         self.estimators = estimators
         self.trim_count = trim_count
+
+    @classmethod
+    def from_fitted(
+        cls,
+        fitted_estimators: list[tuple[str, Any]],
+        n_features_in: int,
+        trim_count: int = 1,
+    ) -> "TrimmedMeanVotingRegressor":
+        """Assemble a fitted instance from already-fitted base pipelines."""
+        inst = cls(
+            estimators=[(name, clone(est)) for name, est in fitted_estimators],
+            trim_count=trim_count,
+        )
+        inst.estimators_ = [(name, est) for name, est in fitted_estimators]
+        inst.n_features_in_ = int(n_features_in)
+        return inst
 
     def fit(self, X: Any, y: Any) -> "TrimmedMeanVotingRegressor":
         self.estimators_ = _fit_ensemble_members(
@@ -2817,16 +2845,116 @@ def run_ensembles(
     print(f"[ensemble] Pool C (K={len(pool_c)}, TrimmedMean): {list(pool_c)}")
     print(f"[ensemble] Pool A (K={len(pool_a)}, Stacking/Blending): {list(pool_a)}")
 
-    def _evaluate(name: str, model: Any, params: dict[str, Any], family: str) -> None:
+    # Fit each unique base model strictly inside each CV fold once (and once on
+    # full X_train) so Voting, MedianVoting, TrimmedMeanVoting, and Pool A OOF
+    # reuse exact fold-local predictions without redundant refits or leakage.
+    from hotel_booking.preprocessing.leakage import (
+        ForwardChainingSplit as _FCS,
+    )
+    from hotel_booking.preprocessing.leakage import (
+        arrival_dates_from_features as _dates,
+    )
+
+    dates = _dates(X_train)
+    if dates is not None:
+        splitter: Any = _FCS(dates, n_splits=n_splits)
+    else:
+        splitter = get_cv_splitter(
+            "regression", n_splits=n_splits, seed=seed, group_aware=groups is not None
+        )
+    folds = list(splitter.split(X_train, y_train, groups))
+    if groups is not None:
+        for train_idx, val_idx in folds:
+            assert_disjoint_splits(
+                np.asarray(groups)[train_idx],
+                np.asarray(groups)[val_idx],
+                label_a="training fold",
+                label_b="validation fold",
+            )
+
+    unique_bases: dict[str, dict[str, Any]] = {}
+    for pool in (pool_b, pool_c, pool_a):
+        for n, info in pool.items():
+            unique_bases.setdefault(n, info)
+
+    base_fold_preds: dict[str, list[np.ndarray]] = {}
+    base_oof: dict[str, np.ndarray] = {}
+    base_cv_times: dict[str, float] = {}
+    base_fitted: dict[str, Any] = {}
+    base_fit_times: dict[str, float] = {}
+
+    print(
+        f"[ensemble] caching fold-local base predictions for {len(unique_bases)} unique bases..."
+    )
+    for name, info in unique_bases.items():
+        base_pipe = make_pipeline(
+            factories[name](**info["best_params"]),
+            numeric_cols,
+            categorical_cols,
+            model_name=name,
+        )
+        t0 = time.time()
+        fold_preds: list[np.ndarray] = []
+        oof_vec = np.full(len(X_train), np.nan, dtype="float64")
+        for train_idx, val_idx in folds:
+            fp = clone(base_pipe)
+            fp.fit(X_train.iloc[train_idx], y_train.iloc[train_idx])
+            pred = np.asarray(fp.predict(X_train.iloc[val_idx]), dtype="float64")
+            fold_preds.append(pred)
+            oof_vec[val_idx] = pred
+        base_cv_times[name] = time.time() - t0
+        base_fold_preds[name] = fold_preds
+        base_oof[name] = oof_vec
+
+        t1 = time.time()
+        base_fitted[name] = clone(base_pipe).fit(X_train, y_train)
+        base_fit_times[name] = time.time() - t1
+
+    def _cv_summary_from_cache(
+        pool_names: list[str],
+        reducer: Callable[[np.ndarray], np.ndarray],
+    ) -> dict[str, float]:
+        fold_metrics: list[dict[str, float]] = []
+        for fold_idx, (_tr, va) in enumerate(folds):
+            mat = np.column_stack([base_fold_preds[n][fold_idx] for n in pool_names])
+            fold_metrics.append(regression_metrics(y_train.iloc[va], reducer(mat)))
+        summary: dict[str, float] = {}
+        metric_names = list(fold_metrics[0]) if fold_metrics else []
+        for metric in metric_names:
+            values = np.array([m[metric] for m in fold_metrics], dtype="float64")
+            summary[f"{metric}_cv_mean"] = float(np.nanmean(values))
+            summary[f"{metric}_cv_std"] = float(np.nanstd(values))
+        return summary
+
+    def _trim1_reduce(mat: np.ndarray) -> np.ndarray:
+        sorted_mat = np.sort(mat, axis=1)
+        if sorted_mat.shape[1] > 2:
+            return np.mean(sorted_mat[:, 1:-1], axis=1)
+        return np.median(sorted_mat, axis=1)
+
+    def _evaluate(
+        name: str,
+        model: Any,
+        params: dict[str, Any],
+        family: str,
+        *,
+        precomputed_cv: dict[str, float] | None = None,
+        skip_fit: bool = False,
+        extra_train_time_sec: float = 0.0,
+    ) -> None:
         # Ensemble members are already full pipelines (each base carries its
         # own family preprocessor). Evaluate the ensemble directly on raw X.
         pipeline: Any = model
         started = time.time()
-        cv_summary, _ = cross_validate_pipeline(
-            pipeline, X_train, y_train, n_splits, seed, groups=groups
-        )
-        pipeline.fit(X_train, y_train)
-        train_time = time.time() - started
+        if precomputed_cv is not None:
+            cv_summary = precomputed_cv
+        else:
+            cv_summary, _ = cross_validate_pipeline(
+                pipeline, X_train, y_train, n_splits, seed, groups=groups
+            )
+        if not skip_fit:
+            pipeline.fit(X_train, y_train)
+        train_time = (time.time() - started) + float(extra_train_time_sec)
 
         started = time.time()
         predictions = pipeline.predict(X_test)
@@ -2862,48 +2990,53 @@ def run_ensembles(
             f"holdout MAE {test_metrics['mae']:.3f}"
         )
 
+    pool_b_names = list(pool_b)
+    pool_c_names = list(pool_c)
+    pool_b_cv_time = sum(base_cv_times[n] for n in pool_b_names)
+    pool_c_cv_time = sum(base_cv_times[n] for n in pool_c_names)
+
     print("[ensemble] VotingRegressor")
     _evaluate(
         "VotingRegressor",
         VotingRegressor(estimators=_fresh_bases(pool_b), n_jobs=1),
-        {"estimators": list(pool_b), "weights": None},
+        {"estimators": pool_b_names, "weights": None},
         model_family_from_name("VotingRegressor"),
+        precomputed_cv=_cv_summary_from_cache(pool_b_names, lambda m: np.mean(m, axis=1)),
+        skip_fit=False,
+        extra_train_time_sec=pool_b_cv_time,
     )
 
     print("[ensemble] MedianVotingRegressor")
     _evaluate(
         "MedianVotingRegressor",
-        MedianVotingRegressor(estimators=_fresh_bases(pool_b)),
-        {"estimators": list(pool_b), "rule": "pointwise_median"},
+        MedianVotingRegressor.from_fitted(
+            [(n, base_fitted[n]) for n in pool_b_names],
+            n_features_in=X_train.shape[1],
+        ),
+        {"estimators": pool_b_names, "rule": "pointwise_median"},
         model_family_from_name("MedianVotingRegressor"),
+        precomputed_cv=_cv_summary_from_cache(pool_b_names, lambda m: np.median(m, axis=1)),
+        skip_fit=True,
+        extra_train_time_sec=pool_b_cv_time + sum(base_fit_times[n] for n in pool_b_names),
     )
 
     print("[ensemble] TrimmedMeanVotingRegressor (trim_count=1)")
     _evaluate(
         "TrimmedMeanVotingRegressor",
-        TrimmedMeanVotingRegressor(estimators=_fresh_bases(pool_c), trim_count=1),
-        {"estimators": list(pool_c), "rule": "trimmed_mean", "trim_count": 1},
+        TrimmedMeanVotingRegressor.from_fitted(
+            [(n, base_fitted[n]) for n in pool_c_names],
+            n_features_in=X_train.shape[1],
+            trim_count=1,
+        ),
+        {"estimators": pool_c_names, "rule": "trimmed_mean", "trim_count": 1},
         model_family_from_name("TrimmedMeanVotingRegressor"),
+        precomputed_cv=_cv_summary_from_cache(pool_c_names, _trim1_reduce),
+        skip_fit=True,
+        extra_train_time_sec=pool_c_cv_time + sum(base_fit_times[n] for n in pool_c_names),
     )
 
-    # Forward-chaining, group-disjoint OOF predictions per Pool A base model.
-    # Computed once and reused on full-train Stacking/WeightedBlending fits.
-    oof_columns: list[np.ndarray] = []
-    for name, info in pool_a.items():
-        _, oof = cross_validate_pipeline(
-            make_pipeline(
-                factories[name](**info["best_params"]),
-                numeric_cols,
-                categorical_cols,
-                model_name=name,
-            ),
-            X_train,
-            y_train,
-            n_splits,
-            seed,
-            groups=groups,
-        )
-        oof_columns.append(np.asarray(oof, dtype="float64"))
+    # Reuse exact cached forward-chaining OOF predictions for Pool A.
+    oof_columns = [base_oof[name] for name in pool_a]
     oof_matrix = np.column_stack(oof_columns) if oof_columns else np.zeros((len(X_train), 0))
     target = np.asarray(y_train, dtype="float64")
     if oof_matrix.size:
