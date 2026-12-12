@@ -2742,8 +2742,8 @@ def _numeric_categorical_cols(X_train, feature_cols):
 PROMOTED_POOL_A_NAMES: tuple[str, ...] = (
     "LogXGBRegressor",
     "LogXGBTE100Regressor",
-    "DetrendedLGBMRegressor",
-    "DetrendedXGBRegressor",
+    "LogLGBMRegressor",
+    "HuberRegressor",
 )
 PROMOTED_POOL_B_NAMES: tuple[str, ...] = (
     "LogXGBRegressor",
