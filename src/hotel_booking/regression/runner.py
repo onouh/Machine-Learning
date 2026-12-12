@@ -237,31 +237,141 @@ def available_model_factories() -> dict[str, Callable[..., Any]]:
             **{"alpha": 1.0, "n_estimators": 200, "random_state": SEED, **kw}
         ),
     }
+    def _detrended_factory(
+        stage2_builder: Callable[..., Any], stage2_name: str
+    ) -> Callable[..., Any]:
+        def _build(**kw: Any) -> DetrendedGBDTRegressor:
+            defaults: dict[str, Any] = {
+                "stage1_estimator": HuberRegressor(alpha=10.0, max_iter=1000),
+                "stage2_estimator": stage2_builder(),
+                "stage2_name": stage2_name,
+                "include_interactions": True,
+                "use_target_encoding_stage1": True,
+                "te_smoothing": 100.0,
+                "y_clip_quantile": 0.995,
+            }
+            defaults.update(kw)
+            return DetrendedGBDTRegressor(**defaults)
+
+        return _build
+
     if _import_optional("xgboost") is not None:
         import xgboost as xgb
 
-        xgb_defaults: dict[str, Any] = {
-            "n_estimators": 200,
-            "random_state": SEED,
-            "n_jobs": -1,
-            "tree_method": "hist",
-            "objective": "reg:absoluteerror",
-            "enable_categorical": True,
-        }
-        if cuda_available():
-            # Colab GPU runtime: hist + cuda; CPU fallback is the default path.
-            xgb_defaults["device"] = "cuda"
-        factories["XGBRegressor"] = _factory(xgb.XGBRegressor, **xgb_defaults)
+        def _xgb_model(**overrides: Any) -> Any:
+            params: dict[str, Any] = {
+                "n_estimators": 200,
+                "random_state": SEED,
+                "n_jobs": -1,
+                "tree_method": "hist",
+                "objective": "reg:absoluteerror",
+                "enable_categorical": True,
+            }
+            if cuda_available():
+                # Colab GPU runtime: hist + cuda; CPU fallback is the default path.
+                params["device"] = "cuda"
+            params.update(overrides)
+            return xgb.XGBRegressor(**params)
+
+        def _log_xgb_factory(**kw: Any) -> LogTargetRegressor:
+            defaults: dict[str, Any] = {"y_clip_quantile": 0.995, "calib_mode": "duan"}
+            defaults.update(kw)
+            return LogTargetRegressor(
+                estimator=_xgb_model(
+                    n_estimators=600,
+                    learning_rate=0.04,
+                    max_depth=6,
+                    min_child_weight=20,
+                    colsample_bytree=0.80,
+                    subsample=0.85,
+                    reg_alpha=1.0,
+                    reg_lambda=5.0,
+                    objective="reg:squarederror",
+                ),
+                **defaults,
+            )
+
+        factories["XGBRegressor"] = lambda **kw: _xgb_model(**kw)
+        factories["LogXGBRegressor"] = _log_xgb_factory
+        factories["LogXGBTE100Regressor"] = _log_xgb_factory
+        factories["DetrendedXGBRegressor"] = _detrended_factory(
+            lambda: _xgb_model(
+                n_estimators=500,
+                learning_rate=0.04,
+                max_depth=6,
+                min_child_weight=20,
+                colsample_bytree=0.75,
+                subsample=0.85,
+                reg_alpha=1.0,
+                reg_lambda=5.0,
+                objective="reg:absoluteerror",
+            ),
+            "XGBRegressor",
+        )
+        factories["DetrendedXGBPHubRegressor"] = _detrended_factory(
+            lambda: _xgb_model(
+                n_estimators=500,
+                learning_rate=0.04,
+                max_depth=6,
+                min_child_weight=20,
+                colsample_bytree=0.75,
+                subsample=0.85,
+                reg_alpha=1.0,
+                reg_lambda=5.0,
+                objective="reg:pseudohubererror",
+                huber_slope=5.0,
+            ),
+            "XGBRegressor",
+        )
     if _import_optional("lightgbm") is not None:
         import lightgbm as lgb
 
-        factories["LGBMRegressor"] = _factory(
-            lgb.LGBMRegressor,
-            n_estimators=200,
-            random_state=SEED,
-            n_jobs=-1,
-            verbose=-1,
-            objective="regression_l1",
+        def _lgbm_model(**overrides: Any) -> Any:
+            params: dict[str, Any] = {
+                "n_estimators": 200,
+                "random_state": SEED,
+                "n_jobs": -1,
+                "verbose": -1,
+                "objective": "regression_l1",
+            }
+            params.update(overrides)
+            return lgb.LGBMRegressor(**params)
+
+        def _log_lgbm_factory(**kw: Any) -> LogTargetRegressor:
+            defaults: dict[str, Any] = {"y_clip_quantile": 0.995, "calib_mode": "duan"}
+            defaults.update(kw)
+            return LogTargetRegressor(
+                estimator=_lgbm_model(
+                    objective="regression",
+                    n_estimators=500,
+                    learning_rate=0.04,
+                    num_leaves=63,
+                    min_child_samples=50,
+                    colsample_bytree=0.75,
+                    subsample=0.85,
+                    subsample_freq=1,
+                    reg_alpha=1.0,
+                    reg_lambda=5.0,
+                ),
+                **defaults,
+            )
+
+        factories["LGBMRegressor"] = lambda **kw: _lgbm_model(**kw)
+        factories["LogLGBMRegressor"] = _log_lgbm_factory
+        factories["DetrendedLGBMRegressor"] = _detrended_factory(
+            lambda: _lgbm_model(
+                objective="regression_l1",
+                n_estimators=500,
+                learning_rate=0.04,
+                num_leaves=31,
+                min_child_samples=40,
+                colsample_bytree=0.75,
+                subsample=0.85,
+                subsample_freq=1,
+                reg_alpha=1.0,
+                reg_lambda=5.0,
+            ),
+            "LGBMRegressor",
         )
     # Optional boosted-tree family: registered only when catboost is installed.
     if _import_optional("catboost") is not None:
@@ -945,9 +1055,9 @@ TUNING_SPACES: dict[str, Callable[[Any], dict[str, Any]]] = {
 }
 
 # Families selected for Optuna tuning by default. TrendResidualRegressor
-# (slowest tuner, 18.895 CV) and the slow forests are excluded by default:
-# they keep their baseline scores and search spaces, but Optuna time goes to
-# the top diverse families. ``tune_top_k`` selection below can re-include a
+# (slowest tuner, 18.895 CV), slow CPU CatBoostRegressor, and slow forests are
+# excluded by default: they keep their baseline scores, while Optuna time goes
+# to the fast diverse families. ``tune_top_k`` selection below can re-include a
 # forest only when its baseline CV MAE is within 1.5 of the best baseline.
 TUNING_ORDER = (
     "Ridge",
@@ -956,7 +1066,6 @@ TUNING_ORDER = (
     "HistGradientBoostingRegressor",
     "XGBRegressor",
     "LGBMRegressor",
-    "CatBoostRegressor",
 )
 
 #: Families never tuned by default (baseline score only).
@@ -1007,10 +1116,12 @@ def select_tuning_candidates(
     names = [name for name, _ in kept]
     if tune_top_k is not None and tune_top_k > 0:
         names = names[: int(tune_top_k)]
-    # Guarantee the required diverse families are offered tuning when scored.
+    # Guarantee the fast diverse families are offered tuning when scored.
     required_families = (
-        "CatBoostRegressor", "XGBRegressor", "LGBMRegressor",
-        "HuberRegressor", "LinearSVR",
+        "XGBRegressor",
+        "LGBMRegressor",
+        "HuberRegressor",
+        "LinearSVR",
     )
     scored_names = {n for n, _ in scored}
     for required in required_families:
@@ -1367,6 +1478,10 @@ def make_pipeline(
     ):
         return Pipeline(steps=[("regressor", model)])
 
+    if not use_target_encoding and "te100" in (model_name or "").lower():
+        use_target_encoding = True
+        te_smoothing = 100.0
+
     kind = model_family_kind(model, model_name)
     is_catboost = kind == "native_cat" and (
         "catboost" in (model_name or type(_unwrap_estimator(model)).__name__).lower()
@@ -1587,6 +1702,21 @@ def log_run(
 # Baseline evaluation
 # ---------------------------------------------------------------------------
 
+def _safe_model_params(model_name: str, model: Any) -> dict[str, Any]:
+    """Extract MLflow-safe constructor params, replacing nested estimators with names."""
+    raw = model.get_params(deep=False)
+    out: dict[str, Any] = {"model": model_name}
+    for key, value in raw.items():
+        if isinstance(value, BaseEstimator) or (
+            key in {"estimator", "stage1_estimator", "stage2_estimator", "estimators"}
+            and value is not None
+        ):
+            out[key] = type(value).__name__
+        else:
+            out[key] = value
+    return out
+
+
 @trace_stage
 def run_baseline(
     X_train: pd.DataFrame,
@@ -1633,7 +1763,7 @@ def run_baseline(
             # Scored once, on the unmodified holdout population.
             test_metrics = regression_metrics(y_test, predictions)
 
-            params = {"model": model_name, **model.get_params(deep=False)}
+            params = _safe_model_params(model_name, model)
             run_id = log_run(
                 stage=ExperimentStage.BASELINE.value,
                 model_name=model_name,
@@ -1700,7 +1830,7 @@ def run_optimization(
     n_trials: int = 20,
     timeout_sec: int = 900,
     model_names: list[str] | None = None,
-    tuning_folds: int = 3,
+    tuning_folds: int = 5,
     cv_folds: int = 5,
     seed: int = SEED,
     groups: Any | None = None,
@@ -1941,10 +2071,14 @@ class WeightedAverageRegressor(RegressorMixin, BaseEstimator):
 def _ensemble_family_bucket(name: str, info: dict[str, Any] | None = None) -> str:
     """Coarse diversity bucket for ensemble base selection (item 3c)."""
     low = name.lower()
+    if "detrended" in low:
+        return "detrended_hybrid"
     linear_keys = ("trend", "huber", "linearsvr", "ridge", "lasso", "elastic")
     if any(k in low for k in linear_keys):
         return "linear_trend"
     gbdt_keys = ("lightgbm", "lgbm", "xgboost", "xgb", "histgradient", "catboost", "gbdt")
+    if low.startswith("log") and any(k in low for k in gbdt_keys):
+        return "log_gbdt"
     if any(k in low for k in gbdt_keys):
         return "gbdt_l1"
     if "forest" in low or "extratrees" in low or "extra" in low:
@@ -2043,7 +2177,9 @@ def _baseline_params(info: dict[str, Any]) -> dict[str, Any]:
     return {
         key: value
         for key, value in (info.get("params") or {}).items()
-        if key != "model" and (not accepted or key in accepted)
+        if key not in {"model", "estimator", "stage1_estimator", "stage2_estimator", "estimators"}
+        and not isinstance(value, BaseEstimator)
+        and (not accepted or key in accepted)
     }
 
 
@@ -2603,6 +2739,29 @@ def _numeric_categorical_cols(X_train, feature_cols):
     return split_feature_types(X_train, feature_cols)
 
 
+PROMOTED_POOL_A_NAMES: tuple[str, ...] = (
+    "LogXGBRegressor",
+    "LogXGBTE100Regressor",
+    "DetrendedLGBMRegressor",
+    "DetrendedXGBRegressor",
+)
+PROMOTED_POOL_B_NAMES: tuple[str, ...] = (
+    "LogXGBRegressor",
+    "LogXGBTE100Regressor",
+    "LogLGBMRegressor",
+    "DetrendedLGBMRegressor",
+    "DetrendedXGBRegressor",
+    "DetrendedXGBPHubRegressor",
+)
+PROMOTED_POOL_C_NAMES: tuple[str, ...] = (
+    "LogXGBRegressor",
+    "LogXGBTE100Regressor",
+    "LogLGBMRegressor",
+    "DetrendedLGBMRegressor",
+    "DetrendedXGBRegressor",
+)
+
+
 @trace_stage
 def run_ensembles(
     X_train: pd.DataFrame,
@@ -2617,85 +2776,50 @@ def run_ensembles(
     seed: int = SEED,
     groups: Any | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Evaluate voting, forward-chaining OOF stacking and L1 blending.
-
-    Base models are chosen for family diversity (item 3c): best overall,
-    TrendResidualRegressor when tuned, then the best model per remaining
-    family bucket (linear/trend, L1 GBDT, forest, neural).
-
-    Stacking meta-features are forward-chaining, group-disjoint OOF
-    predictions (item 3a); the meta-learner is HuberRegressor (item 3b).
-    Weighted blending fits simplex weights by MAE on valid OOF rows.
-    """
+    """Evaluate promoted balanced ensembles, forward-chain stacking, and shrunk L1 blending."""
     numeric_cols, categorical_cols = split_feature_types(X_train, feature_cols)
     factories = available_model_factories()
     results: dict[str, dict[str, Any]] = {}
 
-    top = _diverse_top_models(tuned_models, k=4)
-    if len(top) < 2:
+    fast_models = {k: v for k, v in tuned_models.items() if k != "CatBoostRegressor"}
+    if len(fast_models) < 2:
+        fast_models = tuned_models
+    fallback_top = _diverse_top_models(fast_models, k=4)
+    if len(fallback_top) < 2:
         print("[ensemble] fewer than two tuned models available; skipping ensembles")
         return results
 
-    def fresh_bases() -> list[tuple[str, Any]]:
-        """Return new, unfitted *pipelined* instances of the tuned bases.
+    def _pool_or_fallback(pool_names: tuple[str, ...]) -> dict[str, dict[str, Any]]:
+        if all(n in tuned_models and n in factories for n in pool_names):
+            return {n: tuned_models[n] for n in pool_names}
+        return fallback_top
 
-        Each base carries its own family-specific preprocessor (linear
-        one-hot+scaling, or native-categorical), so the stacking/blending
-        meta-features are built from raw frames exactly as the single
-        models are scored. The outer ``_evaluate`` pipeline then applies
-        the shared preprocessor to the stacker output path only.
-        """
+    pool_a = _pool_or_fallback(PROMOTED_POOL_A_NAMES)
+    pool_b = _pool_or_fallback(PROMOTED_POOL_B_NAMES)
+    pool_c = _pool_or_fallback(PROMOTED_POOL_C_NAMES)
+
+    def _fresh_bases(pool: dict[str, dict[str, Any]]) -> list[tuple[str, Any]]:
+        """Return new, unfitted pipelined instances of the selected pool."""
         return [
             (
                 name,
                 make_pipeline(
-                    model, numeric_cols, categorical_cols, model_name=name
+                    factories[name](**info["best_params"]),
+                    numeric_cols,
+                    categorical_cols,
+                    model_name=name,
                 ),
             )
-            for name, model in (
-                (n, factories[n](**info["best_params"])) for n, info in top.items()
-            )
+            for name, info in pool.items()
         ]
 
-    base_estimators = fresh_bases()
-    base_labels = [
-        (n, _ensemble_family_bucket(n, top[n])) for n, _ in base_estimators
-    ]
-    print(f"[ensemble] bases (diverse): {base_labels}")
-
-    # Forward-chaining, group-disjoint OOF predictions per base model.
-    # Reused by both stacking and blending; valid rows exclude the first
-    # forward block (no prediction exists there).
-    oof_columns: list[np.ndarray] = []
-    for name, info in top.items():
-        _, oof = cross_validate_pipeline(
-            make_pipeline(
-                factories[name](**info["best_params"]), numeric_cols, categorical_cols,
-                model_name=name,
-            ),
-            X_train,
-            y_train,
-            n_splits,
-            seed,
-            groups=groups,
-        )
-        oof_columns.append(np.asarray(oof, dtype="float64"))
-    oof_matrix = np.column_stack(oof_columns) if oof_columns else np.zeros((len(X_train), 0))
-    target = np.asarray(y_train, dtype="float64")
-    if oof_matrix.size:
-        valid = np.isfinite(oof_matrix).all(axis=1) & np.isfinite(target)
-    else:
-        valid = np.zeros(len(X_train), dtype=bool)
-    print(
-        f"[ensemble] forward-chain OOF: valid rows {int(valid.sum())}/{len(target)} "
-        f"(first block excluded, no leakage)"
-    )
+    print(f"[ensemble] Pool B (K={len(pool_b)}, Voting/Median): {list(pool_b)}")
+    print(f"[ensemble] Pool C (K={len(pool_c)}, TrimmedMean): {list(pool_c)}")
+    print(f"[ensemble] Pool A (K={len(pool_a)}, Stacking/Blending): {list(pool_a)}")
 
     def _evaluate(name: str, model: Any, params: dict[str, Any], family: str) -> None:
         # Ensemble members are already full pipelines (each base carries its
-        # own family preprocessor). Wrapping them again in make_pipeline
-        # would feed a preprocessed array into FeatureEngineeringTransformer,
-        # which needs the raw frame. Evaluate the member directly on raw X.
+        # own family preprocessor). Evaluate the ensemble directly on raw X.
         pipeline: Any = model
         started = time.time()
         cv_summary, _ = cross_validate_pipeline(
@@ -2734,25 +2858,71 @@ def run_ensembles(
             "pipeline": pipeline,
         }
         print(
-            f"  CV MAE {cv_summary['mae_cv_mean']:.3f} | "
+            f"  CV MAE {cv_summary['mae_cv_mean']:.3f} ± {cv_summary['mae_cv_std']:.3f} | "
             f"holdout MAE {test_metrics['mae']:.3f}"
         )
 
     print("[ensemble] VotingRegressor")
     _evaluate(
         "VotingRegressor",
-        VotingRegressor(estimators=fresh_bases(), n_jobs=1),
-        {"estimators": [name for name, _ in base_estimators], "weights": None},
+        VotingRegressor(estimators=_fresh_bases(pool_b), n_jobs=1),
+        {"estimators": list(pool_b), "weights": None},
         model_family_from_name("VotingRegressor"),
     )
 
+    print("[ensemble] MedianVotingRegressor")
+    _evaluate(
+        "MedianVotingRegressor",
+        MedianVotingRegressor(estimators=_fresh_bases(pool_b)),
+        {"estimators": list(pool_b), "rule": "pointwise_median"},
+        model_family_from_name("MedianVotingRegressor"),
+    )
+
+    print("[ensemble] TrimmedMeanVotingRegressor (trim_count=1)")
+    _evaluate(
+        "TrimmedMeanVotingRegressor",
+        TrimmedMeanVotingRegressor(estimators=_fresh_bases(pool_c), trim_count=1),
+        {"estimators": list(pool_c), "rule": "trimmed_mean", "trim_count": 1},
+        model_family_from_name("TrimmedMeanVotingRegressor"),
+    )
+
+    # Forward-chaining, group-disjoint OOF predictions per Pool A base model.
+    # Computed once and reused on full-train Stacking/WeightedBlending fits.
+    oof_columns: list[np.ndarray] = []
+    for name, info in pool_a.items():
+        _, oof = cross_validate_pipeline(
+            make_pipeline(
+                factories[name](**info["best_params"]),
+                numeric_cols,
+                categorical_cols,
+                model_name=name,
+            ),
+            X_train,
+            y_train,
+            n_splits,
+            seed,
+            groups=groups,
+        )
+        oof_columns.append(np.asarray(oof, dtype="float64"))
+    oof_matrix = np.column_stack(oof_columns) if oof_columns else np.zeros((len(X_train), 0))
+    target = np.asarray(y_train, dtype="float64")
+    if oof_matrix.size:
+        valid = np.isfinite(oof_matrix).all(axis=1) & np.isfinite(target)
+    else:
+        valid = np.zeros(len(X_train), dtype=bool)
+    print(
+        f"[ensemble] forward-chain OOF (Pool A): valid rows {int(valid.sum())}/{len(target)} "
+        f"(first block excluded, no leakage)"
+    )
+
     target_crc = _target_crc32(target) if oof_matrix.size else None
+    inner_splits = min(int(n_splits), 3)
 
     print("[ensemble] StackingRegressor (forward-chain OOF, non-negative Ridge meta-learner)")
     stacking = _ForwardChainingOOFStacking(
-        estimators=fresh_bases(),
+        estimators=_fresh_bases(pool_a),
         final_estimator=Ridge(alpha=100.0, positive=True, random_state=seed),
-        n_splits=n_splits,
+        n_splits=inner_splits,
         seed=seed,
         groups=groups,
         oof_matrix=oof_matrix if oof_matrix.size else None,
@@ -2763,19 +2933,26 @@ def run_ensembles(
         "StackingRegressor",
         stacking,
         {
-            "estimators": [name for name, _ in base_estimators],
+            "estimators": list(pool_a),
             "final_estimator": "Ridge(alpha=100.0, positive=True)",
             "cv": "forward_chaining_group_disjoint_oof",
+            "inner_splits": inner_splits,
             "meta_rows": int(valid.sum()),
         },
         model_family_from_name("StackingRegressor"),
     )
 
-    print("[ensemble] WeightedBlending (fold-local L1 simplex on forward-chain OOF)")
-    weights = _l1_simplex_weights(oof_matrix, target)
-    blender = L1SimplexBlender(
-        estimators=fresh_bases(),
-        n_splits=n_splits,
+    print("[ensemble] WeightedBlending (shrunk L1 simplex on forward-chain OOF)")
+    weights = (
+        _shrunk_l1_simplex_weights(oof_matrix, target, shrinkage=5.0)
+        if int(valid.sum()) >= 15_000
+        else np.full(len(pool_a), 1.0 / len(pool_a))
+    )
+    blender = ShrunkL1SimplexBlender(
+        estimators=_fresh_bases(pool_a),
+        n_splits=inner_splits,
+        shrinkage=5.0,
+        min_oof_rows=15_000,
         seed=seed,
         groups=groups,
         oof_matrix=oof_matrix if oof_matrix.size else None,
@@ -2786,9 +2963,12 @@ def run_ensembles(
         "WeightedBlending",
         blender,
         {
-            "estimators": list(top.keys()),
+            "estimators": list(pool_a),
             "weights": [round(float(w), 6) for w in weights],
-            "optimization": "fold_local_l1_simplex_on_forward_chain_oof",
+            "optimization": "shrunk_l1_simplex_on_forward_chain_oof",
+            "shrinkage": 5.0,
+            "min_oof_rows": 15_000,
+            "inner_splits": inner_splits,
             "meta_rows": int(valid.sum()),
         },
         model_family_from_name("WeightedBlending"),
@@ -3011,7 +3191,7 @@ def run_regression_pipeline(
     timeout_sec: int = 900,
     seed: int = SEED,
     n_splits: int = 5,
-    tuning_folds: int = 3,
+    tuning_folds: int = 5,
     baseline_models: dict[str, Callable[..., Any]] | None = None,
     tuning_model_names: list[str] | None = None,
     run_ensemble: bool = True,

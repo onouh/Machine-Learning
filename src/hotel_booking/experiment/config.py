@@ -164,7 +164,7 @@ def model_family_from_name(model_name: str) -> str:
     name = model_name.lower()
     if "sgd" in name or "logistic" in name or "linear" in name:
         return "linear"
-    if "xgb" in name or "lightgbm" in name or "gbdt" in name or "hist" in name:
+    if "xgb" in name or "lightgbm" in name or "lgbm" in name or "gbdt" in name or "hist" in name:
         return "gbdt"
     if "forest" in name or "randomforest" in name:
         return "forest"

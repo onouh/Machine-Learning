@@ -38,6 +38,7 @@ from hotel_booking.preprocessing.leakage import (
     near_duplicate_groups,
 )
 from hotel_booking.regression.runner import (
+    TUNING_ORDER,
     ChronologicalEarlyStoppingXGB,
     DetrendedGBDTRegressor,
     L1SimplexBlender,
@@ -47,9 +48,13 @@ from hotel_booking.regression.runner import (
     ShrunkL1SimplexBlender,
     TrimmedMeanVotingRegressor,
     WinsorizedTargetRegressor,
+    _baseline_params,
     _ForwardChainingOOFStacking,
+    _safe_model_params,
+    available_model_factories,
     get_feature_columns,
     make_pipeline,
+    select_tuning_candidates,
     split_data,
     split_feature_types,
     train_groups,
@@ -766,3 +771,80 @@ class TestIteration4LeakageGuards:
             trim_a.predict(X.iloc[train_idx[:12]]),
             trim_b.predict(X.iloc[train_idx[:12]]),
         )
+
+
+class TestPhaseBProductionWiring:
+    def test_promoted_factories_registered_and_catboost_excluded_from_tuning(self) -> None:
+        factories = available_model_factories()
+        if "XGBRegressor" in factories:
+            assert {
+                "LogXGBRegressor",
+                "LogXGBTE100Regressor",
+                "DetrendedXGBRegressor",
+                "DetrendedXGBPHubRegressor",
+            }.issubset(factories)
+        if "LGBMRegressor" in factories:
+            assert {"LogLGBMRegressor", "DetrendedLGBMRegressor"}.issubset(factories)
+        assert "CatBoostRegressor" not in TUNING_ORDER
+        picked = select_tuning_candidates(
+            {
+                "CatBoostRegressor": {"cv_metrics": {"mae_cv_mean": 10.0}},
+                "XGBRegressor": {"cv_metrics": {"mae_cv_mean": 15.0}},
+            },
+            tune_top_k=4,
+            available=factories,
+        )
+        assert "CatBoostRegressor" not in picked
+
+    def test_log_xgb_te100_auto_target_encoding_and_canary(self) -> None:
+        pytest.importorskip("xgboost")
+        factories = available_model_factories()
+        frame = _chronological_frame(n_rows=180, seed=131)
+        feature_cols = get_feature_columns(frame)
+        X = frame[feature_cols].copy()
+        y = frame["ADR"].astype("float64")
+        num_cols, cat_cols = split_feature_types(X, feature_cols)
+
+        pipe_plain = make_pipeline(
+            factories["LogXGBRegressor"](), num_cols, cat_cols, model_name="LogXGBRegressor"
+        )
+        assert "target_enc" not in pipe_plain.named_steps
+
+        pipe_a = make_pipeline(
+            factories["LogXGBTE100Regressor"](),
+            num_cols,
+            cat_cols,
+            model_name="LogXGBTE100Regressor",
+        )
+        assert "target_enc" in pipe_a.named_steps
+        assert pipe_a.named_steps["target_enc"].enabled is True
+        assert pipe_a.named_steps["target_enc"].smoothing == pytest.approx(100.0)
+
+        pipe_b = clone(pipe_a)
+        dates = arrival_dates_from_features(X)
+        assert dates is not None
+        train_idx, val_idx = next(ForwardChainingSplit(dates, n_splits=3).split(X, y))
+        X_mut = X.copy()
+        y_mut = y.copy()
+        X_mut.iloc[val_idx, X_mut.columns.get_loc("LeadTime")] = 99999.0
+        y_mut.iloc[val_idx] = -50000.0
+
+        pipe_a.fit(X.iloc[train_idx], y.iloc[train_idx])
+        pipe_b.fit(X_mut.iloc[train_idx], y_mut.iloc[train_idx])
+        np.testing.assert_allclose(
+            pipe_a.predict(X.iloc[train_idx[:12]]),
+            pipe_b.predict(X.iloc[train_idx[:12]]),
+        )
+
+    def test_safe_model_params_and_baseline_params_roundtrip(self) -> None:
+        factories = available_model_factories()
+        for name in ("LogXGBRegressor", "DetrendedLGBMRegressor"):
+            if name not in factories:
+                continue
+            model = factories[name]()
+            params = _safe_model_params(name, model)
+            for value in params.values():
+                assert value is None or isinstance(value, (bool, int, float, str))
+            reconstructed = factories[name](**_baseline_params({"params": params}))
+            assert type(reconstructed) is type(model)
+
