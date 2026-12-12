@@ -2449,6 +2449,23 @@ def _shrunk_l1_simplex_weights(
     return uniform
 
 
+def _fit_ensemble_members(
+    estimators: list[tuple[str, Any]] | None,
+    X: Any,
+    y: Any,
+    cls_name: str,
+) -> list[tuple[str, Any]]:
+    if not estimators:
+        raise ValueError(f"{cls_name} requires at least one estimator.")
+    return [(name, clone(est).fit(X, y)) for name, est in estimators]
+
+
+def _predict_ensemble_matrix(fitted_estimators: list[tuple[str, Any]], X: Any) -> np.ndarray:
+    return np.column_stack(
+        [np.asarray(est.predict(X), dtype="float64") for _, est in fitted_estimators]
+    )
+
+
 class MedianVotingRegressor(RegressorMixin, BaseEstimator):
     """Pointwise median ensemble over diverse fitted estimators."""
 
@@ -2456,22 +2473,47 @@ class MedianVotingRegressor(RegressorMixin, BaseEstimator):
         self.estimators = estimators
 
     def fit(self, X: Any, y: Any) -> "MedianVotingRegressor":
-        if not self.estimators:
-            raise ValueError("MedianVotingRegressor requires at least one estimator.")
-        fitted_estimators: list[tuple[str, Any]] = []
-        for name, estimator in self.estimators:
-            fitted = clone(estimator).fit(X, y)
-            fitted_estimators.append((name, fitted))
-        self.estimators_ = fitted_estimators
+        self.estimators_ = _fit_ensemble_members(
+            self.estimators, X, y, "MedianVotingRegressor"
+        )
         self.n_features_in_ = X.shape[1] if hasattr(X, "shape") else np.asarray(X).shape[1]
         return self
 
     def predict(self, X: Any) -> np.ndarray:
         check_is_fitted(self, "estimators_")
-        base_preds = np.column_stack(
-            [np.asarray(est.predict(X), dtype="float64") for _, est in self.estimators_]
+        return np.median(_predict_ensemble_matrix(self.estimators_, X), axis=1)
+
+
+class TrimmedMeanVotingRegressor(RegressorMixin, BaseEstimator):
+    """Row-wise trimmed mean ensemble over diverse fitted estimators.
+
+    Drops the highest ``trim_count`` and lowest ``trim_count`` predictions per
+    row and averages the remaining middle predictions (falling back to median
+    when ``n_estimators <= 2 * trim_count``).
+    """
+
+    def __init__(
+        self,
+        estimators: list[tuple[str, Any]] | None = None,
+        trim_count: int = 1,
+    ) -> None:
+        self.estimators = estimators
+        self.trim_count = trim_count
+
+    def fit(self, X: Any, y: Any) -> "TrimmedMeanVotingRegressor":
+        self.estimators_ = _fit_ensemble_members(
+            self.estimators, X, y, "TrimmedMeanVotingRegressor"
         )
-        return np.median(base_preds, axis=1)
+        self.n_features_in_ = X.shape[1] if hasattr(X, "shape") else np.asarray(X).shape[1]
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        check_is_fitted(self, "estimators_")
+        preds = np.sort(_predict_ensemble_matrix(self.estimators_, X), axis=1)
+        trim = int(self.trim_count)
+        if trim > 0 and preds.shape[1] > 2 * trim:
+            return np.mean(preds[:, trim:-trim], axis=1)
+        return np.median(preds, axis=1)
 
 
 class ShrunkL1SimplexBlender(RegressorMixin, BaseEstimator):

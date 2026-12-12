@@ -1,0 +1,57 @@
+=== START ablation_iter3 2026-12-11T18:46:35Z ===
+Iteration 3 CV-Only Ablation | X_train=62430 | cuda=True | holdout=SEALED
+
+=== BLOCK 3A: Pruned Features (No calendar concat) & FoldSafeTE Shrinkage ===
+Config                           | CV MAE           | F1    F2    F3    F4    F5     | InMAE (Ratio)   | RMSE      | Time
+----------------------------------------------------------------------------------------------------------------------------
+/usr/local/lib/python3.13/dist-packages/xgboost/core.py:569: UserWarning: [18:46:47] WARNING: /__w/xgboost/xgboost/src/common/error_msg.cc:62: Falling back to prediction using DMatrix due to mismatched devices. This might lead to higher memory usage and slower performance. XGBoost is running on: cuda:0, while the input data is on: cpu.
+Potential solutions:
+- Use a data structure that matches the device ordinal in the booster.
+- Set the device for booster before call to inplace_predict.
+
+This warning will only be shown once.
+
+  return func(**kwargs)
+XGBRegressor_pruned_noncal_base  | 15.087 +/- 2.485 | 15.20 18.25 13.20 17.25 11.53  | in= 3.65 (4.13x) | rmse=28.18 |  16.6s
+LGBMRegressor_pruned_noncal_base | 16.316 +/- 4.358 | 13.60 24.44 15.91 15.93 11.70  | in= 6.62 (2.47x) | rmse=29.85 |  20.0s it~0
+HuberRegressor_pruned_noncal_base | 15.371 +/- 1.497 | 15.88 17.10 14.94 16.21 12.71  | in=13.06 (1.18x) | rmse=27.96 |  86.1s
+WinsorMLP64_pruned_noncal_base   | 21.098 +/- 4.036 | 24.96 23.09 23.77 19.94 13.74  | in= 6.34 (3.33x) | rmse=33.68 | 152.0s
+XGBRegressor_pruned_noncal_te50  | 15.684 +/- 2.966 | 15.56 19.95 13.52 17.78 11.60  | in= 4.28 (3.66x) | rmse=28.74 |  23.5s
+LGBMRegressor_pruned_noncal_te50 | 16.454 +/- 4.337 | 13.65 24.36 16.19 16.46 11.60  | in= 7.16 (2.30x) | rmse=29.99 |  30.1s it~0
+HuberRegressor_pruned_noncal_te50 | 15.293 +/- 1.531 | 16.44 16.98 14.67 15.72 12.65  | in=12.75 (1.20x) | rmse=27.79 | 132.0s
+XGBRegressor_pruned_noncal_te100 | 15.386 +/- 2.873 | 14.79 19.58 13.51 17.55 11.49  | in= 4.28 (3.59x) | rmse=28.73 |  23.3s
+LGBMRegressor_pruned_noncal_te100 | 16.473 +/- 4.551 | 13.39 25.05 16.32 15.56 12.04  | in= 7.16 (2.30x) | rmse=30.08 |  29.7s it~0
+HuberRegressor_pruned_noncal_te100 | 15.257 +/- 1.494 | 16.22 16.96 14.74 15.71 12.64  | in=12.80 (1.19x) | rmse=27.82 | 129.6s
+
+=== BLOCK 3B: XGBoost Regularization + Chronological Group-Disjoint Early Stopping ===
+Config                           | CV MAE           | F1    F2    F3    F4    F5     | InMAE (Ratio)   | RMSE      | Time
+----------------------------------------------------------------------------------------------------------------------------
+XGB_ES_d5_mc30_col06_lr04        | 15.979 +/- 2.507 | 15.70 19.74 14.31 17.60 12.54  | in= 7.42 (2.15x) | rmse=29.11 |  35.7s it~400
+XGB_ES_d6_mc50_col06_lr04        | 16.067 +/- 2.372 | 15.89 19.98 13.56 17.15 13.76  | in= 7.29 (2.20x) | rmse=29.34 |  37.6s it~453
+XGB_ES_d7_mc50_col05_lr03        | 16.127 +/- 2.449 | 16.28 20.24 14.52 16.66 12.93  | in= 6.53 (2.47x) | rmse=29.26 |  43.6s it~499
+XGB_ES_d4_mc20_col07_lr05        | 16.415 +/- 1.744 | 15.61 19.46 16.19 16.67 14.14  | in= 8.68 (1.89x) | rmse=29.81 |  29.3s it~345
+XGB_ES_d6_mc100_col06_lr03       | 16.067 +/- 2.181 | 16.77 18.84 14.49 17.49 12.74  | in= 7.17 (2.24x) | rmse=29.09 |  50.3s it~752
+XGB_ES_d6_mc50_te100             | 15.501 +/- 2.442 | 15.96 19.48 14.14 15.86 12.07  | in= 6.92 (2.24x) | rmse=28.69 |  46.2s it~396
+
+=== BLOCK 3C: Winsorization, Log-Target, Detrending, MLP & Level-Calibrated Ensembles ===
+Config                           | CV MAE           | F1    F2    F3    F4    F5     | InMAE (Ratio)   | RMSE      | Time
+----------------------------------------------------------------------------------------------------------------------------
+WinsorHuber_q995                 | 15.375 +/- 1.495 | 15.88 17.12 14.97 16.18 12.72  | in=13.06 (1.18x) | rmse=27.98 |  75.4s
+WinsorHuber_q995_te100           | 15.269 +/- 1.482 | 16.22 16.97 14.76 15.71 12.68  | in=12.81 (1.19x) | rmse=27.84 | 128.5s
+WinsorRidge_q995                 | 17.885 +/- 4.519 | 26.45 17.23 16.66 16.02 13.06  | in=13.89 (1.29x) | rmse=29.11 |  10.2s
+WinsorMLP_128_64_q995            | 20.541 +/- 3.879 | 27.69 21.40 17.23 17.34 19.04  | in= 6.11 (3.36x) | rmse=32.48 | 173.6s
+LogMLP_64_32                     | 25.230 +/- 9.724 | 37.12 37.14 17.23 16.65 18.01  | in= 7.69 (3.28x) | rmse=41.04 |  60.6s
+LGBM_Reg_n500_mc50               | 15.854 +/- 4.248 | 12.88 23.82 15.49 15.43 11.66  | in= 6.68 (2.37x) | rmse=29.46 |  41.3s it~0
+DetrendedLGBM_Huber_q995         | 14.840 +/- 2.042 | 15.42 17.49 14.39 15.61 11.28  | in= 6.70 (2.22x) | rmse=27.64 | 115.8s
+LogXGB_ES_L1_q995                | 15.616 +/- 2.925 | 14.27 20.94 16.04 14.58 12.25  | in= 7.76 (2.01x) | rmse=29.21 |  48.1s it~407
+LogXGB_L2_DuanSmearing           | 14.478 +/- 2.787 | 13.82 19.72 13.99 13.49 11.37  | in= 6.66 (2.17x) | rmse=27.74 |  26.2s
+DetrendedXGB_ES_Huber            | 15.024 +/- 1.626 | 16.07 16.51 14.35 16.06 12.13  | in=10.57 (1.42x) | rmse=27.56 | 113.8s
+
+=== BLOCK 3C-ENS: Strictly Nested Outer-CV Ensembles (XGB_ES+LGBM+HuberW+MLP128) ===
+Config                           | CV MAE           | F1    F2    F3    F4    F5     | InMAE (Ratio)   | RMSE      | Time
+----------------------------------------------------------------------------------------------------------------------------
+Ens4_VotingEqual                 | 14.430 +/- 2.471 | 13.62 18.72 12.93 15.35 11.54  | n/a             | rmse=27.61 | 951.5s
+Ens4_L1Simplex                   | 15.226 +/- 3.303 | 13.80 21.28 14.19 15.48 11.38  | n/a             | rmse=28.58 | 951.5s
+Ens4_HuberIntercept_W            | 15.951 +/- 3.408 | 15.76 21.32 12.94 17.85 11.88  | n/a             | rmse=28.89 | 951.5s
+Ens4_RidgePosIntercept_W         | 16.135 +/- 3.115 | 19.19 18.29 12.58 18.51 12.11  | n/a             | rmse=28.37 | 951.5s
+=== DONE ablation_iter3 2026-12-11T19:30:37Z ===

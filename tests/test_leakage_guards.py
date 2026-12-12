@@ -45,6 +45,7 @@ from hotel_booking.regression.runner import (
     LogTargetRegressor,
     MedianVotingRegressor,
     ShrunkL1SimplexBlender,
+    TrimmedMeanVotingRegressor,
     WinsorizedTargetRegressor,
     _ForwardChainingOOFStacking,
     get_feature_columns,
@@ -718,3 +719,50 @@ class TestIteration4LeakageGuards:
         preds = fp.predict(X.iloc[45:])
         assert preds.shape == (15,)
         assert np.all(np.isfinite(preds))
+
+    def test_trimmed_mean_voting_unfitted_arithmetic_clone_and_canary(self) -> None:
+        from sklearn.dummy import DummyRegressor
+
+        X_tiny = np.zeros((3, 2))
+        y_tiny = np.array([1.0, 2.0, 3.0])
+        # Verify row-wise min and max (10.0 and 1000.0) are trimmed, averaging middle [20, 40].
+        est_const = TrimmedMeanVotingRegressor(
+            estimators=[
+                ("c1", DummyRegressor(strategy="constant", constant=10.0)),
+                ("c2", DummyRegressor(strategy="constant", constant=20.0)),
+                ("c3", DummyRegressor(strategy="constant", constant=40.0)),
+                ("c4", DummyRegressor(strategy="constant", constant=1000.0)),
+            ],
+            trim_count=1,
+        )
+        with pytest.raises(NotFittedError):
+            est_const.predict(X_tiny)
+        est_const.fit(X_tiny, y_tiny)
+        np.testing.assert_allclose(est_const.predict(X_tiny), np.full(3, 30.0))
+
+        frame = _chronological_frame(n_rows=180, seed=121)
+        feature_cols = get_feature_columns(frame)
+        X = frame[feature_cols].copy()
+        y = frame["ADR"].astype("float64")
+        num_cols, cat_cols = split_feature_types(X, feature_cols)
+        bases_a = [
+            (f"r{i}", make_pipeline(Ridge(alpha=float(a)), num_cols, cat_cols, model_name="Ridge"))
+            for i, a in enumerate([1.0, 10.0, 50.0, 200.0])
+        ]
+        trim_a = TrimmedMeanVotingRegressor(estimators=bases_a, trim_count=1)
+        trim_b = clone(trim_a)
+
+        dates = arrival_dates_from_features(X)
+        assert dates is not None
+        train_idx, val_idx = next(ForwardChainingSplit(dates, n_splits=3).split(X, y))
+        X_mut = X.copy()
+        y_mut = y.copy()
+        X_mut.iloc[val_idx, X_mut.columns.get_loc("LeadTime")] = 99999.0
+        y_mut.iloc[val_idx] = -50000.0
+
+        trim_a.fit(X.iloc[train_idx], y.iloc[train_idx])
+        trim_b.fit(X_mut.iloc[train_idx], y_mut.iloc[train_idx])
+        np.testing.assert_allclose(
+            trim_a.predict(X.iloc[train_idx[:12]]),
+            trim_b.predict(X.iloc[train_idx[:12]]),
+        )
