@@ -38,11 +38,13 @@ from hotel_booking.preprocessing.leakage import (
     near_duplicate_groups,
 )
 from hotel_booking.regression.runner import (
+    PROMOTED_POOL_A_NAMES,
+    PROMOTED_POOL_B_NAMES,
+    PROMOTED_POOL_C_NAMES,
     TUNING_ORDER,
     ChronologicalEarlyStoppingXGB,
     DetrendedGBDTRegressor,
     L1SimplexBlender,
-    LogDetrendedGBDTRegressor,
     LogTargetRegressor,
     MedianVotingRegressor,
     ShrunkL1SimplexBlender,
@@ -593,50 +595,65 @@ class TestIteration4LeakageGuards:
         assert np.all(preds >= 0.0)
         np.testing.assert_allclose(preds, pipe_b.predict(X_probe))
 
-    def test_log_detrended_gbdt_unfitted_clone_and_canary(self) -> None:
-        from sklearn.ensemble import HistGradientBoostingRegressor
+    def test_mlp_regressor_unfitted_clone_canary_and_pool_exclusion(self) -> None:
+        factories = available_model_factories()
+        assert "MLPRegressor" in factories
+        for pool in (PROMOTED_POOL_A_NAMES, PROMOTED_POOL_B_NAMES, PROMOTED_POOL_C_NAMES):
+            assert "MLPRegressor" not in pool
 
         frame = _chronological_frame(n_rows=140, seed=91)
         feature_cols = get_feature_columns(frame)
         X = frame[feature_cols].copy()
         y = frame["ADR"].astype("float64")
+        y.iloc[5] = 8000.0
         X_train, X_holdout, y_train, _ = split_data(X, y, test_size=0.2, seed=42)
         num_cols, cat_cols = split_feature_types(X_train, feature_cols)
 
-        est = LogDetrendedGBDTRegressor(
-            numeric_cols=num_cols,
-            categorical_cols=cat_cols,
-            stage1_estimator=Ridge(alpha=10.0),
-            stage2_estimator=HistGradientBoostingRegressor(
-                loss="squared_error",
-                max_iter=15,
-                random_state=42,
-                categorical_features="from_dtype",
-            ),
-            stage2_name="HistGradientBoostingRegressor",
-            y_clip_quantile=0.98,
-            calib_mode="l1_calib",
+        bare_mlp = factories["MLPRegressor"](max_iter=30)
+        winsor_mlp = WinsorizedTargetRegressor(
+            factories["MLPRegressor"](max_iter=30),
+            upper_quantile=0.98,
         )
         with pytest.raises(NotFittedError):
-            est.predict(X_train.iloc[:5])
+            bare_mlp.predict(np.ones((5, 3)))
+        with pytest.raises(NotFittedError):
+            winsor_mlp.predict(np.ones((5, 3)))
 
         holdout_pos = X.index.get_indexer(X_holdout.index)
         y_mut = y.copy()
         y_mut.iloc[holdout_pos] = 9_999_999.0
         X_mut = X.copy()
+        X_mut.iloc[holdout_pos, X_mut.columns.get_loc("LeadTime")] = 999_999.0
         X_mut.iloc[holdout_pos, X_mut.columns.get_loc("Country")] = "ZZZ_BAD"
-
-        pipe_a = make_pipeline(est, num_cols, cat_cols, model_name="LogDetrendedHGB")
-        pipe_b = clone(pipe_a)
 
         X_fold = X_train.iloc[:80]
         y_fold = y_train.iloc[:80]
         X_probe = X_train.iloc[80:95]
-        pipe_a.fit(X_fold, y_fold)
-        pipe_b.fit(X_mut.loc[X_fold.index], y_mut.loc[X_fold.index])
-        preds = pipe_a.predict(X_probe)
-        assert np.all(preds >= 0.0)
-        np.testing.assert_allclose(preds, pipe_b.predict(X_probe))
+
+        for model_obj, is_winsorized in ((bare_mlp, False), (winsor_mlp, True)):
+            pipe_a = make_pipeline(model_obj, num_cols, cat_cols, model_name="MLPRegressor")
+            assert list(pipe_a.named_steps) == ["features", "preprocessor", "regressor"]
+            assert "native_cat" not in pipe_a.named_steps
+            with pytest.raises(NotFittedError):
+                pipe_a.predict(X_probe)
+
+            pipe_b = clone(pipe_a)
+            with pytest.raises(NotFittedError):
+                pipe_b.predict(X_probe)
+
+            pipe_a.fit(X_fold, y_fold)
+            pipe_b.fit(X_mut.loc[X_fold.index], y_mut.loc[X_fold.index])
+
+            if is_winsorized:
+                reg_a = pipe_a.named_steps["regressor"]
+                reg_b = pipe_b.named_steps["regressor"]
+                assert reg_a.upper_bound_ < 8000.0
+                np.testing.assert_allclose(reg_a.upper_bound_, reg_b.upper_bound_)
+
+            preds = pipe_a.predict(X_probe)
+            assert preds.shape == (len(X_probe),)
+            assert np.all(np.isfinite(preds))
+            np.testing.assert_allclose(preds, pipe_b.predict(X_probe))
 
     def test_median_voting_and_shrunk_simplex_guards_and_canary(self) -> None:
         frame = _chronological_frame(n_rows=180, seed=101)

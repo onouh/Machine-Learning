@@ -871,121 +871,6 @@ class LogTargetRegressor(RegressorMixin, BaseEstimator):
         return _invert_log_prediction(pred_log, self.calib_mode, self.scale_)
 
 
-class LogDetrendedGBDTRegressor(RegressorMixin, BaseEstimator):
-    """Two-stage raw-frame log-detrended model: Huber on log1p(y) + L2 GBDT residuals."""
-
-    def __init__(
-        self,
-        numeric_cols: list[str] | tuple[str, ...] | None = None,
-        categorical_cols: list[str] | tuple[str, ...] | None = None,
-        stage1_estimator: Any = None,
-        stage2_estimator: Any = None,
-        stage2_name: str = "XGBRegressor",
-        include_interactions: bool = True,
-        use_target_encoding_stage1: bool = True,
-        use_target_encoding_stage2: bool = False,
-        te_smoothing: float = 100.0,
-        y_clip_quantile: float | None = 0.995,
-        calib_mode: str = "median",
-    ) -> None:
-        self.numeric_cols = numeric_cols
-        self.categorical_cols = categorical_cols
-        self.stage1_estimator = stage1_estimator
-        self.stage2_estimator = stage2_estimator
-        self.stage2_name = stage2_name
-        self.include_interactions = include_interactions
-        self.use_target_encoding_stage1 = use_target_encoding_stage1
-        self.use_target_encoding_stage2 = use_target_encoding_stage2
-        self.te_smoothing = te_smoothing
-        self.y_clip_quantile = y_clip_quantile
-        self.calib_mode = calib_mode
-
-    def fit(self, X: Any, y: Any) -> "LogDetrendedGBDTRegressor":
-        frame = X.copy() if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
-        yt = np.asarray(y, dtype="float64")
-        if self.numeric_cols is None or self.categorical_cols is None:
-            num_cols, cat_cols = split_feature_types(frame, list(frame.columns))
-        else:
-            num_cols = list(self.numeric_cols)
-            cat_cols = list(self.categorical_cols)
-        self.numeric_cols_ = num_cols
-        self.categorical_cols_ = cat_cols
-        self.feature_names_in_ = np.asarray(frame.columns, dtype=object)
-        self.n_features_in_ = frame.shape[1]
-
-        finite = np.isfinite(yt)
-        q = self.y_clip_quantile
-        self.upper_bound_ = (
-            float(np.quantile(yt[finite], float(q)))
-            if (q is not None and 0.0 < float(q) < 1.0 and finite.any())
-            else np.inf
-        )
-        y_clip = np.clip(yt, None, self.upper_bound_) if np.isfinite(self.upper_bound_) else yt
-        y_log = np.log1p(np.clip(y_clip, 0.0, None))
-
-        s1_base = (
-            clone(self.stage1_estimator)
-            if self.stage1_estimator is not None
-            else HuberRegressor(alpha=10.0, max_iter=1000)
-        )
-        self.stage1_ = make_pipeline(
-            s1_base,
-            num_cols,
-            cat_cols,
-            model_name=type(s1_base).__name__,
-            include_interactions=self.include_interactions,
-            use_target_encoding=self.use_target_encoding_stage1,
-            te_smoothing=self.te_smoothing,
-        )
-        self.stage1_.fit(frame, y_log)
-
-        p1_log = np.asarray(self.stage1_.predict(frame), dtype="float64")
-        log_resid = y_log - p1_log
-
-        if self.stage2_estimator is not None:
-            s2_base = clone(self.stage2_estimator)
-        else:
-            factories = available_model_factories()
-            if self.stage2_name in factories:
-                kw: dict[str, Any] = {}
-                if self.stage2_name == "XGBRegressor":
-                    kw["objective"] = "reg:squarederror"
-                elif self.stage2_name == "LGBMRegressor":
-                    kw["objective"] = "regression"
-                elif self.stage2_name == "CatBoostRegressor":
-                    kw["loss_function"] = "RMSE"
-                s2_base = factories[self.stage2_name](**kw)
-            else:
-                s2_base = HistGradientBoostingRegressor(
-                    loss="squared_error",
-                    random_state=SEED,
-                    categorical_features="from_dtype",
-                )
-        self.stage2_ = make_pipeline(
-            s2_base,
-            num_cols,
-            cat_cols,
-            model_name=self.stage2_name,
-            include_interactions=self.include_interactions,
-            use_target_encoding=self.use_target_encoding_stage2,
-            te_smoothing=self.te_smoothing,
-        )
-        self.stage2_.fit(frame, log_resid)
-
-        pred_log = p1_log + np.asarray(self.stage2_.predict(frame), dtype="float64")
-        self.scale_ = _fit_log_calibration(y_clip, y_log, pred_log, self.calib_mode)
-        return self
-
-    def predict(self, X: Any) -> np.ndarray:
-        check_is_fitted(self, ["stage1_", "stage2_", "scale_"])
-        frame = X.copy() if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
-        pred_log = (
-            np.asarray(self.stage1_.predict(frame), dtype="float64")
-            + np.asarray(self.stage2_.predict(frame), dtype="float64")
-        )
-        return _invert_log_prediction(pred_log, self.calib_mode, self.scale_)
-
-
 # Hyperparameter search spaces for the diverse top families.
 TUNING_SPACES: dict[str, Callable[[Any], dict[str, Any]]] = {
     "Ridge": lambda t: {"alpha": t.suggest_float("alpha", 1e-2, 1e3, log=True)},
@@ -1467,14 +1352,13 @@ def make_pipeline(
     non-calendar categorical interactions) is fit strictly inside each CV fold,
     followed by optional ``FoldSafeTargetEncoder`` out-of-fold statistics.
 
-    Raw-DataFrame hybrid wrappers (``DetrendedGBDTRegressor``,
-    ``LogDetrendedGBDTRegressor``, and ``ChronologicalEarlyStoppingXGB``)
-    construct their own fold-local pipelines internally and are wrapped
-    directly without double transformation.
+    Raw-DataFrame hybrid wrappers (``DetrendedGBDTRegressor`` and
+    ``ChronologicalEarlyStoppingXGB``) construct their own fold-local pipelines
+    internally and are wrapped directly without double transformation.
     """
     if isinstance(
         model,
-        (DetrendedGBDTRegressor, LogDetrendedGBDTRegressor, ChronologicalEarlyStoppingXGB),
+        (DetrendedGBDTRegressor, ChronologicalEarlyStoppingXGB),
     ):
         return Pipeline(steps=[("regressor", model)])
 

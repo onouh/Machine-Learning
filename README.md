@@ -152,6 +152,50 @@ primary metric and the split protocol its numbers were produced under, and none
 of them are edited by hand. The pre-fix versions of the narrative reports are
 kept, labelled, in `outputs/quarantine/legacy_docs/`.
 
+## Promoted ADR Regression Benchmark (`exp0_baseline` → `exp1_final_promoted`)
+
+The consolidated leak-free ADR regression pipeline lives in
+`src/hotel_booking/regression/runner.py` (with clean exports in
+`src/hotel_booking/regression/__init__.py`). It evaluates 19 baseline models —
+including linear/SVR baselines, tree ensembles, promoted Log-Duan
+(`LogTargetRegressor`) and Huber-detrended (`DetrendedGBDTRegressor`) GBDT
+wrappers, and the `MLPRegressor` neural baseline (kept in the baseline/candidate
+catalog with fold-local `RobustScaler`/`StandardScaler` preprocessing and
+inner-fold early stopping, and intentionally excluded from champion ensemble
+pools `PROMOTED_POOL_B_NAMES` and `PROMOTED_POOL_C_NAMES`) — followed by
+Optuna tuning and balanced voting/blending ensembles under the strict
+chronological holdout (`2017-04-27..2017-08-31`) and 5-fold forward-chaining,
+near-duplicate group-disjoint CV protocol (`78,122` rows; `62,430` train /
+`15,692` holdout).
+
+- **Rank #1 CV:** `TrimmedMeanVotingRegressor` (`Pool C`: `LogXGBRegressor`,
+  `LogXGBTE100Regressor`, `LogLGBMRegressor`, `DetrendedLGBMRegressor`,
+  `DetrendedXGBRegressor`) — CV MAE **`13.9865 ± 2.2787`** (`-0.4283` vs. `exp0`
+  `14.4148`), Holdout MAE **`15.9135`** (`-0.7562` vs. `exp0` `16.6697`).
+- **Recommended Deployment Artifact (Best CV Stability & Holdout Generalization):**
+  `MedianVotingRegressor` (`Pool B`: `Pool C` + `DetrendedXGBPHubRegressor`) —
+  CV MAE **`14.0042 ± 2.0917`** (`-0.3475` CV std vs. `exp0` `2.4392`), Holdout
+  MAE **`15.4493`** (`-1.2204` vs. `exp0`), Holdout RMSE **`21.968`**,
+  R² **`0.6866`**, P95 **`43.518`**.
+- **Notable Single Models:** `LogXGBRegressor` (best single CV MAE
+  `14.3803 ± 2.2669`), `DetrendedLGBMRegressor` (`14.7114 ± 1.8684`, Holdout
+  `15.7437`), `DetrendedXGBPHubRegressor` (best single Holdout MAE `14.4823`,
+  R² `0.7225`), and `MLPRegressor` (neural baseline retained in `runner.py`, CV
+  MAE `19.2853 ± 2.6467`, Holdout MAE `18.0453`, R² `0.6336`).
+
+Verified benchmark artifacts are preserved in `colab_runs/exp0_baseline/reports/`
+and `colab_runs/exp1_final_promoted/reports/` (Colab Drive path:
+`/content/drive/MyDrive/hotel_booking_runs/exp1_final_promoted`):
+
+```bash
+python colab_regression.py --stage all --n-trials 20 \
+    --data-path /content/drive/MyDrive/hotel_booking/H2.csv \
+    --output-root /content/drive/MyDrive/hotel_booking_runs/exp1_final_promoted
+```
+
+*(Note: `colab_runs/exp1_final_promoted/run.log` records `n_trials=3` for the
+Colab T4 run that generated the locked `exp1_final_promoted` benchmark reports.)*
+
 ## Reproducibility and leakage
 
 The workflow splits data before fitting preprocessing, feature selection,
