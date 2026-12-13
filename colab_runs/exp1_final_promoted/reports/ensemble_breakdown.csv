@@ -1,0 +1,7 @@
+task,ensemble,constituents,meta_learner,primary_metric,cv_mean,cv_std,holdout,delta_vs_best_single,rank,run_id,git_commit
+regression,TrimmedMeanVotingRegressor,LogXGBRegressor; LogXGBTE100Regressor; LogLGBMRegressor; DetrendedLGBMRegressor; DetrendedXGBRegressor,—,mae,13.986480821848083,2.2786555871947867,15.913480069388974,-0.3938400434650493,1,8c8e00501f284c81a6a907c27710a156,unknown
+regression,MedianVotingRegressor,LogXGBRegressor; LogXGBTE100Regressor; LogLGBMRegressor; DetrendedLGBMRegressor; DetrendedXGBRegressor; DetrendedXGBPHubRegressor,—,mae,14.004240372030972,2.091719658577983,15.449328751531157,-0.37608049328216,2,52798c2e771d41e8bab55e55aeb9d95a,unknown
+regression,VotingRegressor,LogXGBRegressor; LogXGBTE100Regressor; LogLGBMRegressor; DetrendedLGBMRegressor; DetrendedXGBRegressor; DetrendedXGBPHubRegressor,—,mae,14.184334528980449,2.283761375155259,15.317106549693529,-0.19598633633268392,3,9004b90e52704edca870367bdef38d44,unknown
+regression,WeightedBlending,LogXGBRegressor; LogXGBTE100Regressor; LogLGBMRegressor; HuberRegressor,—,mae,14.251525029592804,2.741223327650976,16.857000170217095,-0.1287958357203287,4,302ea77313e64c0f87db776c32250360,unknown
+regression,StackingRegressor,LogXGBRegressor; LogXGBTE100Regressor; LogLGBMRegressor; HuberRegressor,"Ridge(alpha=100.0, positive=True) (stacked on OOF)",mae,16.604783619070375,3.6334746571000776,15.354410525831202,2.2244627537572423,23,915540faa96e4cb9b8597079b10a699a,unknown
+

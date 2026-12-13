@@ -130,12 +130,12 @@ def _first_feature_names(estimator: Any) -> list[str] | None:
         names = getattr(first, "feature_names_in_", None)
         if names is not None and len(names):
             return [str(n) for n in names]
-    for child in _children(estimator)[:1]:
-        if hasattr(estimator, "steps"):
-            break
-        nested = _first_feature_names(child)
-        if nested:
-            return nested
+    if not hasattr(estimator, "steps"):
+        # Bare ensemble: every member was fitted on the same raw frame.
+        for child in _children(estimator)[:1]:
+            nested = _first_feature_names(child)
+            if nested:
+                return nested
     return None
 
 
@@ -162,13 +162,16 @@ def _column_facts(estimator: Any) -> tuple[dict[str, str], dict[str, Any], dict[
             steps = dict(getattr(transformer, "named_steps", {}) or {})
             imputer = steps.get("imputer")
             onehot = steps.get("onehot")
-            is_cat = name.startswith("cat") or onehot is not None or (
-                imputer is not None and getattr(imputer, "strategy", "") in {"most_frequent", "constant"}
-                and getattr(imputer, "fill_value", None) not in (None, 0)
+            stats = getattr(imputer, "statistics_", None) if imputer is not None else None
+            string_stats = stats is not None and any(isinstance(v, str) for v in stats)
+            is_cat = (
+                name.startswith("cat")
+                or onehot is not None
+                or string_stats
+                or isinstance(getattr(imputer, "fill_value", None), str)
             )
             for col in cols:
                 dtypes.setdefault(col, "categorical" if is_cat else "float")
-            stats = getattr(imputer, "statistics_", None) if imputer is not None else None
             if stats is not None and len(stats) == len(cols):
                 for col, value in zip(cols, stats, strict=True):
                     if isinstance(value, str) and value in INTERNAL_CATEGORY_SENTINELS:

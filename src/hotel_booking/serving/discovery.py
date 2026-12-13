@@ -336,7 +336,10 @@ def load_reports_bundle(
                 [outputs / "clustering_cluster_stability.csv", clu_results / "stability.csv"]
             ),
             "feature_dominance": _first_csv(
-                [outputs / "clustering_feature_dominance.csv", clu_results / "feature_dominance.csv"]
+                [
+                    outputs / "clustering_feature_dominance.csv",
+                    clu_results / "feature_dominance.csv",
+                ]
             ),
             "composite_scores": _first_csv(
                 [outputs / "clustering_composite_scores.csv", clu_results / "candidate_metrics.csv"]

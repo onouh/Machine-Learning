@@ -227,7 +227,11 @@ class FeatureSpec:
         if self.dtype == "categorical":
             if self.allowed_values:
                 shown = ", ".join(self.allowed_values[:8])
-                more = f", … (+{len(self.allowed_values) - 8})" if len(self.allowed_values) > 8 else ""
+                more = (
+                    f", … (+{len(self.allowed_values) - 8})"
+                    if len(self.allowed_values) > 8
+                    else ""
+                )
                 extra = "; other codes accepted" if self.allow_unseen else ""
                 return f"one of: {shown}{more}{extra}"
             return "text code"
@@ -415,8 +419,10 @@ def validate_value(spec: FeatureSpec, raw_value: Any) -> tuple[bool, Any, str | 
         return False, None, f"{spec.name}: {raw_value!r} is not valid; expected 0 or 1"
 
     try:
-        number = float(str(raw_value).strip()) if not isinstance(raw_value, (int, float)) else float(
-            raw_value
+        number = (
+            float(str(raw_value).strip())
+            if not isinstance(raw_value, (int, float))
+            else float(raw_value)
         )
     except (TypeError, ValueError):
         return False, None, f"{spec.name}: {raw_value!r} is not a number; expected {spec.hint()}"
