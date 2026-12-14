@@ -78,7 +78,6 @@ REQUIRED_COLUMNS = {
     "PreviousCancellations",
     "PreviousBookingsNotCanceled",
     "ReservedRoomType",
-    "DepositType",
     "Agent",
     "CustomerType",
     "RequiredCarParkingSpaces",
@@ -94,9 +93,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--stage", choices=STAGES, default="all",
         help="Which phases to run (default: all). 'ensemble' tunes bases first.",
     )
-    parser.add_argument("--n-trials", type=int, default=20, help="Optuna trials per family.")
+    parser.add_argument("--n-trials", type=int, default=30, help="Optuna trials per family.")
     parser.add_argument("--timeout", type=int, default=900, help="Optuna timeout (s) per family.")
     parser.add_argument("--seed", type=int, default=42, help="Global random seed.")
+    parser.add_argument(
+        "--n-splits", type=int, default=4,
+        help="Forward-chaining CV folds (default: 4).",
+    )
+    parser.add_argument(
+        "--min-train-checkout-days", type=int, default=365,
+        help="Minimum settled checkout span in Fold 1 train (default: 365 days).",
+    )
+    parser.add_argument(
+        "--use-otb", action=argparse.BooleanOptionalAction, default=True,
+        help="Enable causal OTB booking-pace features (default: True).",
+    )
+    parser.add_argument(
+        "--use-season-priors", action=argparse.BooleanOptionalAction, default=True,
+        help="Enable settled-checkout seasonal prior features (default: True).",
+    )
+    parser.add_argument(
+        "--recency-half-life", type=float, default=None,
+        help="Optional exponential recency sample-weight half-life in days.",
+    )
     parser.add_argument(
         "--quick", action="store_true",
         help="Smoke profile: cap Optuna trials per family to 3.",
@@ -124,8 +143,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Skip the zero-ADR sensitivity analysis.",
     )
     parser.add_argument(
-        "--tune-top-k", type=int, default=6,
-        help="Tune only the top-k diverse baseline families (default: 6). "
+        "--tune-top-k", type=int, default=7,
+        help="Tune only the top-k diverse baseline families (default: 7). "
              "0 disables the cap (static diverse TUNING_ORDER).",
     )
     parser.add_argument(
@@ -134,6 +153,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "and artifacts, and skip stages already logged there (checkpoint "
              "file in the output root). Safe on Colab disconnect; without it "
              "a rerun on an existing root raises instead of wiping work.",
+    )
+    parser.add_argument(
+        "--cv-only", action="store_true",
+        help="Phase A mode: seal the holdout completely; never predict on or log holdout metrics.",
+    )
+    parser.add_argument(
+        "--locked-model", type=str, default=None,
+        help="Phase B single-shot mode: fit this single locked CV #1 model on post-embargo "
+             "training data and evaluate it once on the sealed booking-date holdout.",
+    )
+    parser.add_argument(
+        "--locked-artifact", type=str, default=None,
+        help="Optional .joblib artifact from Phase A to clone and refit in --locked-model mode.",
+    )
+    parser.add_argument(
+        "--locked-cv-mae", type=float, default=None,
+        help="Optional Phase A CV MAE mean to record alongside the locked holdout run.",
+    )
+    parser.add_argument(
+        "--locked-cv-std", type=float, default=None,
+        help="Optional Phase A CV MAE std to record alongside the locked holdout run.",
     )
     return parser.parse_args(argv)
 
@@ -390,7 +430,10 @@ def main(argv: list[str] | None = None) -> int:
     data_path = resolve_data_path(args.data_path)
     data_info = validate_data(data_path)
 
-    from hotel_booking.regression.runner import run_regression_pipeline
+    from hotel_booking.regression.runner import (
+        run_locked_holdout_evaluation,
+        run_regression_pipeline,
+    )
 
     manifest = output_root / "run_manifest.txt"
     manifest.write_text(
@@ -398,7 +441,11 @@ def main(argv: list[str] | None = None) -> int:
             [
                 f"stamp={stamp}",
                 f"stage={args.stage} quick={args.quick} n_trials={args.n_trials} "
-                f"tune_top_k={args.tune_top_k} resume={args.resume}",
+                f"n_splits={args.n_splits} min_train_checkout_days={args.min_train_checkout_days} "
+                f"use_otb={args.use_otb} use_season_priors={args.use_season_priors} "
+                f"recency_half_life={args.recency_half_life} "
+                f"tune_top_k={args.tune_top_k} resume={args.resume} "
+                f"cv_only={args.cv_only} locked_model={args.locked_model}",
                 f"data_path={data_path} rows={data_info['rows']} columns={data_info['columns']}",
                 f"mlflow_uri={mlflow_uri}",
                 f"output_root={output_root}",
@@ -411,6 +458,44 @@ def main(argv: list[str] | None = None) -> int:
         ),
         encoding="utf-8",
     )
+
+    if args.locked_model:
+        if args.cv_only:
+            raise SystemExit("Cannot combine --cv-only with --locked-model.")
+        locked_result = run_locked_holdout_evaluation(
+            locked_model=args.locked_model,
+            data_path=str(data_path),
+            mlflow_uri=mlflow_uri,
+            artifact_root=str(artifact_root),
+            output_dir=str(output_dir),
+            report_dir=str(report_dir),
+            locked_artifact=args.locked_artifact,
+            locked_cv_mae=args.locked_cv_mae,
+            locked_cv_std=args.locked_cv_std,
+            seed=args.seed,
+            n_splits=args.n_splits,
+            min_train_checkout_days=args.min_train_checkout_days,
+            use_otb=args.use_otb,
+            use_season_priors=args.use_season_priors,
+            recency_half_life_days=args.recency_half_life,
+        )
+        _mark_checkpoint(output_root, "locked_holdout")
+        archive = write_export_zip(
+            output_root, report_dir, stamp,
+            summary_csv=report_dir / "regression_summary.csv",
+        )
+        hm = locked_result["holdout_metrics"]
+        print("=" * 70)
+        print(
+            f"LOCKED HOLDOUT ({args.locked_model}): "
+            f"MAE={hm['mae']:.4f} RMSE={hm['rmse']:.4f} "
+            f"MedAE={hm['medae']:.4f} R2={hm['r2']:.4f} P95={hm['p95_abs_error']:.4f}"
+        )
+        print("=" * 70)
+        print(f"[done] reports: {report_dir}")
+        print(f"[done] mlflow db: {output_root / 'mlflow.db'}")
+        print(f"[done] export zip: {archive}")
+        return 0
 
     # Stage checkpointing (--resume): with --resume, stages already logged
     # in this output root's MLflow store are kept and reported, not wiped;
@@ -431,11 +516,19 @@ def main(argv: list[str] | None = None) -> int:
         n_trials=args.n_trials,
         timeout_sec=args.timeout,
         seed=args.seed,
+        n_splits=args.n_splits,
+        tuning_folds=args.n_splits,
+        min_train_checkout_days=args.min_train_checkout_days,
+        use_otb=args.use_otb,
+        use_season_priors=args.use_season_priors,
+        recency_half_life_days=args.recency_half_life,
         run_ensemble=not args.no_ensemble,
-        run_sensitivity=not args.no_sensitivity,
+        run_sensitivity=(not args.no_sensitivity) and (not args.cv_only),
         stage=args.stage,
         quick=args.quick,
         tune_top_k=(args.tune_top_k if args.tune_top_k and args.tune_top_k > 0 else None),
+        cv_only=args.cv_only,
+        resume=args.resume,
     )
     for _done_stage in ("baseline", "optimized", "ensemble"):
         _mark_checkpoint(output_root, _done_stage)
@@ -453,11 +546,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {name}: FAILED — {info.get('error', 'unknown')}")
         else:
             cv = (info.get("cv_metrics") or {}).get("mae_cv_mean")
-            hold = (info.get("test_metrics") or {}).get("mae")
-            print(f"  {name}: CV MAE={cv} | holdout MAE={hold}")
-    if "LinearSVR" in baseline:
-        svr_holdout = (baseline["LinearSVR"].get("test_metrics") or {}).get("mae")
-        print(f"  LinearSVR holdout MAE={svr_holdout} (ceiling 18.47)")
+            if args.cv_only:
+                print(f"  {name}: CV MAE={cv} | holdout SEALED (--cv-only)")
+            else:
+                hold = (info.get("test_metrics") or {}).get("mae")
+                print(f"  {name}: CV MAE={cv} | holdout MAE={hold}")
     print("=" * 70)
 
     archive = write_export_zip(

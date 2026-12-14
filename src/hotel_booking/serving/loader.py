@@ -84,7 +84,7 @@ def _children(obj: Any) -> list[Any]:
     named = getattr(obj, "named_estimators_", None)
     if named is not None and hasattr(named, "values"):
         found.extend(v for v in named.values() if v is not None and not isinstance(v, str))
-    for attr in ("final_estimator_", "estimator", "model_", "model"):
+    for attr in ("final_estimator_", "estimator", "model_", "model", "stage2_", "stage1_"):
         inner = getattr(obj, attr, None)
         if inner is not None and hasattr(inner, "fit") and not isinstance(inner, type):
             found.append(inner)
@@ -213,12 +213,16 @@ def extract_schema(estimator: Any, artifact: ModelArtifact | None = None) -> Inp
         from hotel_booking.preprocessing.leakage import (
             CATEGORICAL_INTERACTION_COLUMNS,
             ENGINEERED_FEATURE_COLUMNS,
+            OTB_FEATURE_COLUMNS,
+            SETTLED_PRIOR_FEATURE_COLUMNS,
             target_encoded_feature_names,
         )
 
         engineered = (
             set(ENGINEERED_FEATURE_COLUMNS)
             | set(CATEGORICAL_INTERACTION_COLUMNS)
+            | set(OTB_FEATURE_COLUMNS)
+            | set(SETTLED_PRIOR_FEATURE_COLUMNS)
             | set(target_encoded_feature_names())
         )
         seen_cols = [c for c in dtypes if c not in engineered]

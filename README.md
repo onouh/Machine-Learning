@@ -152,49 +152,139 @@ primary metric and the split protocol its numbers were produced under, and none
 of them are edited by hand. The pre-fix versions of the narrative reports are
 kept, labelled, in `outputs/quarantine/legacy_docs/`.
 
-## Promoted ADR Regression Benchmark (`exp0_baseline` → `exp1_final_promoted`)
+## Clean Booking-Date ADR Regression Benchmark (`v1` → `v2`)
 
-The consolidated leak-free ADR regression pipeline lives in
+The leak-remediated ADR regression pipeline lives in
 `src/hotel_booking/regression/runner.py` (with clean exports in
-`src/hotel_booking/regression/__init__.py`). It evaluates 19 baseline models —
-including linear/SVR baselines, tree ensembles, promoted Log-Duan
-(`LogTargetRegressor`) and Huber-detrended (`DetrendedGBDTRegressor`) GBDT
-wrappers, and the `MLPRegressor` neural baseline (kept in the baseline/candidate
-catalog with fold-local `RobustScaler`/`StandardScaler` preprocessing and
-inner-fold early stopping, and intentionally excluded from champion ensemble
-pools `PROMOTED_POOL_B_NAMES` and `PROMOTED_POOL_C_NAMES`) — followed by
-Optuna tuning and balanced voting/blending ensembles under the strict
-chronological holdout (`2017-04-27..2017-08-31`) and 5-fold forward-chaining,
-near-duplicate group-disjoint CV protocol (`78,122` rows; `62,430` train /
-`15,692` holdout).
+`src/hotel_booking/regression/__init__.py`). It permanently excludes `DepositType`
+and all post-booking columns (`22` raw booking-time inputs, `78,122` rows with
+`ADR > 0`) and enforces a strict **booking-date holdout with checkout
+label-availability embargo**:
 
-- **Rank #1 CV:** `TrimmedMeanVotingRegressor` (`Pool C`: `LogXGBRegressor`,
-  `LogXGBTE100Regressor`, `LogLGBMRegressor`, `DetrendedLGBMRegressor`,
-  `DetrendedXGBRegressor`) — CV MAE **`13.9865 ± 2.2787`** (`-0.4283` vs. `exp0`
-  `14.4148`), Holdout MAE **`15.9135`** (`-0.7562` vs. `exp0` `16.6697`).
-- **Recommended Deployment Artifact (Best CV Stability & Holdout Generalization):**
-  `MedianVotingRegressor` (`Pool B`: `Pool C` + `DetrendedXGBPHubRegressor`) —
-  CV MAE **`14.0042 ± 2.0917`** (`-0.3475` CV std vs. `exp0` `2.4392`), Holdout
-  MAE **`15.4493`** (`-1.2204` vs. `exp0`), Holdout RMSE **`21.968`**,
-  R² **`0.6866`**, P95 **`43.518`**.
-- **Notable Single Models:** `LogXGBRegressor` (best single CV MAE
-  `14.3803 ± 2.2669`), `DetrendedLGBMRegressor` (`14.7114 ± 1.8684`, Holdout
-  `15.7437`), `DetrendedXGBPHubRegressor` (best single Holdout MAE `14.4823`,
-  R² `0.7225`), and `MLPRegressor` (neural baseline retained in `runner.py`, CV
-  MAE `19.2853 ± 2.6467`, Holdout MAE `18.0453`, R² `0.6336`).
+- **Fixed Sealed Holdout Protocol (`booking_date >= 2017-01-11`):**
+  - Chronological cutoff `2017-01-11` over `78,122` rows (`62,415` pre-cutoff;
+    `11,004` embargoed stays with `checkout_date >= 2017-01-11` excluded from
+    training labels; **`51,411`** post-embargo train rows
+    [`2014-10-17..2017-01-09`, checkout `2015-07-03..2017-01-10`]; **`15,707`**
+    holdout rows [`2017-01-11..2017-08-30`, checkout `2017-01-12..2017-09-11`]),
+    disjoint across both exact duplicates and `near_duplicate_booking_key`.
+- **v2 Improvements Over v1 (`v2`, strict zero-leakage):**
+  1. **12-Month Seasonality Burn-In CV (`ForwardChainingSplit`, `min_train_checkout_days=365`, `n_splits=4`)**:
+     Places Fold 1 cutoff at `2016-07-04` (`30,971`–`44,055` post-embargo train
+     rows per fold; `366`–`478` days checkout span per fold), eliminating v1 Fold 1's
+     21-day summer starvation (`957` rows).
+  2. **100% Causal On-the-Books Booking Pace (`CausalBookingPaceTransformer`)**:
+     Computes 10 gross booking-pace / pickup-velocity features (`otb_*`) strictly
+     from prior bookings created on `booking_date_other < booking_date_row` with
+     zero target (`ADR`) or cancellation (`IsCanceled`) usage.
+  3. **Exponential Recency Weighting (`compute_recency_weights`, `365d` half-life)**:
+     Fits models with recency decay strictly inside `fit()` while scoring
+     validation and holdout ground-truth EUR MAE unweighted.
+  4. **Expanded Log-Target & L1/Huber Tuning (`--n-trials 30 --tune-top-k 7`)**:
+     Enables Optuna search over log-target GBDTs (`LogLGBMRegressor`,
+     `LogXGBTE100Regressor`, `LogXGBRegressor`) alongside `ExtraTreesRegressor`,
+     `CatBoostRegressor`, `LGBMRegressor`, `HistGradientBoostingRegressor`, and `XGBRegressor`.
 
-Verified benchmark artifacts are preserved in `colab_runs/exp0_baseline/reports/`
-and `colab_runs/exp1_final_promoted/reports/` (Colab Drive path:
-`/content/drive/MyDrive/hotel_booking_runs/exp1_final_promoted`):
+### Three-Way Progression Summary (`H2.csv` ADR Regression)
+
+| Benchmark Iteration | Split & Embargo Protocol | Locked Champion (CV #1) | CV MAE (mean ± std) | Sealed Holdout MAE | Holdout MedAE | Holdout RMSE | Holdout R² | Holdout P95 | Holdout Max |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **Legacy Arrival-Date (Superseded, Leaked)** | Arrival-date `2017-04-27` (retained `DepositType`, 72.4% pre-cutoff overlap, 221 in-flight stays) | `TrimmedMeanVotingRegressor` | `13.9865 ± 2.2787` | `15.9135` | — | — | — | — | — |
+| **Clean Booking-Date v1 (Baseline)** | Booking-date `2017-01-11` + checkout embargo (5-fold CV, 3 trials, 22 raw features) | `XGBRegressor` (`optimized`) | `21.1728 ± 4.2785` | `21.7820` | `17.2774` | `29.1074` | `0.5463` | `59.0239` | `398.8459` |
+| **Clean Booking-Date v2 (Improved)** | Booking-date `2017-01-11` + checkout embargo (4-fold `365d` burn-in CV, 30 trials, OTB + `365d` recency) | **`LogLGBMRegressor`** (`optimized`) | **`15.8653 ± 0.9039`** | **`17.7772`** | **`12.8624`** | **`24.8977`** | **`0.6680`** | **`50.0364`** | **`383.4751`** |
+| **Delta (v2 vs. v1 Clean Baseline)** | Identical `51,411` train / `15,707` holdout population | — | **`-5.3075` (`-25.1%`)** | **`-4.0048` (`-18.4%`)** | **`-4.4150` (`-25.6%`)** | **`-4.2097` (`-14.5%`)** | **`+0.1217`** | **`-8.9875` (`-15.2%`)** | **`-15.3708`** |
+
+### Phase A1 CV-Only Ablation Ladder (`booking_split_v2_ablation`, Holdout Sealed)
+
+Every v2 lever was first tested strictly on the 4-fold 365-day burn-in CV (`--cv-only`,
+holdout sealed) before running Phase A2:
+
+| Rung | Configuration | `XGBRegressor` CV MAE ± std | `LGBMRegressor` CV MAE ± std | Decision & Findings |
+|---|---|---:|---:|---|
+| `0a_v1_l2_baseline` | 22 raw features (L2 objective) on 4-fold burn-in CV | `18.9854 ± 3.7591` | `20.1356 ± 3.3822` | Baseline under burn-in alone (`-2.19` vs v1 5-fold XGB) |
+| `0b_v1_l1_baseline` | 22 raw features (L1 objective) on 4-fold burn-in CV | `19.0881 ± 3.7120` | `19.1024 ± 2.8004` | L1 cuts LGBM burn-in baseline by `-1.03` MAE |
+| `1_plus_otb` | `+ CausalBookingPaceTransformer` (strict `< b` gross OTB) | **`17.8602 ± 2.1830`** | **`18.0226 ± 1.5895`** | **Kept (`--use-otb`)** — `-1.23` XGB / `-1.08` LGBM MAE, std nearly halved |
+| `2_plus_season_priors` | `+ SettledSeasonPriorTransformer` (with OTB) | `18.2880 ± 2.8572` | `19.2311 ± 3.1972` | **Pruned (`--no-use-season-priors`)** — un-detrended 2015–16 anchors degraded Fold 1 (`+5.8` MAE) |
+| `3a_clean_log_trend` | `LogTrendDetrendedRegressor` (OTB-only, Stage-2 L1) | `19.3448 ± 1.4966` (`LogTrendXGB`) | `18.6543 ± 0.7690` (`LogTrendLGBM`) | Kept as baseline family only; direct `LogLGBMRegressor` (`16.354`) outperformed |
+| `3b_clean_recency_365d` | `+ compute_recency_weights` (`365d` half-life, OTB-only) | **`17.5639 ± 2.7498`** | **`17.4989 ± 1.5142`** | **Kept (`--recency-half-life 365`)** — improved both XGB (`-0.30`) and LGBM (`-0.52`) |
+| `4_pseudohuber` / `4_clean_huber_lgbm` | Huber (`alpha=15.0`, LGBM) vs XGB `reg:pseudohubererror` | `4105.6888 ± 531.5056` *(diverged)* | **`17.3698 ± 2.1525`** *(LGBM Huber)* | **Pruned XGB `reg:pseudohubererror`** from codebase; **kept LGBM `huber` + `regression_l1`** |
+
+### Phase A2 CV-Only Benchmark → Phase B Single-Shot Holdout (`booking_split_v2_cv` → `booking_split_v2_final`)
+
+| Rank (CV) | Stage | Model | 4-Fold Burn-In CV MAE (mean ± std) | CV RMSE | CV R² | Sealed Holdout (Single-Shot) |
+|---:|---|---|---:|---:|---:|---|
+| **1 (Locked Winner)** | `optimized` | **`LogLGBMRegressor`** | **`15.8653 ± 0.9039`** | `23.2144` | `0.6072` | **MAE `17.7772`**, RMSE `24.8977`, MedAE `12.8624`, R² `0.6680`, P95 `50.0364` |
+| 2 | `ensemble` | `TrimmedMeanVotingRegressor` | `16.1666 ± 1.0555` | `23.5827` | `0.5966` | *Sealed (not evaluated)* |
+| 3 | `ensemble` | `VotingRegressor` | `16.1793 ± 1.0235` | `23.4944` | `0.5993` | *Sealed (not evaluated)* |
+| 4 | `ensemble` | `MedianVotingRegressor` | `16.2224 ± 1.0668` | `23.6788` | `0.5937` | *Sealed (not evaluated)* |
+| 5 | `baseline` | `LogLGBMRegressor` | `16.3540 ± 1.0796` | `23.7136` | `0.5902` | *Sealed (not evaluated)* |
+| 6 | `ensemble` | `WeightedBlending` | `16.3743 ± 1.0241` | `23.5796` | `0.5954` | *Sealed (not evaluated)* |
+
+- **Promoted v2 Deployment Artifact (Strictly CV-Governed):** `LogLGBMRegressor`
+  (`optimized` stage, Phase A2 run `1585f28f780a42d790dbbee49c5ddb15`, locked
+  holdout run `20430234979b4094848d273d5126ceb5`) — selected solely by Rank #1
+  CV MAE (`15.8653 ± 0.9039`, RMSE `23.2144`, R² `0.6072`) without any holdout-based
+  tuning or override.
+- **Honest Holdout Provenance:** Phase A1 (`booking_split_v2_ablation`) and Phase A2
+  (`booking_split_v2_cv`, `36` promoted runs) executed strictly with `--cv-only`
+  (`0` holdout evaluations). The `v2` candidate was locked solely from Phase A2 CV
+  rankings and evaluated **once** in Phase B (`booking_split_v2_final`) on the
+  `2017-01-11` booking-date holdout (`n=15,707`)—the same split previously
+  evaluated once by the v1 baseline benchmark (`XGBRegressor`, `21.7820` MAE) and
+  never inspected during feature, burn-in, hyperparameter, or model selection.
+- **v1 Clean Baseline Artifact (Historical Reference):** `XGBRegressor` (`optimized`
+  stage, run `dbb0a765a0ac437a999249e8f45f611a`, locked holdout run
+  `2fdb3f57d3da4423915f19cee0cb271c`) preserved in `colab_runs/booking_split_clean_cv/reports/`
+  and `colab_runs/booking_split_clean_final/reports/`.
+
+Verified v2 artifacts from the Google Colab Tesla T4 runs are preserved in
+`colab_runs/booking_split_v2_ablation/`, `colab_runs/booking_split_v2_cv/reports/`,
+and `colab_runs/booking_split_v2_final/reports/`:
 
 ```bash
-python colab_regression.py --stage all --n-trials 20 \
-    --data-path /content/drive/MyDrive/hotel_booking/H2.csv \
-    --output-root /content/drive/MyDrive/hotel_booking_runs/exp1_final_promoted
+# Phase A1 — CV-Only Ablation Ladder (Holdout Sealed)
+python scripts/cv_ablation_v2.py --data-path data/raw/H2.csv \
+    --output-dir colab_runs/booking_split_v2_ablation
+
+# Phase A2 — CV-Only Selection (30 Optuna Trials, 4-Fold 365d Burn-In, Holdout Sealed)
+python colab_regression.py --stage all --n-trials 30 --n-splits 4 \
+    --min-train-checkout-days 365 --tune-top-k 7 --timeout 600 --cv-only --resume \
+    --no-sensitivity --use-otb --no-use-season-priors --recency-half-life 365 \
+    --data-path data/raw/H2.csv --output-root colab_runs/booking_split_v2_cv
+
+# Phase B — Single-Shot Locked Holdout Evaluation (CV #1 Winner Only)
+python colab_regression.py --locked-model LogLGBMRegressor \
+    --locked-artifact <phase_a2_rank1_joblib> \
+    --locked-cv-mae 15.865344972735855 --locked-cv-std 0.9038994693257971 \
+    --n-splits 4 --min-train-checkout-days 365 --use-otb --no-use-season-priors \
+    --recency-half-life 365 --data-path data/raw/H2.csv \
+    --output-root colab_runs/booking_split_v2_final
 ```
 
-*(Note: `colab_runs/exp1_final_promoted/run.log` records `n_trials=3` for the
-Colab T4 run that generated the locked `exp1_final_promoted` benchmark reports.)*
+### Dataset Scope & Limitations
+
+While `DepositType` is permanently excluded and strict booking-date splits with
+checkout label-availability embargoes (`checkout_date < cutoff`) are enforced,
+`H2.csv` (António et al., 2019) captures **day-before-arrival PMS snapshots**
+rather than immutable booking-creation snapshots. Consequently, retained
+reservation attributes such as `ReservedRoomType`, `Meal`, `Adults`,
+`Children`, and `Babies` may still reflect pre-arrival amendments made between
+booking creation and arrival (and similarly, the gross OTB ledger aggregates those
+snapshot room types and arrival dates across bookings created strictly before
+`booking_date`). This benchmark should therefore be interpreted as *a
+booking-creation ADR approximation bounded by `H2.csv` snapshot semantics*.
+
+### Legacy Arrival-Date Split (Superseded)
+
+> **Superseded:** Historical `exp0_baseline` / `exp1_final_promoted` runs
+> (`colab_runs/exp0_baseline/reports/`, `colab_runs/exp1_final_promoted/reports/`)
+> retained `DepositType`, split on `arrival_date` (`2017-04-27..2017-08-31`,
+> allowing 72.4% of holdout bookings to predate the cutoff and 221 in-flight
+> training stays to check out on/after the cutoff), and reported CV MAE
+> `13.9865 ± 2.2787` / holdout MAE `15.9135` (`TrimmedMeanVotingRegressor`,
+> with a holdout-based override recommending `MedianVotingRegressor` at
+> `15.4493`). Those figures are retained only as historical reference and are
+> superseded by the clean booking-date benchmark above.
 
 ## Reproducibility and leakage
 

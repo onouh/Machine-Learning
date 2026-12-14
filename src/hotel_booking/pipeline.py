@@ -75,6 +75,17 @@ class PipelineConfig:
     stage: str = "all"
     quick: bool = False
     tune_top_k: int | None = 6
+    # Strict CV-only governance: never score or log holdout metrics.
+    cv_only: bool = False
+    # Phase B single-shot sealed holdout evaluation of a locked CV #1 winner.
+    locked_model: str | None = None
+    locked_artifact: str | None = None
+    # Regression v2 burn-in & causal feature controls
+    n_splits: int = 4
+    min_train_checkout_days: int = 365
+    use_otb: bool = True
+    use_season_priors: bool = True
+    recency_half_life_days: float | None = None
 
     def __post_init__(self) -> None:
         # Accept strings from argparse and normalise to a Path once.
@@ -143,8 +154,28 @@ def _run_classification(config: PipelineConfig) -> dict[str, Any]:
 
 
 def _run_regression(config: PipelineConfig) -> dict[str, Any]:
-    """Run the ADR benchmark (RMSE, Optuna tuning, voting/stacking/blending)."""
-    from hotel_booking.regression.runner import run_regression_pipeline
+    """Run the ADR benchmark (MAE, Optuna tuning, voting/stacking/blending)."""
+    from hotel_booking.regression.runner import (
+        run_locked_holdout_evaluation,
+        run_regression_pipeline,
+    )
+
+    if config.locked_model:
+        return run_locked_holdout_evaluation(
+            locked_model=config.locked_model,
+            data_path=str(config.data_path),
+            mlflow_uri=config.mlflow_uri,
+            artifact_root=config.artifact_root,
+            output_dir=config.output_dir,
+            report_dir=config.report_dir,
+            locked_artifact=config.locked_artifact,
+            seed=config.seed,
+            n_splits=config.n_splits,
+            min_train_checkout_days=config.min_train_checkout_days,
+            use_otb=config.use_otb,
+            use_season_priors=config.use_season_priors,
+            recency_half_life_days=config.recency_half_life_days,
+        )
 
     return run_regression_pipeline(
         data_path=str(config.data_path),
@@ -155,11 +186,18 @@ def _run_regression(config: PipelineConfig) -> dict[str, Any]:
         n_trials=config.n_trials,
         timeout_sec=config.timeout_sec,
         seed=config.seed,
+        n_splits=config.n_splits,
+        tuning_folds=config.n_splits,
+        min_train_checkout_days=config.min_train_checkout_days,
+        use_otb=config.use_otb,
+        use_season_priors=config.use_season_priors,
+        recency_half_life_days=config.recency_half_life_days,
         run_ensemble=config.run_ensemble,
         duplicate_handling=config.duplicate_handling,
         stage=config.stage,
         quick=config.quick,
         tune_top_k=config.tune_top_k,
+        cv_only=config.cv_only,
     )
 
 

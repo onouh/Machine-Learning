@@ -35,8 +35,11 @@ Every run is logged through the shared :class:`ExperimentTracker`. Preprocessing
 
 from __future__ import annotations
 
+import inspect
+import json
 import os
 import time
+import warnings
 import zlib
 from collections.abc import Callable
 from pathlib import Path
@@ -71,17 +74,27 @@ from hotel_booking.experiment.tracker import (
 )
 from hotel_booking.preprocessing.leakage import (
     CATEGORICAL_INTERACTION_COLUMNS,
+    OTB_FEATURE_COLUMNS,
     PREDICTOR_FEATURE_COLUMNS,
+    SETTLED_PRIOR_FEATURE_COLUMNS,
     TARGET_ENCODED_COLUMNS,
+    CausalBookingLedger,
+    CausalBookingPaceTransformer,
     FeatureEngineeringTransformer,
     FoldSafeTargetEncoder,
+    ForwardChainingSplit,
     NativeCategoricalCaster,
     NativeToCatBoostText,
+    SettledSeasonPriorTransformer,
     arrival_dates_from_features,
     assert_disjoint_splits,
+    booking_dates_from_features,
+    build_causal_booking_ledger,
     build_linear_preprocessor,
     build_native_preprocessor,
     build_pca_transformer,
+    checkout_dates_from_features,
+    compute_recency_weights,
     duplicate_groups,
     get_cv_splitter,
     group_holdout_indices,
@@ -124,29 +137,215 @@ CORE_ADR_CEILING = 500.0
 SPLIT_PROTOCOL: dict[str, Any] = {}
 
 
-def record_split_protocol(X_train: pd.DataFrame, X_test: pd.DataFrame) -> None:
-    """Record how rows were split, for the run log and the report headers."""
-    from hotel_booking.preprocessing.leakage import arrival_dates_from_features as _dates
-
+def record_split_protocol(
+    X_train: pd.DataFrame,
+    X_test: pd.DataFrame,
+    *,
+    X_full: pd.DataFrame | None = None,
+) -> dict[str, Any]:
+    """Record how rows were split (booking-date + checkout embargo) for logs/reports."""
     SPLIT_PROTOCOL.clear()
+    total_rows = int(len(X_full)) if X_full is not None else int(len(X_train) + len(X_test))
+    pre_cutoff_train_rows = int(len(X_train))
+    embargoed_train_rows = 0
+    cutoff_booking_date: str | None = None
+
+    train_book = booking_dates_from_features(X_train)
+    test_book = booking_dates_from_features(X_test)
+    train_chk = checkout_dates_from_features(X_train)
+    test_chk = checkout_dates_from_features(X_test)
+
+    if X_full is not None and test_book is not None and len(test_book) > 0:
+        full_book = booking_dates_from_features(X_full)
+        full_chk = checkout_dates_from_features(X_full)
+        if full_book is not None and full_chk is not None:
+            cut_ts = pd.Timestamp(test_book.min())
+            cutoff_booking_date = cut_ts.strftime("%Y-%m-%d")
+            pre_mask = full_book < cut_ts
+            pre_cutoff_train_rows = int(pre_mask.sum())
+            embargoed_train_rows = int((pre_mask & (full_chk >= cut_ts)).sum())
+    elif test_book is not None and len(test_book) > 0:
+        cutoff_booking_date = pd.Timestamp(test_book.min()).strftime("%Y-%m-%d")
+
     SPLIT_PROTOCOL.update(
         {
-            "split_policy": "chronological_holdout",
-            "cv_policy": "forward_chaining_group_disjoint",
+            "split_policy": "booking_date_holdout_with_checkout_embargo",
+            "cv_policy": "booking_date_forward_chaining_with_checkout_embargo",
             "grouping": "near_duplicate_booking_key",
-            "data_rows": int(len(X_train) + len(X_test)),
+            "data_rows": total_rows,
+            "pre_cutoff_train_rows": pre_cutoff_train_rows,
+            "embargoed_train_rows": embargoed_train_rows,
             "train_rows": int(len(X_train)),
             "holdout_rows": int(len(X_test)),
         }
     )
-    train_dates, test_dates = _dates(X_train), _dates(X_test)
-    if train_dates is not None and test_dates is not None:
+    if cutoff_booking_date is not None:
+        SPLIT_PROTOCOL["cutoff_booking_date"] = cutoff_booking_date
+    if train_book is not None and test_book is not None and len(train_book) and len(test_book):
         SPLIT_PROTOCOL["train_window"] = (
-            f"{train_dates.min():%Y-%m-%d}..{train_dates.max():%Y-%m-%d}"
+            f"{train_book.min():%Y-%m-%d}..{train_book.max():%Y-%m-%d}"
         )
         SPLIT_PROTOCOL["holdout_window"] = (
-            f"{test_dates.min():%Y-%m-%d}..{test_dates.max():%Y-%m-%d}"
+            f"{test_book.min():%Y-%m-%d}..{test_book.max():%Y-%m-%d}"
         )
+        SPLIT_PROTOCOL["train_booking_min"] = f"{train_book.min():%Y-%m-%d}"
+        SPLIT_PROTOCOL["train_booking_max"] = f"{train_book.max():%Y-%m-%d}"
+        SPLIT_PROTOCOL["holdout_booking_min"] = f"{test_book.min():%Y-%m-%d}"
+        SPLIT_PROTOCOL["holdout_booking_max"] = f"{test_book.max():%Y-%m-%d}"
+    if train_chk is not None and test_chk is not None and len(train_chk) and len(test_chk):
+        SPLIT_PROTOCOL["train_checkout_window"] = (
+            f"{train_chk.min():%Y-%m-%d}..{train_chk.max():%Y-%m-%d}"
+        )
+        SPLIT_PROTOCOL["holdout_checkout_window"] = (
+            f"{test_chk.min():%Y-%m-%d}..{test_chk.max():%Y-%m-%d}"
+        )
+        SPLIT_PROTOCOL["train_checkout_min"] = f"{train_chk.min():%Y-%m-%d}"
+        SPLIT_PROTOCOL["train_checkout_max"] = f"{train_chk.max():%Y-%m-%d}"
+        SPLIT_PROTOCOL["holdout_checkout_min"] = f"{test_chk.min():%Y-%m-%d}"
+        SPLIT_PROTOCOL["holdout_checkout_max"] = f"{test_chk.max():%Y-%m-%d}"
+    return dict(SPLIT_PROTOCOL)
+
+
+def compute_split_audit(
+    X_full: pd.DataFrame,
+    X_train: pd.DataFrame,
+    X_test: pd.DataFrame,
+    *,
+    n_splits: int = 4,
+    min_train_checkout_days: int = 365,
+    groups: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Build a complete structured audit of the holdout split and all CV folds."""
+    holdout_info = record_split_protocol(X_train, X_test, X_full=X_full)
+    cv_policy = (
+        "booking_date_forward_chaining_with_checkout_embargo_and_burn_in"
+        if int(min_train_checkout_days) > 0
+        else "booking_date_forward_chaining_with_checkout_embargo"
+    )
+    holdout_info["cv_policy"] = cv_policy
+    holdout_info["cv_n_splits"] = int(n_splits)
+    holdout_info["min_train_checkout_days"] = int(min_train_checkout_days)
+    SPLIT_PROTOCOL["cv_policy"] = cv_policy
+    SPLIT_PROTOCOL["cv_n_splits"] = int(n_splits)
+    SPLIT_PROTOCOL["min_train_checkout_days"] = int(min_train_checkout_days)
+
+    cv_folds: list[dict[str, Any]] = []
+    train_book = booking_dates_from_features(X_train)
+    train_chk = checkout_dates_from_features(X_train)
+    if train_book is not None and train_chk is not None:
+        splitter = ForwardChainingSplit(
+            train_book,
+            n_splits=n_splits,
+            checkout_dates=train_chk,
+            min_train_checkout_days=min_train_checkout_days,
+        )
+        grp = groups if groups is not None else near_duplicate_groups(X_train)
+        list(splitter.split(X_train, None, grp))
+        cv_folds = list(splitter.last_fold_diagnostics_)
+    return {"holdout": holdout_info, "cv_folds": cv_folds}
+
+
+def write_split_audit_reports(
+    audit: dict[str, Any],
+    report_dir: str | Path,
+) -> tuple[Path, Path]:
+    """Write structured split audit JSON and CSV to *report_dir*."""
+    out_dir = Path(report_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    json_path = out_dir / "regression_split_audit.json"
+    csv_path = out_dir / "regression_split_audit.csv"
+    json_path.write_text(json.dumps(audit, indent=2) + "\n", encoding="utf-8")
+
+    holdout = audit.get("holdout") or {}
+    h_chk_span: int | None = None
+    if holdout.get("train_checkout_min") and holdout.get("train_checkout_max"):
+        h_chk_span = int(
+            (
+                pd.Timestamp(holdout["train_checkout_max"])
+                - pd.Timestamp(holdout["train_checkout_min"])
+            ).days
+        )
+    rows: list[dict[str, Any]] = [
+        {
+            "partition": "holdout",
+            "cutoff_booking_date": holdout.get("cutoff_booking_date"),
+            "pre_embargo_train_rows": holdout.get("pre_cutoff_train_rows"),
+            "embargoed_train_rows": holdout.get("embargoed_train_rows"),
+            "train_rows": holdout.get("train_rows"),
+            "val_or_holdout_rows": holdout.get("holdout_rows"),
+            "train_booking_min": holdout.get("train_booking_min"),
+            "train_booking_max": holdout.get("train_booking_max"),
+            "train_checkout_min": holdout.get("train_checkout_min"),
+            "train_checkout_max": holdout.get("train_checkout_max"),
+            "train_checkout_span_days": h_chk_span,
+            "min_train_checkout_days": holdout.get("min_train_checkout_days"),
+            "burn_in_applied": None,
+            "val_booking_min": holdout.get("holdout_booking_min"),
+            "val_booking_max": holdout.get("holdout_booking_max"),
+            "val_checkout_min": holdout.get("holdout_checkout_min"),
+            "val_checkout_max": holdout.get("holdout_checkout_max"),
+        }
+    ]
+    for fold_info in audit.get("cv_folds") or []:
+        rows.append(
+            {
+                "partition": f"cv_fold_{fold_info['fold']}",
+                "cutoff_booking_date": fold_info.get("cutoff_booking_date"),
+                "pre_embargo_train_rows": fold_info.get("pre_embargo_train_rows"),
+                "embargoed_train_rows": fold_info.get("embargoed_train_rows"),
+                "train_rows": fold_info.get("train_rows"),
+                "val_or_holdout_rows": fold_info.get("val_rows"),
+                "train_booking_min": fold_info.get("train_booking_min"),
+                "train_booking_max": fold_info.get("train_booking_max"),
+                "train_checkout_min": fold_info.get("train_checkout_min"),
+                "train_checkout_max": fold_info.get("train_checkout_max"),
+                "train_checkout_span_days": fold_info.get("train_checkout_span_days"),
+                "min_train_checkout_days": fold_info.get("min_train_checkout_days"),
+                "burn_in_applied": fold_info.get("burn_in_applied"),
+                "val_booking_min": fold_info.get("val_booking_min"),
+                "val_booking_max": fold_info.get("val_booking_max"),
+                "val_checkout_min": fold_info.get("val_checkout_min"),
+                "val_checkout_max": fold_info.get("val_checkout_max"),
+            }
+        )
+    pd.DataFrame(rows).to_csv(csv_path, index=False)
+    return json_path, csv_path
+
+
+def build_pre_cutoff_pms_ledger(
+    X_full: pd.DataFrame,
+    X_test: pd.DataFrame,
+) -> CausalBookingLedger | None:
+    """Build a non-target PMS booking ledger strictly before the holdout cutoff.
+
+    Includes all gross bookings (settled and in-flight) created strictly before
+    ``min(X_test.booking_date)`` using ONLY non-target booking attributes.
+    Holdout rows, ``ADR``, ``IsCanceled``, and post-booking fields are never
+    included.
+    """
+    if X_full is None or X_test is None or len(X_test) == 0:
+        return None
+    full_book = booking_dates_from_features(X_full)
+    test_book = booking_dates_from_features(X_test)
+    if full_book is None or test_book is None:
+        return None
+    cutoff = pd.Timestamp(test_book.min())
+    pre_mask = full_book < cutoff
+    if not pre_mask.any():
+        return None
+    allowed = [
+        c
+        for c in (
+            "ArrivalDateYear",
+            "ArrivalDateMonth",
+            "ArrivalDateDayOfMonth",
+            "LeadTime",
+            "ReservedRoomType",
+            "MarketSegment",
+        )
+        if c in X_full.columns
+    ]
+    return build_causal_booking_ledger(X_full.loc[pre_mask, allowed])
 
 
 # ---------------------------------------------------------------------------
@@ -201,9 +400,9 @@ def available_model_factories() -> dict[str, Callable[..., Any]]:
     """Return the ordered candidate-model registry for the regression task."""
     factories: dict[str, Callable[..., Any]] = {
         "Ridge": lambda **kw: Ridge(**{"alpha": 100.0, "random_state": SEED, **kw}),
-        "Lasso": lambda **kw: Lasso(random_state=SEED, max_iter=5000, **kw),
-        "ElasticNet": lambda **kw: ElasticNet(random_state=SEED, max_iter=5000, **kw),
-        "LinearSVR": lambda **kw: LinearSVR(random_state=SEED, max_iter=5000, **kw),
+        "Lasso": lambda **kw: Lasso(**{"random_state": SEED, "max_iter": 5000, **kw}),
+        "ElasticNet": lambda **kw: ElasticNet(**{"random_state": SEED, "max_iter": 5000, **kw}),
+        "LinearSVR": lambda **kw: LinearSVR(**{"random_state": SEED, "max_iter": 5000, **kw}),
         "HuberRegressor": lambda **kw: HuberRegressor(**{"alpha": 10.0, "max_iter": 1000, **kw}),
         "RandomForestRegressor": _factory(
             RandomForestRegressor,
@@ -255,6 +454,22 @@ def available_model_factories() -> dict[str, Callable[..., Any]]:
 
         return _build
 
+    def _log_trend_factory(
+        stage2_builder: Callable[..., Any], stage2_name: str
+    ) -> Callable[..., Any]:
+        def _build(**kw: Any) -> LogTrendDetrendedRegressor:
+            defaults: dict[str, Any] = {
+                "stage2_estimator": stage2_builder(),
+                "stage2_name": stage2_name,
+                "trend_alpha": 5.0,
+                "max_annual_log_slope": 0.25,
+                "y_clip_quantile": 0.995,
+            }
+            defaults.update(kw)
+            return LogTrendDetrendedRegressor(**defaults)
+
+        return _build
+
     if _import_optional("xgboost") is not None:
         import xgboost as xgb
 
@@ -291,9 +506,42 @@ def available_model_factories() -> dict[str, Callable[..., Any]]:
                 **defaults,
             )
 
+        def _log_xgb_l1_factory(**kw: Any) -> LogTargetRegressor:
+            defaults: dict[str, Any] = {"y_clip_quantile": 0.995, "calib_mode": "l1_calib"}
+            defaults.update(kw)
+            return LogTargetRegressor(
+                estimator=_xgb_model(
+                    n_estimators=600,
+                    learning_rate=0.04,
+                    max_depth=6,
+                    min_child_weight=20,
+                    colsample_bytree=0.75,
+                    subsample=0.85,
+                    reg_alpha=1.0,
+                    reg_lambda=5.0,
+                    objective="reg:absoluteerror",
+                ),
+                **defaults,
+            )
+
         factories["XGBRegressor"] = lambda **kw: _xgb_model(**kw)
         factories["LogXGBRegressor"] = _log_xgb_factory
+        factories["LogXGBL1Regressor"] = _log_xgb_l1_factory
         factories["LogXGBTE100Regressor"] = _log_xgb_factory
+        factories["LogTrendXGBRegressor"] = _log_trend_factory(
+            lambda: _xgb_model(
+                n_estimators=600,
+                learning_rate=0.04,
+                max_depth=6,
+                min_child_weight=20,
+                colsample_bytree=0.75,
+                subsample=0.85,
+                reg_alpha=1.0,
+                reg_lambda=5.0,
+                objective="reg:absoluteerror",
+            ),
+            "XGBRegressor",
+        )
         factories["DetrendedXGBRegressor"] = _detrended_factory(
             lambda: _xgb_model(
                 n_estimators=500,
@@ -318,8 +566,7 @@ def available_model_factories() -> dict[str, Callable[..., Any]]:
                 subsample=0.85,
                 reg_alpha=1.0,
                 reg_lambda=5.0,
-                objective="reg:pseudohubererror",
-                huber_slope=5.0,
+                objective="reg:squarederror",
             ),
             "XGBRegressor",
         )
@@ -358,6 +605,21 @@ def available_model_factories() -> dict[str, Callable[..., Any]]:
 
         factories["LGBMRegressor"] = lambda **kw: _lgbm_model(**kw)
         factories["LogLGBMRegressor"] = _log_lgbm_factory
+        factories["LogTrendLGBMRegressor"] = _log_trend_factory(
+            lambda: _lgbm_model(
+                objective="regression_l1",
+                n_estimators=600,
+                learning_rate=0.04,
+                num_leaves=45,
+                min_child_samples=40,
+                colsample_bytree=0.75,
+                subsample=0.85,
+                subsample_freq=1,
+                reg_alpha=1.0,
+                reg_lambda=5.0,
+            ),
+            "LGBMRegressor",
+        )
         factories["DetrendedLGBMRegressor"] = _detrended_factory(
             lambda: _lgbm_model(
                 objective="regression_l1",
@@ -378,7 +640,27 @@ def available_model_factories() -> dict[str, Callable[..., Any]]:
         from catboost import CatBoostRegressor
 
         factories["CatBoostRegressor"] = _factory(
-            CatBoostRegressor, random_seed=SEED, loss_function="MAE", verbose=0
+            CatBoostRegressor,
+            random_seed=SEED,
+            loss_function="MAE",
+            iterations=600,
+            depth=6,
+            learning_rate=0.05,
+            thread_count=-1,
+            verbose=0,
+        )
+        factories["LogTrendCatBoostRegressor"] = _log_trend_factory(
+            lambda: CatBoostRegressor(
+                random_seed=SEED,
+                loss_function="MAE",
+                iterations=600,
+                depth=6,
+                learning_rate=0.05,
+                bootstrap_type="Bernoulli",
+                thread_count=-1,
+                verbose=0,
+            ),
+            "CatBoostRegressor",
         )
     else:
         # Faithful to audit: cleanly omit the optional family instead of
@@ -451,6 +733,55 @@ class TrendResidualRegressor(RegressorMixin, BaseEstimator):
         return self.trend_.predict(self._design(values)) + self.residual_.predict(values)
 
 
+def _estimator_accepts_sample_weight(est: Any) -> bool:
+    """Return True if *est.fit* accepts a ``sample_weight`` keyword argument."""
+    try:
+        sig = inspect.signature(est.fit)
+    except (TypeError, ValueError):
+        return False
+    return "sample_weight" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _fit_with_optional_sample_weight(
+    est: Any,
+    X: Any,
+    y: Any,
+    sample_weight: np.ndarray | None,
+) -> Any:
+    """Call ``est.fit(X, y, sample_weight=...)`` only when supported and provided."""
+    if sample_weight is not None and _estimator_accepts_sample_weight(est):
+        return est.fit(X, y, sample_weight=sample_weight)
+    return est.fit(X, y)
+
+
+class RecencyWeightedPipeline(Pipeline):
+    """Pipeline applying fold-local exponential recency weights strictly during ``fit``."""
+
+    def __init__(
+        self,
+        steps: list[tuple[str, Any]],
+        *,
+        memory: Any = None,
+        verbose: bool = False,
+        recency_half_life_days: float | None = None,
+    ) -> None:
+        super().__init__(steps=steps, memory=memory, verbose=verbose)
+        self.recency_half_life_days = recency_half_life_days
+
+    def fit(self, X: Any, y: Any = None, **params: Any) -> RecencyWeightedPipeline:
+        fit_params = dict(params)
+        if self.recency_half_life_days is not None and isinstance(X, pd.DataFrame) and self.steps:
+            last_name, last_est = self.steps[-1]
+            sw_key = f"{last_name}__sample_weight"
+            if sw_key not in fit_params and _estimator_accepts_sample_weight(last_est):
+                w = compute_recency_weights(X, self.recency_half_life_days)
+                if w is not None:
+                    fit_params[sw_key] = w
+        return super().fit(X, y, **fit_params)
+
+
 class WinsorizedTargetRegressor(RegressorMixin, BaseEstimator):
     """Clip extreme training-fold target values inside ``fit`` before fitting.
 
@@ -468,7 +799,12 @@ class WinsorizedTargetRegressor(RegressorMixin, BaseEstimator):
         self.lower_quantile = lower_quantile
         self.upper_quantile = upper_quantile
 
-    def fit(self, X: Any, y: Any) -> "WinsorizedTargetRegressor":
+    def fit(
+        self,
+        X: Any,
+        y: Any,
+        sample_weight: np.ndarray | None = None,
+    ) -> WinsorizedTargetRegressor:
         if self.estimator is None:
             raise ValueError("WinsorizedTargetRegressor requires an estimator instance.")
         yt = np.asarray(y, dtype="float64")
@@ -484,7 +820,9 @@ class WinsorizedTargetRegressor(RegressorMixin, BaseEstimator):
             else np.inf
         )
         y_clipped = np.clip(yt, self.lower_bound_, self.upper_bound_)
-        self.estimator_ = clone(self.estimator).fit(X, y_clipped)
+        self.estimator_ = _fit_with_optional_sample_weight(
+            clone(self.estimator), X, y_clipped, sample_weight
+        )
         if hasattr(X, "shape") and len(X.shape) > 1:
             self.n_features_in_ = X.shape[1]
         return self
@@ -510,6 +848,9 @@ class ChronologicalEarlyStoppingXGB(RegressorMixin, BaseEstimator):
         val_fraction: float = 0.15,
         early_stopping_rounds: int = 50,
         include_interactions: bool = True,
+        use_otb: bool = True,
+        use_season_priors: bool = True,
+        booking_ledger: Any = None,
         use_target_encoding: bool = False,
         te_smoothing: float = 50.0,
         log_target: bool = False,
@@ -523,6 +864,9 @@ class ChronologicalEarlyStoppingXGB(RegressorMixin, BaseEstimator):
         self.val_fraction = val_fraction
         self.early_stopping_rounds = early_stopping_rounds
         self.include_interactions = include_interactions
+        self.use_otb = use_otb
+        self.use_season_priors = use_season_priors
+        self.booking_ledger = booking_ledger
         self.use_target_encoding = use_target_encoding
         self.te_smoothing = te_smoothing
         self.log_target = log_target
@@ -560,6 +904,9 @@ class ChronologicalEarlyStoppingXGB(RegressorMixin, BaseEstimator):
             cat_cols,
             native_cat=True,
             include_interactions=self.include_interactions,
+            use_otb=self.use_otb,
+            use_season_priors=self.use_season_priors,
+            booking_ledger=self.booking_ledger,
             use_target_encoding=self.use_target_encoding,
             te_smoothing=self.te_smoothing,
         )
@@ -577,17 +924,21 @@ class ChronologicalEarlyStoppingXGB(RegressorMixin, BaseEstimator):
         n_rows = len(frame)
         if n_rows < 20:
             return np.arange(n_rows), np.empty(0, dtype=int)
-        dates = arrival_dates_from_features(frame)
-        if dates is not None and dates.notna().any():
+        dates = booking_dates_from_features(frame)
+        chk_dates = checkout_dates_from_features(frame)
+        if dates is not None and dates.notna().all():
             order = np.argsort(dates.to_numpy(dtype="datetime64[ns]"), kind="mergesort")
         else:
             order = np.arange(n_rows)
         split_at = max(1, min(n_rows - 1, int(round(n_rows * (1.0 - self.val_fraction)))))
         tr_pos = order[:split_at]
         va_pos = order[split_at:]
-        if dates is not None and dates.notna().any():
+        if dates is not None and dates.notna().all():
             cut_date = dates.iloc[order[split_at]]
-            prefix = np.where((dates < cut_date).to_numpy())[0]
+            prefix_mask = np.array((dates < cut_date).to_numpy(), dtype=bool, copy=True)
+            if chk_dates is not None and chk_dates.notna().all():
+                prefix_mask &= (chk_dates < cut_date).to_numpy()
+            prefix = np.where(prefix_mask)[0]
             tail = np.where((dates >= cut_date).to_numpy())[0]
             if len(prefix) >= 20 and len(tail) >= 10:
                 tr_pos, va_pos = prefix, tail
@@ -706,6 +1057,10 @@ class DetrendedGBDTRegressor(RegressorMixin, BaseEstimator):
         stage2_estimator: Any = None,
         stage2_name: str = "XGBRegressor",
         include_interactions: bool = True,
+        use_otb: bool = True,
+        use_season_priors: bool = True,
+        booking_ledger: Any = None,
+        recency_half_life_days: float | None = None,
         use_target_encoding_stage1: bool = False,
         use_target_encoding_stage2: bool = False,
         te_smoothing: float = 50.0,
@@ -717,12 +1072,16 @@ class DetrendedGBDTRegressor(RegressorMixin, BaseEstimator):
         self.stage2_estimator = stage2_estimator
         self.stage2_name = stage2_name
         self.include_interactions = include_interactions
+        self.use_otb = use_otb
+        self.use_season_priors = use_season_priors
+        self.booking_ledger = booking_ledger
+        self.recency_half_life_days = recency_half_life_days
         self.use_target_encoding_stage1 = use_target_encoding_stage1
         self.use_target_encoding_stage2 = use_target_encoding_stage2
         self.te_smoothing = te_smoothing
         self.y_clip_quantile = y_clip_quantile
 
-    def fit(self, X: Any, y: Any) -> "DetrendedGBDTRegressor":
+    def fit(self, X: Any, y: Any) -> DetrendedGBDTRegressor:
         frame = X.copy() if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
         yt = np.asarray(y, dtype="float64")
         if self.numeric_cols is None or self.categorical_cols is None:
@@ -753,6 +1112,10 @@ class DetrendedGBDTRegressor(RegressorMixin, BaseEstimator):
             cat_cols,
             model_name=s1_name,
             include_interactions=self.include_interactions,
+            use_otb=self.use_otb,
+            use_season_priors=self.use_season_priors,
+            booking_ledger=self.booking_ledger,
+            recency_half_life_days=self.recency_half_life_days,
             use_target_encoding=self.use_target_encoding_stage1,
             te_smoothing=self.te_smoothing,
         )
@@ -777,6 +1140,10 @@ class DetrendedGBDTRegressor(RegressorMixin, BaseEstimator):
             cat_cols,
             model_name=self.stage2_name,
             include_interactions=self.include_interactions,
+            use_otb=self.use_otb,
+            use_season_priors=self.use_season_priors,
+            booking_ledger=self.booking_ledger,
+            recency_half_life_days=self.recency_half_life_days,
             use_target_encoding=self.use_target_encoding_stage2,
             te_smoothing=self.te_smoothing,
         )
@@ -789,6 +1156,283 @@ class DetrendedGBDTRegressor(RegressorMixin, BaseEstimator):
         p1 = np.asarray(self.stage1_.predict(frame), dtype="float64")
         p2 = np.asarray(self.stage2_.predict(frame), dtype="float64")
         return p1 + p2
+
+
+def _stage1_cat_matrix(
+    frame: pd.DataFrame,
+    cols: list[str],
+    ohe: Any | None = None,
+) -> tuple[np.ndarray, Any]:
+    """Encode Stage-1 main-effect categoricals cleanly."""
+    from sklearn.preprocessing import OneHotEncoder
+
+    if not cols:
+        return np.empty((len(frame), 0), dtype="float64"), None
+    norm = pd.DataFrame(index=frame.index)
+    for col in cols:
+        s = frame[col].astype("string").str.strip().fillna("__MISSING__")
+        norm[col] = s.replace({"": "__MISSING__", "NULL": "__MISSING__"}).astype("object")
+    if ohe is None:
+        ohe = OneHotEncoder(handle_unknown="ignore", min_frequency=20, sparse_output=False)
+        return ohe.fit_transform(norm), ohe
+    return ohe.transform(norm), ohe
+
+
+def _fit_mae_multiplicative_scale(y_true: np.ndarray, raw_pred: np.ndarray) -> float:
+    """Tune scalar ``c in [0.85, 1.15]`` minimizing training-fold unweighted MAE."""
+    from scipy.optimize import minimize_scalar
+
+    valid = np.isfinite(y_true) & np.isfinite(raw_pred) & (raw_pred > 0.0)
+    if not valid.any():
+        return 1.0
+    yt = y_true[valid]
+    rp = raw_pred[valid]
+    res = minimize_scalar(
+        lambda c: float(np.mean(np.abs(yt - c * rp))),
+        bounds=(0.85, 1.15),
+        method="bounded",
+    )
+    if res.success and np.isfinite(res.x):
+        return float(np.clip(res.x, 0.85, 1.15))
+    return 1.0
+
+
+class LogTrendDetrendedRegressor(RegressorMixin, BaseEstimator):
+    """Multiplicative YoY inflation detrending + Stage-2 L1 GBDT on log residuals.
+
+    Stage 1 fits a regularized ``HuberRegressor`` on ``log1p(ADR)`` using
+    ``years_since_start`` (slope clamped to ``[-max_annual_log_slope, +max_annual_log_slope]``),
+    Fourier seasonal harmonics (orders 1-3), and main-effect room/segment/meal
+    indicators strictly inside the post-embargo training fold. Stage 2 trains a
+    GBDT to predict ``log1p(ADR) - log_trend_pred``, and predictions invert via
+    ``calib_scale_ * expm1(log_trend_pred + residual_pred)`` with ``calib_scale_``
+    calibrated on training-fold MAE.
+    """
+
+    def __init__(
+        self,
+        numeric_cols: list[str] | tuple[str, ...] | None = None,
+        categorical_cols: list[str] | tuple[str, ...] | None = None,
+        stage2_estimator: Any = None,
+        stage2_name: str = "XGBRegressor",
+        trend_alpha: float = 5.0,
+        max_annual_log_slope: float = 0.25,
+        y_clip_quantile: float | None = 0.995,
+        recency_half_life_days: float | None = None,
+        include_interactions: bool = True,
+        use_otb: bool = True,
+        use_season_priors: bool = True,
+        booking_ledger: Any = None,
+        use_target_encoding: bool = False,
+        te_smoothing: float = 50.0,
+        s2_n_estimators: int | None = None,
+        s2_learning_rate: float | None = None,
+        s2_max_depth: int | None = None,
+        s2_num_leaves: int | None = None,
+        s2_min_child_weight: int | None = None,
+        s2_min_child_samples: int | None = None,
+        s2_subsample: float | None = None,
+        s2_colsample_bytree: float | None = None,
+        s2_reg_alpha: float | None = None,
+        s2_reg_lambda: float | None = None,
+        s2_l2_leaf_reg: float | None = None,
+        s2_objective: str | None = None,
+        s2_iterations: int | None = None,
+        s2_depth: int | None = None,
+        s2_random_strength: float | None = None,
+        s2_bootstrap_type: str | None = None,
+        s2_loss_function: str | None = None,
+    ) -> None:
+        self.numeric_cols = numeric_cols
+        self.categorical_cols = categorical_cols
+        self.stage2_estimator = stage2_estimator
+        self.stage2_name = stage2_name
+        self.trend_alpha = trend_alpha
+        self.max_annual_log_slope = max_annual_log_slope
+        self.y_clip_quantile = y_clip_quantile
+        self.recency_half_life_days = recency_half_life_days
+        self.include_interactions = include_interactions
+        self.use_otb = use_otb
+        self.use_season_priors = use_season_priors
+        self.booking_ledger = booking_ledger
+        self.use_target_encoding = use_target_encoding
+        self.te_smoothing = te_smoothing
+        self.s2_n_estimators = s2_n_estimators
+        self.s2_learning_rate = s2_learning_rate
+        self.s2_max_depth = s2_max_depth
+        self.s2_num_leaves = s2_num_leaves
+        self.s2_min_child_weight = s2_min_child_weight
+        self.s2_min_child_samples = s2_min_child_samples
+        self.s2_subsample = s2_subsample
+        self.s2_colsample_bytree = s2_colsample_bytree
+        self.s2_reg_alpha = s2_reg_alpha
+        self.s2_reg_lambda = s2_reg_lambda
+        self.s2_l2_leaf_reg = s2_l2_leaf_reg
+        self.s2_objective = s2_objective
+        self.s2_iterations = s2_iterations
+        self.s2_depth = s2_depth
+        self.s2_random_strength = s2_random_strength
+        self.s2_bootstrap_type = s2_bootstrap_type
+        self.s2_loss_function = s2_loss_function
+
+    def _build_stage1_design(self, frame: pd.DataFrame, *, fit: bool) -> np.ndarray:
+        arrival = arrival_dates_from_features(frame)
+        if fit:
+            self.trend_origin_ = (
+                pd.Timestamp(arrival.min())
+                if arrival is not None and arrival.notna().any()
+                else None
+            )
+            self.stage1_cat_cols_ = [
+                c
+                for c in ("ReservedRoomType", "MarketSegment", "Meal")
+                if c in frame.columns
+            ]
+        if arrival is not None and self.trend_origin_ is not None:
+            years = (arrival - self.trend_origin_).dt.days.to_numpy(dtype="float64") / 365.25
+            doy = arrival.dt.day_of_year.to_numpy(dtype="float64")
+        else:
+            years = np.zeros(len(frame), dtype="float64")
+            doy = np.ones(len(frame), dtype="float64")
+
+        cols = [years]
+        for k in (1, 2, 3):
+            cols.append(np.sin(2.0 * np.pi * k * doy / 366.0))
+            cols.append(np.cos(2.0 * np.pi * k * doy / 366.0))
+        num_design = np.column_stack(cols)
+        if fit:
+            cat_mat, ohe = _stage1_cat_matrix(frame, self.stage1_cat_cols_, ohe=None)
+            self.stage1_ohe_ = ohe
+        else:
+            cat_mat, _ = _stage1_cat_matrix(
+                frame, self.stage1_cat_cols_, ohe=self.stage1_ohe_
+            )
+        if cat_mat.shape[1]:
+            return np.hstack([num_design, cat_mat])
+        return num_design
+
+    def _configure_stage2_estimator(self) -> Any:
+        if self.stage2_estimator is not None:
+            est = clone(self.stage2_estimator)
+        else:
+            factories = available_model_factories()
+            if self.stage2_name in factories:
+                est = factories[self.stage2_name]()
+            else:
+                est = HistGradientBoostingRegressor(
+                    loss="absolute_error",
+                    random_state=SEED,
+                    categorical_features="from_dtype",
+                )
+        accepted = set(est.get_params(deep=False))
+        overrides: dict[str, Any] = {}
+        is_cat = "catboost" in type(est).__name__.lower() or "catboost" in self.stage2_name.lower()
+        bootstrap_val = self.s2_bootstrap_type
+        if is_cat and bootstrap_val is None and self.s2_subsample is not None:
+            bootstrap_val = "Bernoulli"
+        mapping = {
+            ("iterations" if is_cat else "n_estimators"): (
+                self.s2_iterations
+                if (is_cat and self.s2_iterations is not None)
+                else self.s2_n_estimators
+            ),
+            "learning_rate": self.s2_learning_rate,
+            ("depth" if is_cat else "max_depth"): (
+                self.s2_depth if (is_cat and self.s2_depth is not None) else self.s2_max_depth
+            ),
+            "num_leaves": self.s2_num_leaves,
+            "min_child_weight": self.s2_min_child_weight,
+            "min_child_samples": self.s2_min_child_samples,
+            "subsample": self.s2_subsample,
+            "colsample_bytree": self.s2_colsample_bytree,
+            "reg_alpha": self.s2_reg_alpha,
+            "reg_lambda": self.s2_reg_lambda,
+            "l2_leaf_reg": self.s2_l2_leaf_reg,
+            "random_strength": self.s2_random_strength,
+            "bootstrap_type": bootstrap_val,
+            ("loss_function" if is_cat else "objective"): (
+                self.s2_loss_function
+                if (is_cat and self.s2_loss_function is not None)
+                else self.s2_objective
+            ),
+        }
+        for key, val in mapping.items():
+            if val is not None and key in accepted:
+                overrides[key] = val
+        if overrides:
+            est.set_params(**overrides)
+        return est
+
+    def fit(self, X: Any, y: Any) -> LogTrendDetrendedRegressor:
+        frame = X.copy() if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        yt = np.asarray(y, dtype="float64")
+        if self.numeric_cols is None or self.categorical_cols is None:
+            num_cols, cat_cols = split_feature_types(frame, list(frame.columns))
+        else:
+            num_cols = list(self.numeric_cols)
+            cat_cols = list(self.categorical_cols)
+        self.numeric_cols_ = num_cols
+        self.categorical_cols_ = cat_cols
+        self.feature_names_in_ = np.asarray(frame.columns, dtype=object)
+        self.n_features_in_ = frame.shape[1]
+
+        finite = np.isfinite(yt)
+        q = self.y_clip_quantile
+        self.upper_bound_ = (
+            float(np.quantile(yt[finite], float(q)))
+            if (q is not None and 0.0 < float(q) < 1.0 and finite.any())
+            else np.inf
+        )
+        y_clip = np.clip(yt, None, self.upper_bound_) if np.isfinite(self.upper_bound_) else yt
+        y_log = np.log1p(np.clip(y_clip, 0.0, None))
+
+        Z_tr = self._build_stage1_design(frame, fit=True)
+        weights = compute_recency_weights(frame, self.recency_half_life_days)
+        s1 = HuberRegressor(alpha=float(self.trend_alpha), max_iter=1000)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            try:
+                _fit_with_optional_sample_weight(s1, Z_tr, y_log, weights)
+            except ValueError:
+                s1 = Ridge(alpha=max(float(self.trend_alpha), 1.0))
+                _fit_with_optional_sample_weight(s1, Z_tr, y_log, weights)
+        slope_cap = max(float(self.max_annual_log_slope), 0.0)
+        if hasattr(s1, "coef_") and len(s1.coef_) > 0:
+            s1.coef_[0] = float(np.clip(s1.coef_[0], -slope_cap, slope_cap))
+        self.stage1_ = s1
+
+        log_trend_tr = np.asarray(self.stage1_.predict(Z_tr), dtype="float64")
+        log_resid_tr = y_log - log_trend_tr
+
+        s2_est = self._configure_stage2_estimator()
+        self.stage2_ = make_pipeline(
+            s2_est,
+            num_cols,
+            cat_cols,
+            model_name=self.stage2_name,
+            include_interactions=self.include_interactions,
+            use_otb=self.use_otb,
+            use_season_priors=self.use_season_priors,
+            booking_ledger=self.booking_ledger,
+            recency_half_life_days=self.recency_half_life_days,
+            use_target_encoding=self.use_target_encoding,
+            te_smoothing=self.te_smoothing,
+        )
+        self.stage2_.fit(frame, log_resid_tr)
+
+        resid_pred_tr = np.asarray(self.stage2_.predict(frame), dtype="float64")
+        raw_pred_tr = np.expm1(np.clip(log_trend_tr + resid_pred_tr, -20.0, 20.0))
+        self.calib_scale_ = _fit_mae_multiplicative_scale(yt, raw_pred_tr)
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        check_is_fitted(self, ["stage1_", "stage2_", "calib_scale_"])
+        frame = X.copy() if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        Z = self._build_stage1_design(frame, fit=False)
+        log_trend = np.asarray(self.stage1_.predict(Z), dtype="float64")
+        resid_pred = np.asarray(self.stage2_.predict(frame), dtype="float64")
+        raw = np.expm1(np.clip(log_trend + resid_pred, -20.0, 20.0))
+        return np.clip(float(self.calib_scale_) * raw, 0.0, None)
 
 
 def _fit_log_calibration(
@@ -845,7 +1489,12 @@ class LogTargetRegressor(RegressorMixin, BaseEstimator):
         self.y_clip_quantile = y_clip_quantile
         self.calib_mode = calib_mode
 
-    def fit(self, X: Any, y: Any) -> "LogTargetRegressor":
+    def fit(
+        self,
+        X: Any,
+        y: Any,
+        sample_weight: np.ndarray | None = None,
+    ) -> LogTargetRegressor:
         if self.estimator is None:
             raise ValueError("LogTargetRegressor requires an estimator instance.")
         yt = np.asarray(y, dtype="float64")
@@ -858,7 +1507,9 @@ class LogTargetRegressor(RegressorMixin, BaseEstimator):
         )
         y_clip = np.clip(yt, None, self.upper_bound_) if np.isfinite(self.upper_bound_) else yt
         y_log = np.log1p(np.clip(y_clip, 0.0, None))
-        self.estimator_ = clone(self.estimator).fit(X, y_log)
+        self.estimator_ = _fit_with_optional_sample_weight(
+            clone(self.estimator), X, y_log, sample_weight
+        )
         pred_log = np.asarray(self.estimator_.predict(X), dtype="float64")
         self.scale_ = _fit_log_calibration(y_clip, y_log, pred_log, self.calib_mode)
         if hasattr(X, "shape") and len(X.shape) > 1:
@@ -869,6 +1520,166 @@ class LogTargetRegressor(RegressorMixin, BaseEstimator):
         check_is_fitted(self, ["estimator_", "scale_"])
         pred_log = np.asarray(self.estimator_.predict(X), dtype="float64")
         return _invert_log_prediction(pred_log, self.calib_mode, self.scale_)
+
+
+def _xgb_search_space(t: Any) -> dict[str, Any]:
+    obj = t.suggest_categorical("objective", ["reg:absoluteerror", "reg:squarederror"])
+    return {
+        "n_estimators": t.suggest_int("n_estimators", 200, 900, step=100),
+        "max_depth": t.suggest_int("max_depth", 4, 9),
+        "learning_rate": t.suggest_float("learning_rate", 0.015, 0.15, log=True),
+        "subsample": t.suggest_float("subsample", 0.65, 1.0),
+        "colsample_bytree": t.suggest_float("colsample_bytree", 0.50, 1.0),
+        "min_child_weight": t.suggest_int("min_child_weight", 5, 60),
+        "reg_alpha": t.suggest_float("reg_alpha", 1e-3, 20.0, log=True),
+        "reg_lambda": t.suggest_float("reg_lambda", 1e-2, 50.0, log=True),
+        "objective": obj,
+        "recency_half_life_days": t.suggest_categorical(
+            "recency_half_life_days", [None, 180, 270, 365, 540]
+        ),
+    }
+
+
+def _lgbm_search_space(t: Any) -> dict[str, Any]:
+    obj = t.suggest_categorical("objective", ["regression_l1", "huber"])
+    params: dict[str, Any] = {
+        "n_estimators": t.suggest_int("n_estimators", 200, 900, step=100),
+        "num_leaves": t.suggest_int("num_leaves", 20, 127),
+        "learning_rate": t.suggest_float("learning_rate", 0.015, 0.15, log=True),
+        "min_child_samples": t.suggest_int("min_child_samples", 15, 100),
+        "subsample": t.suggest_float("subsample", 0.65, 1.0),
+        "subsample_freq": 1,
+        "colsample_bytree": t.suggest_float("colsample_bytree", 0.50, 1.0),
+        "reg_alpha": t.suggest_float("reg_alpha", 1e-3, 20.0, log=True),
+        "reg_lambda": t.suggest_float("reg_lambda", 1e-2, 50.0, log=True),
+        "objective": obj,
+        "recency_half_life_days": t.suggest_categorical(
+            "recency_half_life_days", [None, 180, 270, 365, 540]
+        ),
+    }
+    if obj == "huber":
+        params["alpha"] = t.suggest_float("alpha", 5.0, 30.0)
+    return params
+
+
+def _catboost_search_space(t: Any) -> dict[str, Any]:
+    return {
+        "iterations": t.suggest_int("iterations", 300, 900, step=100),
+        "depth": t.suggest_int("depth", 5, 8),
+        "learning_rate": t.suggest_float("learning_rate", 0.02, 0.15, log=True),
+        "l2_leaf_reg": t.suggest_float("l2_leaf_reg", 1.0, 30.0, log=True),
+        "random_strength": t.suggest_float("random_strength", 0.5, 5.0),
+        "subsample": t.suggest_float("subsample", 0.65, 1.0),
+        "bootstrap_type": "Bernoulli",
+        "loss_function": "MAE",
+        "recency_half_life_days": t.suggest_categorical(
+            "recency_half_life_days", [None, 180, 270, 365, 540]
+        ),
+    }
+
+
+def _log_trend_xgb_search_space(t: Any) -> dict[str, Any]:
+    return {
+        "trend_alpha": t.suggest_float("trend_alpha", 0.5, 50.0, log=True),
+        "recency_half_life_days": t.suggest_categorical(
+            "recency_half_life_days", [None, 180, 270, 365, 540]
+        ),
+        "s2_n_estimators": t.suggest_int("s2_n_estimators", 200, 800, step=100),
+        "s2_learning_rate": t.suggest_float("s2_learning_rate", 0.015, 0.12, log=True),
+        "s2_max_depth": t.suggest_int("s2_max_depth", 4, 8),
+        "s2_min_child_weight": t.suggest_int("s2_min_child_weight", 5, 50),
+        "s2_subsample": t.suggest_float("s2_subsample", 0.65, 1.0),
+        "s2_colsample_bytree": t.suggest_float("s2_colsample_bytree", 0.50, 1.0),
+        "s2_reg_alpha": t.suggest_float("s2_reg_alpha", 1e-2, 10.0, log=True),
+        "s2_reg_lambda": t.suggest_float("s2_reg_lambda", 0.1, 20.0, log=True),
+        "s2_objective": t.suggest_categorical(
+            "s2_objective", ["reg:absoluteerror", "reg:squarederror"]
+        ),
+    }
+
+
+def _log_trend_lgbm_search_space(t: Any) -> dict[str, Any]:
+    return {
+        "trend_alpha": t.suggest_float("trend_alpha", 0.5, 50.0, log=True),
+        "recency_half_life_days": t.suggest_categorical(
+            "recency_half_life_days", [None, 180, 270, 365, 540]
+        ),
+        "s2_n_estimators": t.suggest_int("s2_n_estimators", 200, 800, step=100),
+        "s2_learning_rate": t.suggest_float("s2_learning_rate", 0.015, 0.12, log=True),
+        "s2_num_leaves": t.suggest_int("s2_num_leaves", 20, 95),
+        "s2_min_child_samples": t.suggest_int("s2_min_child_samples", 15, 80),
+        "s2_subsample": t.suggest_float("s2_subsample", 0.65, 1.0),
+        "s2_colsample_bytree": t.suggest_float("s2_colsample_bytree", 0.50, 1.0),
+        "s2_reg_alpha": t.suggest_float("s2_reg_alpha", 1e-2, 10.0, log=True),
+        "s2_reg_lambda": t.suggest_float("s2_reg_lambda", 0.1, 20.0, log=True),
+        "s2_objective": t.suggest_categorical("s2_objective", ["regression_l1", "huber"]),
+    }
+
+
+def _log_trend_catboost_search_space(t: Any) -> dict[str, Any]:
+    return {
+        "trend_alpha": t.suggest_float("trend_alpha", 0.5, 50.0, log=True),
+        "recency_half_life_days": t.suggest_categorical(
+            "recency_half_life_days", [None, 180, 270, 365, 540]
+        ),
+        "s2_iterations": t.suggest_int("s2_iterations", 300, 800, step=100),
+        "s2_depth": t.suggest_int("s2_depth", 5, 8),
+        "s2_learning_rate": t.suggest_float("s2_learning_rate", 0.02, 0.12, log=True),
+        "s2_l2_leaf_reg": t.suggest_float("s2_l2_leaf_reg", 1.0, 30.0, log=True),
+        "s2_random_strength": t.suggest_float("s2_random_strength", 0.5, 5.0),
+        "s2_subsample": t.suggest_float("s2_subsample", 0.65, 1.0),
+        "s2_bootstrap_type": "Bernoulli",
+        "s2_loss_function": "MAE",
+    }
+
+
+def _log_xgb_search_space(t: Any) -> dict[str, Any]:
+    return {
+        "calib_mode": t.suggest_categorical("calib_mode", ["duan", "l1_calib", "median"]),
+        "y_clip_quantile": t.suggest_categorical("y_clip_quantile", [0.99, 0.995, 0.999, None]),
+        "recency_half_life_days": t.suggest_categorical(
+            "recency_half_life_days", [None, 180, 270, 365, 540]
+        ),
+        "estimator__objective": t.suggest_categorical(
+            "estimator__objective", ["reg:squarederror", "reg:absoluteerror"]
+        ),
+        "estimator__n_estimators": t.suggest_int("estimator__n_estimators", 300, 1000, step=100),
+        "estimator__max_depth": t.suggest_int("estimator__max_depth", 4, 9),
+        "estimator__learning_rate": t.suggest_float(
+            "estimator__learning_rate", 0.015, 0.12, log=True
+        ),
+        "estimator__min_child_weight": t.suggest_int("estimator__min_child_weight", 5, 60),
+        "estimator__subsample": t.suggest_float("estimator__subsample", 0.65, 1.0),
+        "estimator__colsample_bytree": t.suggest_float("estimator__colsample_bytree", 0.50, 1.0),
+        "estimator__reg_alpha": t.suggest_float("estimator__reg_alpha", 1e-3, 20.0, log=True),
+        "estimator__reg_lambda": t.suggest_float("estimator__reg_lambda", 1e-2, 50.0, log=True),
+    }
+
+
+def _log_lgbm_search_space(t: Any) -> dict[str, Any]:
+    obj = t.suggest_categorical("estimator__objective", ["regression", "regression_l1", "huber"])
+    params: dict[str, Any] = {
+        "calib_mode": t.suggest_categorical("calib_mode", ["duan", "l1_calib", "median"]),
+        "y_clip_quantile": t.suggest_categorical("y_clip_quantile", [0.99, 0.995, 0.999, None]),
+        "recency_half_life_days": t.suggest_categorical(
+            "recency_half_life_days", [None, 180, 270, 365, 540]
+        ),
+        "estimator__objective": obj,
+        "estimator__n_estimators": t.suggest_int("estimator__n_estimators", 300, 1000, step=100),
+        "estimator__num_leaves": t.suggest_int("estimator__num_leaves", 20, 127),
+        "estimator__learning_rate": t.suggest_float(
+            "estimator__learning_rate", 0.015, 0.12, log=True
+        ),
+        "estimator__min_child_samples": t.suggest_int("estimator__min_child_samples", 15, 100),
+        "estimator__subsample": t.suggest_float("estimator__subsample", 0.65, 1.0),
+        "estimator__subsample_freq": 1,
+        "estimator__colsample_bytree": t.suggest_float("estimator__colsample_bytree", 0.50, 1.0),
+        "estimator__reg_alpha": t.suggest_float("estimator__reg_alpha", 1e-3, 20.0, log=True),
+        "estimator__reg_lambda": t.suggest_float("estimator__reg_lambda", 1e-2, 50.0, log=True),
+    }
+    if obj == "huber":
+        params["estimator__alpha"] = t.suggest_float("estimator__alpha", 0.15, 1.0)
+    return params
 
 
 # Hyperparameter search spaces for the diverse top families.
@@ -892,36 +1703,31 @@ TUNING_SPACES: dict[str, Callable[[Any], dict[str, Any]]] = {
         "epsilon": t.suggest_float("epsilon", 0.0, 0.5),
     },
     "HuberRegressor": lambda t: {
-        "alpha": t.suggest_float("alpha", 0.1, 30.0, log=True),
+        "alpha": t.suggest_float("alpha", 0.1, 50.0, log=True),
         "epsilon": t.suggest_float("epsilon", 1.05, 2.0),
+        "recency_half_life_days": t.suggest_categorical(
+            "recency_half_life_days", [None, 180, 270, 365, 540]
+        ),
     },
     "HistGradientBoostingRegressor": lambda t: {
-        "max_iter": t.suggest_int("max_iter", 100, 400, step=50),
-        "learning_rate": t.suggest_float("learning_rate", 0.02, 0.3, log=True),
-        "max_leaf_nodes": t.suggest_int("max_leaf_nodes", 15, 63),
-        "min_samples_leaf": t.suggest_int("min_samples_leaf", 10, 50),
-        "l2_regularization": t.suggest_float("l2_regularization", 1e-8, 1.0, log=True),
+        "max_iter": t.suggest_int("max_iter", 150, 600, step=50),
+        "learning_rate": t.suggest_float("learning_rate", 0.02, 0.15, log=True),
+        "max_leaf_nodes": t.suggest_int("max_leaf_nodes", 15, 95),
+        "min_samples_leaf": t.suggest_int("min_samples_leaf", 15, 80),
+        "l2_regularization": t.suggest_float("l2_regularization", 1e-6, 10.0, log=True),
+        "recency_half_life_days": t.suggest_categorical(
+            "recency_half_life_days", [None, 180, 270, 365, 540]
+        ),
     },
-    "XGBRegressor": lambda t: {
-        "n_estimators": t.suggest_int("n_estimators", 100, 400, step=50),
-        "max_depth": t.suggest_int("max_depth", 3, 10),
-        "learning_rate": t.suggest_float("learning_rate", 0.02, 0.3, log=True),
-        "subsample": t.suggest_float("subsample", 0.6, 1.0),
-        "colsample_bytree": t.suggest_float("colsample_bytree", 0.6, 1.0),
-        "min_child_weight": t.suggest_int("min_child_weight", 1, 20),
-        # L1 loss matches the MAE selection metric.
-        "objective": "reg:absoluteerror",
-    },
-    "LGBMRegressor": lambda t: {
-        "n_estimators": t.suggest_int("n_estimators", 100, 400, step=50),
-        "num_leaves": t.suggest_int("num_leaves", 15, 127),
-        "learning_rate": t.suggest_float("learning_rate", 0.02, 0.3, log=True),
-        "subsample": t.suggest_float("subsample", 0.6, 1.0),
-        "colsample_bytree": t.suggest_float("colsample_bytree", 0.6, 1.0),
-        "reg_lambda": t.suggest_float("reg_lambda", 1e-8, 10.0, log=True),
-        # L1 loss matches the MAE selection metric.
-        "objective": "regression_l1",
-    },
+    "XGBRegressor": _xgb_search_space,
+    "LogXGBRegressor": _log_xgb_search_space,
+    "LogXGBTE100Regressor": _log_xgb_search_space,
+    "LGBMRegressor": _lgbm_search_space,
+    "LogLGBMRegressor": _log_lgbm_search_space,
+    "CatBoostRegressor": _catboost_search_space,
+    "LogTrendXGBRegressor": _log_trend_xgb_search_space,
+    "LogTrendLGBMRegressor": _log_trend_lgbm_search_space,
+    "LogTrendCatBoostRegressor": _log_trend_catboost_search_space,
     "TrendResidualRegressor": lambda t: {
         "alpha": t.suggest_float("alpha", 1e-2, 100.0, log=True),
         "n_estimators": t.suggest_int("n_estimators", 100, 400, step=50),
@@ -929,28 +1735,26 @@ TUNING_SPACES: dict[str, Callable[[Any], dict[str, Any]]] = {
         "max_leaf_nodes": t.suggest_int("max_leaf_nodes", 15, 63),
     },
     # PCA component search (float = fraction of variance)
-    "CatBoostRegressor": lambda t: {
-        "depth": t.suggest_int("depth", 4, 10),
-        "learning_rate": t.suggest_float("learning_rate", 0.02, 0.3, log=True),
-        "iterations": t.suggest_int("iterations", 100, 500, step=50),
-    },
     "PCA": lambda t: {"n_components": t.suggest_float("n_components", 0.50, 0.99, step=0.05)},
     # SelectKBest k selection
     "SelectKBest": lambda t: {"k": t.suggest_int("k", 5, min(50, 200))},  # capped at reasonable max
 }
 
-# Families selected for Optuna tuning by default. TrendResidualRegressor
-# (slowest tuner, 18.895 CV), slow CPU CatBoostRegressor, and slow forests are
-# excluded by default: they keep their baseline scores, while Optuna time goes
-# to the fast diverse families. ``tune_top_k`` selection below can re-include a
-# forest only when its baseline CV MAE is within 1.5 of the best baseline.
+# Families selected for Optuna tuning by default.
 TUNING_ORDER = (
-    "Ridge",
-    "LinearSVR",
-    "HuberRegressor",
-    "HistGradientBoostingRegressor",
+    "LogLGBMRegressor",
+    "LogXGBTE100Regressor",
+    "LogXGBRegressor",
+    "LogTrendXGBRegressor",
+    "LogTrendLGBMRegressor",
+    "LogTrendCatBoostRegressor",
     "XGBRegressor",
     "LGBMRegressor",
+    "CatBoostRegressor",
+    "HistGradientBoostingRegressor",
+    "HuberRegressor",
+    "LinearSVR",
+    "Ridge",
 )
 
 #: Families never tuned by default (baseline score only).
@@ -1001,12 +1805,14 @@ def select_tuning_candidates(
     names = [name for name, _ in kept]
     if tune_top_k is not None and tune_top_k > 0:
         names = names[: int(tune_top_k)]
-    # Guarantee the fast diverse families are offered tuning when scored.
+    # Guarantee diverse core families are offered tuning when scored.
     required_families = (
+        "LogLGBMRegressor",
+        "LogXGBTE100Regressor",
         "XGBRegressor",
         "LGBMRegressor",
-        "HuberRegressor",
-        "LinearSVR",
+        "CatBoostRegressor",
+        "HistGradientBoostingRegressor",
     )
     scored_names = {n for n, _ in scored}
     for required in required_families:
@@ -1103,31 +1909,42 @@ def split_data(
     test_size: float = 0.2,
     seed: int = SEED,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]:
-    """Hold out the latest ~20% of stays, with whole duplicate groups per side.
+    """Hold out the latest ~20% of bookings by ``booking_date`` with checkout embargo.
 
-    The split is **chronological** whenever the arrival-date columns are present
-    (audit C1): every training row arrives strictly before every holdout row, so
-    the holdout measures forward extrapolation rather than interpolation across
-    time. Grouping uses :func:`near_duplicate_groups`, which also catches rows
-    that are the same stay re-exported with one field changed (audit M1).
+    Uses ``booking_date = arrival_date - LeadTime`` for the chronological cutoff
+    (all rows sharing the cutoff booking day stay together in holdout) and
+    embargoes training rows whose ``checkout_date >= holdout_booking_cutoff``
+    because final ADR is settled at checkout. Preserves both exact-duplicate
+    and near-duplicate booking-key group isolation across the boundary.
 
-    Frames without arrival-date columns (synthetic fixtures in tests) fall back to
-    the deterministic grouped-random holdout.
+    Frames without complete date/stay columns (minimal synthetic fixtures) fall
+    back to the deterministic grouped-random holdout.
     """
     set_global_seed(seed)
-    from hotel_booking.preprocessing.leakage import (
-        arrival_dates_from_features as _dates,
-    )
-    from hotel_booking.preprocessing.leakage import near_duplicate_groups as _ndg
 
-    groups = _ndg(X)
-    dates = _dates(X)
+    groups = near_duplicate_groups(X)
+    exact_groups = duplicate_groups(X)
+    book_dates = booking_dates_from_features(X)
+    chk_dates = checkout_dates_from_features(X)
     train_idx, test_idx = group_holdout_indices(
-        groups, test_size=test_size, seed=seed, y=y, dates=dates
+        groups,
+        test_size=test_size,
+        seed=seed,
+        y=y,
+        dates=book_dates,
+        checkout_dates=chk_dates,
     )
-    # Automated split-first guarantee: no duplicate group may straddle the
-    # training set and the holdout.
-    assert_disjoint_splits(groups[train_idx], groups[test_idx], label_a="train", label_b="holdout")
+    # Automated split-first guarantee: no near-duplicate or exact-duplicate
+    # group may straddle the training set and the holdout.
+    assert_disjoint_splits(
+        groups[train_idx], groups[test_idx], label_a="train", label_b="holdout"
+    )
+    assert_disjoint_splits(
+        exact_groups[train_idx],
+        exact_groups[test_idx],
+        label_a="train (exact)",
+        label_b="holdout (exact)",
+    )
     return X.iloc[train_idx], X.iloc[test_idx], y.iloc[train_idx], y.iloc[test_idx]
 
 
@@ -1209,7 +2026,12 @@ class _CatBoostCategoricalFit(BaseEstimator):
     def __sklearn_tags__(self) -> Any:
         return self.model.__sklearn_tags__()
 
-    def fit(self, X: Any, y: Any = None) -> "_CatBoostCategoricalFit":
+    def fit(
+        self,
+        X: Any,
+        y: Any = None,
+        sample_weight: np.ndarray | None = None,
+    ) -> _CatBoostCategoricalFit:
         frame = X if isinstance(X, pd.DataFrame) else pd.DataFrame(np.asarray(X))
         cat_idx = [i for i, c in enumerate(frame.columns) if str(c).startswith("cat__")]
         self.model_ = clone(self.model)
@@ -1217,7 +2039,10 @@ class _CatBoostCategoricalFit(BaseEstimator):
             self.model_.set_params(cat_features=cat_idx)
         except Exception:
             pass
-        self.model_.fit(frame, y)
+        if sample_weight is not None:
+            self.model_.fit(frame, y, sample_weight=sample_weight)
+        else:
+            self.model_.fit(frame, y)
         self.n_features_in_ = frame.shape[1]
         if hasattr(frame, "columns"):
             self.feature_names_in_ = np.asarray(frame.columns, dtype=object)
@@ -1260,11 +2085,14 @@ def _build_feature_and_prep_steps(
     native_cat: bool,
     catboost_text: bool = False,
     include_interactions: bool = True,
+    use_otb: bool = True,
+    use_season_priors: bool = True,
+    booking_ledger: Any = None,
     use_target_encoding: bool = False,
     target_encoded_cols: tuple[str, ...] = TARGET_ENCODED_COLUMNS,
     te_smoothing: float = 50.0,
 ) -> tuple[list[tuple[str, Any]], list[str], list[str]]:
-    """Construct fold-local feature engineering, target encoding, and preprocessing steps."""
+    """Construct fold-local feature engineering, OTB, prior, TE, and prep steps."""
     numeric_cols = list(numeric_cols)
     categorical_cols = list(categorical_cols)
 
@@ -1293,6 +2121,22 @@ def _build_feature_and_prep_steps(
         include_interactions=include_interactions,
     )
     steps: list[tuple[str, Any]] = [("features", features_step)]
+    if use_otb:
+        steps.append(
+            (
+                "otb_pace",
+                CausalBookingPaceTransformer(
+                    booking_ledger=booking_ledger,
+                    enabled=True,
+                ),
+            )
+        )
+        numeric_cols = list(dict.fromkeys([*numeric_cols, *OTB_FEATURE_COLUMNS]))
+    if use_season_priors:
+        steps.append(("season_priors", SettledSeasonPriorTransformer(enabled=True)))
+        numeric_cols = list(
+            dict.fromkeys([*numeric_cols, *SETTLED_PRIOR_FEATURE_COLUMNS])
+        )
     if use_target_encoding:
         available_sources = set(numeric_cols) | set(categorical_cols)
         active_te_cols = tuple(c for c in target_encoded_cols if c in available_sources)
@@ -1341,6 +2185,10 @@ def make_pipeline(
     k: int = 20,
     model_name: str = "",
     include_interactions: bool = True,
+    use_otb: bool = True,
+    use_season_priors: bool = True,
+    booking_ledger: Any = None,
+    recency_half_life_days: float | None = None,
     use_target_encoding: bool = False,
     target_encoded_cols: tuple[str, ...] = TARGET_ENCODED_COLUMNS,
     te_smoothing: float = 50.0,
@@ -1349,18 +2197,33 @@ def make_pipeline(
 
     The ``FeatureEngineeringTransformer`` is placed as the first step so that
     all feature engineering (sin/cos encodings, log-LeadTime, domain features,
-    non-calendar categorical interactions) is fit strictly inside each CV fold,
-    followed by optional ``FoldSafeTargetEncoder`` out-of-fold statistics.
+    non-calendar categorical interactions), causal OTB booking-pace features,
+    settled-checkout seasonal priors, and optional ``FoldSafeTargetEncoder``
+    statistics are fit strictly inside each CV fold.
 
-    Raw-DataFrame hybrid wrappers (``DetrendedGBDTRegressor`` and
-    ``ChronologicalEarlyStoppingXGB``) construct their own fold-local pipelines
-    internally and are wrapped directly without double transformation.
+    Raw-DataFrame hybrid wrappers (``DetrendedGBDTRegressor``,
+    ``LogTrendDetrendedRegressor``, and ``ChronologicalEarlyStoppingXGB``)
+    construct their own fold-local pipelines internally and are wrapped directly
+    without double transformation.
     """
     if isinstance(
         model,
-        (DetrendedGBDTRegressor, ChronologicalEarlyStoppingXGB),
+        (DetrendedGBDTRegressor, LogTrendDetrendedRegressor, ChronologicalEarlyStoppingXGB),
     ):
-        return Pipeline(steps=[("regressor", model)])
+        updated = clone(model)
+        if hasattr(updated, "use_otb"):
+            updated.set_params(use_otb=use_otb)
+        if hasattr(updated, "use_season_priors"):
+            updated.set_params(use_season_priors=use_season_priors)
+        if hasattr(updated, "booking_ledger") and booking_ledger is not None:
+            updated.set_params(booking_ledger=booking_ledger)
+        if (
+            hasattr(updated, "recency_half_life_days")
+            and recency_half_life_days is not None
+            and getattr(updated, "recency_half_life_days", None) is None
+        ):
+            updated.set_params(recency_half_life_days=recency_half_life_days)
+        return Pipeline(steps=[("regressor", updated)])
 
     if not use_target_encoding and "te100" in (model_name or "").lower():
         use_target_encoding = True
@@ -1376,6 +2239,9 @@ def make_pipeline(
         native_cat=(kind == "native_cat"),
         catboost_text=is_catboost,
         include_interactions=include_interactions,
+        use_otb=use_otb,
+        use_season_priors=use_season_priors,
+        booking_ledger=booking_ledger,
         use_target_encoding=use_target_encoding,
         target_encoded_cols=target_encoded_cols,
         te_smoothing=te_smoothing,
@@ -1403,6 +2269,11 @@ def make_pipeline(
             )
         )
     steps.append(("regressor", model))
+    if recency_half_life_days is not None and float(recency_half_life_days) > 0.0:
+        return RecencyWeightedPipeline(
+            steps=steps,
+            recency_half_life_days=float(recency_half_life_days),
+        )
     return Pipeline(steps=steps)
 
 
@@ -1474,47 +2345,60 @@ def compute_train_metrics(pipeline: Any, X: pd.DataFrame, y: pd.Series) -> dict[
     }
 
 
-def _forward_chaining_splitter(dates: pd.Series, n_splits: int) -> Any:
-    """Return a forward-chaining splitter instance."""
-    from hotel_booking.preprocessing.leakage import ForwardChainingSplit as _FCS
-    return _FCS(dates, n_splits=n_splits)
+def _forward_chaining_splitter(
+    dates: pd.Series,
+    n_splits: int,
+    *,
+    checkout_dates: pd.Series | None = None,
+    min_train_checkout_days: int = 365,
+) -> Any:
+    """Return a booking-date forward-chaining splitter instance."""
+    return ForwardChainingSplit(
+        dates,
+        n_splits=n_splits,
+        checkout_dates=checkout_dates,
+        min_train_checkout_days=min_train_checkout_days,
+    )
 
 
 def cross_validate_pipeline(
     pipeline: Any,
     X: pd.DataFrame,
     y: pd.Series,
-    n_splits: int = 5,
+    n_splits: int = 4,
     seed: int = SEED,
     groups: Any | None = None,
+    *,
+    min_train_checkout_days: int = 365,
+    trial: Any = None,
 ) -> tuple[dict[str, float], np.ndarray]:
-    """Run leakage-free CV; return aggregated metrics and OOF predictions.
+    """Run leakage-free booking-date CV; return aggregated metrics and OOF predictions.
 
-    When the arrival-date columns are present the folds are **forward-chaining**
-    (``ForwardChainingSplit``): each validation block is strictly later than the
-    data it was fitted on, so the CV estimate matches the deployment direction
-    (audit C1). Otherwise a grouped K-fold is used, which keeps duplicate
-    bookings off both sides of a fold.
+    When booking-date and checkout-date columns are present, folds are
+    expanding chronological windows keyed strictly on ``booking_date`` with a
+    checkout label-availability embargo (``train_k.booking_date < t_k`` AND
+    ``train_k.checkout_date < t_k``) and optional 12-month seasonality burn-in.
+    Otherwise falls back to grouped K-fold.
     """
-    from hotel_booking.preprocessing.leakage import (
-        ForwardChainingSplit as _FCS,
-    )
-    from hotel_booking.preprocessing.leakage import (
-        arrival_dates_from_features as _dates,
-    )
-
-    dates = _dates(X)
-    if dates is not None:
-        splitter: Any = _FCS(dates, n_splits=n_splits)
+    book_dates = booking_dates_from_features(X)
+    chk_dates = checkout_dates_from_features(X)
+    if book_dates is not None:
+        splitter: Any = ForwardChainingSplit(
+            book_dates,
+            n_splits=n_splits,
+            checkout_dates=chk_dates,
+            min_train_checkout_days=min_train_checkout_days,
+        )
     else:
         splitter = get_cv_splitter(
             "regression", n_splits=n_splits, seed=seed, group_aware=groups is not None
         )
 
+    exact_groups = duplicate_groups(X) if isinstance(X, pd.DataFrame) else None
     fold_metrics: list[dict[str, float]] = []
     oof = np.full(len(X), np.nan, dtype="float64")
 
-    for train_idx, val_idx in splitter.split(X, y, groups):
+    for fold_idx, (train_idx, val_idx) in enumerate(splitter.split(X, y, groups)):
         if groups is not None:
             assert_disjoint_splits(
                 np.asarray(groups)[train_idx],
@@ -1522,11 +2406,25 @@ def cross_validate_pipeline(
                 label_a="training fold",
                 label_b="validation fold",
             )
+        if exact_groups is not None:
+            assert_disjoint_splits(
+                exact_groups[train_idx],
+                exact_groups[val_idx],
+                label_a="training fold (exact)",
+                label_b="validation fold (exact)",
+            )
         fold_pipeline = clone(pipeline)
         fold_pipeline.fit(X.iloc[train_idx], y.iloc[train_idx])
         pred = np.asarray(fold_pipeline.predict(X.iloc[val_idx]), dtype="float64")
         oof[val_idx] = pred
         fold_metrics.append(regression_metrics(y.iloc[val_idx], pred))
+        if trial is not None:
+            running_mae = float(np.nanmean([m["mae"] for m in fold_metrics]))
+            trial.report(running_mae, step=fold_idx)
+            if trial.should_prune():
+                import optuna
+
+                raise optuna.TrialPruned()
 
     summary: dict[str, float] = {}
     metric_names = list(fold_metrics[0]) if fold_metrics else []
@@ -1601,6 +2499,168 @@ def _safe_model_params(model_name: str, model: Any) -> dict[str, Any]:
     return out
 
 
+def _call_cross_validate(
+    pipeline: Any,
+    X: pd.DataFrame,
+    y: pd.Series,
+    n_splits: int,
+    seed: int,
+    *,
+    groups: Any | None = None,
+    min_train_checkout_days: int = 365,
+    trial: Any = None,
+) -> tuple[dict[str, float], np.ndarray]:
+    """Invoke ``cross_validate_pipeline`` safely even when monkeypatched in tests."""
+    try:
+        params = inspect.signature(cross_validate_pipeline).parameters
+    except (TypeError, ValueError):
+        params = {}
+    kw: dict[str, Any] = {"groups": groups}
+    if "min_train_checkout_days" in params:
+        kw["min_train_checkout_days"] = min_train_checkout_days
+    if "trial" in params and trial is not None:
+        kw["trial"] = trial
+    return cross_validate_pipeline(pipeline, X, y, n_splits, seed, **kw)
+
+
+def _coerce_mlflow_param(raw: Any) -> Any:
+    """Convert MLflow stringified hyperparameter values back to Python primitives."""
+    if not isinstance(raw, str):
+        return raw
+    stripped = raw.strip()
+    if stripped in {"None", "null"}:
+        return None
+    if stripped == "True":
+        return True
+    if stripped == "False":
+        return False
+    try:
+        return int(stripped)
+    except ValueError:
+        pass
+    try:
+        return float(stripped)
+    except ValueError:
+        return raw
+
+
+def _load_completed_stage_runs(mlflow_uri: str, stage: str) -> dict[str, dict[str, Any]]:
+    """Return best finished non-trial MLflow runs keyed by model name for resume."""
+    try:
+        from mlflow.tracking import MlflowClient
+
+        client = MlflowClient(tracking_uri=mlflow_uri)
+        exp_id = os.getenv("MLFLOW_EXPERIMENT_ID")
+        if not exp_id:
+            exp = client.get_experiment_by_name("hotel-booking-regression")
+            if exp is None:
+                return {}
+            exp_id = exp.experiment_id
+        runs = client.search_runs(experiment_ids=[str(exp_id)], max_results=1000)
+    except Exception:
+        return {}
+
+    reused: dict[str, dict[str, Any]] = {}
+    for run in runs:
+        if getattr(run.info, "status", None) != "FINISHED":
+            continue
+        if getattr(run.info, "lifecycle_stage", "active") != "active":
+            continue
+        tags = dict(run.data.tags or {})
+        if tags.get("is_trial") == "true" or tags.get("stage") != stage:
+            continue
+        metrics = dict(run.data.metrics or {})
+        mae = metrics.get("mae_cv_mean")
+        if mae is None or not np.isfinite(float(mae)):
+            continue
+        model_name = str(
+            tags.get("model_name") or (run.data.params or {}).get("model") or ""
+        ).strip()
+        if not model_name:
+            continue
+
+        raw_params: dict[str, Any] = {}
+        hp_tag = tags.get("hyperparameters")
+        if hp_tag:
+            try:
+                loaded = json.loads(hp_tag)
+                if isinstance(loaded, dict):
+                    raw_params = loaded
+            except Exception:
+                raw_params = {}
+        if not raw_params:
+            raw_params = {k: _coerce_mlflow_param(v) for k, v in (run.data.params or {}).items()}
+
+        cv_metrics = {
+            k: float(v) for k, v in metrics.items() if "_cv_" in k and np.isfinite(float(v))
+        }
+        test_metrics = {
+            k: float(v)
+            for k, v in metrics.items()
+            if k in {"mae", "rmse", "medae", "r2", "mape", "p95_abs_error", "max_abs_error"}
+            and np.isfinite(float(v))
+        }
+        in_sample_metrics = {
+            k.removeprefix("in_sample_"): float(v)
+            for k, v in metrics.items()
+            if k.startswith("in_sample_") and np.isfinite(float(v))
+        }
+        entry = {
+            "run_id": run.info.run_id,
+            "model_family": str(tags.get("model_family") or model_family_from_name(model_name)),
+            "params": raw_params,
+            "cv_metrics": cv_metrics,
+            "test_metrics": test_metrics,
+            "in_sample_metrics": in_sample_metrics,
+            "pipeline": None,
+            "n_trials": int(round(float(metrics.get("n_trials", 0)))),
+            "promotion": str(raw_params.get("promotion", "default")),
+            "_start_time": int(getattr(run.info, "start_time", 0) or 0),
+        }
+        prev = reused.get(model_name)
+        if prev is None or (
+            float(cv_metrics["mae_cv_mean"]),
+            -entry["_start_time"],
+        ) < (
+            float(prev["cv_metrics"]["mae_cv_mean"]),
+            -int(prev["_start_time"]),
+        ):
+            reused[model_name] = entry
+
+    for entry in reused.values():
+        entry.pop("_start_time", None)
+    return reused
+
+
+def _instantiate_model_with_recency(
+    factory: Callable[..., Any],
+    params: dict[str, Any] | None,
+    default_half_life: float | None = None,
+) -> tuple[Any, float | None]:
+    """Instantiate a factory while applying top-level & nested (``estimator__*``) kwargs."""
+    raw = dict(params or {})
+    hl = raw.pop("recency_half_life_days", default_half_life)
+    probe = factory()
+    accepted = set(probe.get_params(deep=False))
+    deep_accepted = set(probe.get_params(deep=True))
+    model_kw = {k: v for k, v in raw.items() if k in accepted}
+    nested_kw = {
+        k: v
+        for k, v in raw.items()
+        if k not in accepted and "__" in k and k in deep_accepted
+    }
+    if (
+        "recency_half_life_days" in accepted
+        and params is not None
+        and "recency_half_life_days" in params
+    ):
+        model_kw["recency_half_life_days"] = hl
+    est = factory(**model_kw)
+    if nested_kw:
+        est.set_params(**nested_kw)
+    return est, hl
+
+
 @trace_stage
 def run_baseline(
     X_train: pd.DataFrame,
@@ -1611,27 +2671,71 @@ def run_baseline(
     mlflow_uri: str,
     artifact_root: str,
     models: dict[str, Callable[..., Any]] | None = None,
-    n_splits: int = 5,
+    n_splits: int = 4,
     seed: int = SEED,
     groups: Any | None = None,
+    cv_only: bool = False,
+    *,
+    min_train_checkout_days: int = 365,
+    use_otb: bool = True,
+    use_season_priors: bool = True,
+    booking_ledger: Any = None,
+    recency_half_life_days: float | None = None,
+    resume: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Train every candidate model with default parameters and log each run."""
     models = models if models is not None else available_model_factories()
     numeric_cols, categorical_cols = split_feature_types(X_train, feature_cols)
+    completed = (
+        _load_completed_stage_runs(mlflow_uri, ExperimentStage.BASELINE.value)
+        if resume
+        else {}
+    )
     results: dict[str, dict[str, Any]] = {}
 
     for model_name, factory in models.items():
+        if model_name in completed:
+            reused = completed[model_name]
+            reused_cv = reused["cv_metrics"]
+            results[model_name] = {
+                "run_id": reused["run_id"],
+                "model_family": reused["model_family"],
+                "params": clean_params(reused["params"]),
+                "cv_metrics": reused_cv,
+                "test_metrics": {} if cv_only else reused["test_metrics"],
+                "in_sample_metrics": reused["in_sample_metrics"],
+                "pipeline": None,
+            }
+            print(
+                f"[baseline] {model_name} [resume] reused run {reused['run_id']} | "
+                f"CV MAE {reused_cv['mae_cv_mean']:.3f} ± {reused_cv.get('mae_cv_std', 0.0):.3f}"
+            )
+            continue
         print(f"[baseline] {model_name}")
         try:
             model = factory()
             pipeline = make_pipeline(
-                model, numeric_cols, categorical_cols, use_pca=False, use_select_k=False,
+                model,
+                numeric_cols,
+                categorical_cols,
+                use_pca=False,
+                use_select_k=False,
                 model_name=model_name,
+                use_otb=use_otb,
+                use_season_priors=use_season_priors,
+                booking_ledger=booking_ledger,
+                recency_half_life_days=recency_half_life_days,
             )
 
             started = time.time()
-            cv_summary, _ = cross_validate_pipeline(
-                pipeline, X_train, y_train, n_splits, seed, groups=groups
+            cv_summary, _ = _call_cross_validate(
+                pipeline,
+                X_train,
+                y_train,
+                n_splits,
+                seed,
+                groups=groups,
+                min_train_checkout_days=min_train_checkout_days,
             )
             pipeline.fit(X_train, y_train)
             train_time = time.time() - started
@@ -1641,13 +2745,24 @@ def run_baseline(
             # the holdout and is never used for selection (audit M8).
             in_sample_metrics = compute_train_metrics(pipeline, X_train, y_train)
 
-            started = time.time()
-            predictions = pipeline.predict(X_test)
-            inference_time = time.time() - started
-            # Scored once, on the unmodified holdout population.
-            test_metrics = regression_metrics(y_test, predictions)
+            if cv_only:
+                inference_time = 0.0
+                test_metrics: dict[str, float] = {}
+            else:
+                started = time.time()
+                predictions = pipeline.predict(X_test)
+                inference_time = time.time() - started
+                # Scored once, on the unmodified holdout population.
+                test_metrics = regression_metrics(y_test, predictions)
 
             params = _safe_model_params(model_name, model)
+            params.update(
+                {
+                    "use_otb": use_otb,
+                    "use_season_priors": use_season_priors,
+                    "recency_half_life_days": recency_half_life_days,
+                }
+            )
             run_id = log_run(
                 stage=ExperimentStage.BASELINE.value,
                 model_name=model_name,
@@ -1673,11 +2788,17 @@ def run_baseline(
                 "in_sample_metrics": in_sample_metrics,
                 "pipeline": pipeline,
             }
-            print(
-                f"  CV MAE {cv_summary['mae_cv_mean']:.3f} ± {cv_summary['mae_cv_std']:.3f}"
-                f" | holdout MAE {test_metrics['mae']:.3f}"
-                f" RMSE {test_metrics['rmse']:.3f} | R2 {test_metrics['r2']:.4f}"
-            )
+            if cv_only:
+                print(
+                    f"  CV MAE {cv_summary['mae_cv_mean']:.3f} ± {cv_summary['mae_cv_std']:.3f}"
+                    " | holdout SEALED (--cv-only)"
+                )
+            else:
+                print(
+                    f"  CV MAE {cv_summary['mae_cv_mean']:.3f} ± {cv_summary['mae_cv_std']:.3f}"
+                    f" | holdout MAE {test_metrics['mae']:.3f}"
+                    f" RMSE {test_metrics['rmse']:.3f} | R2 {test_metrics['r2']:.4f}"
+                )
 
         except Exception as exc:
             import traceback as _tb
@@ -1714,8 +2835,8 @@ def run_optimization(
     n_trials: int = 20,
     timeout_sec: int = 900,
     model_names: list[str] | None = None,
-    tuning_folds: int = 5,
-    cv_folds: int = 5,
+    tuning_folds: int = 4,
+    cv_folds: int = 4,
     seed: int = SEED,
     groups: Any | None = None,
     use_pca: bool = False,
@@ -1723,35 +2844,46 @@ def run_optimization(
     use_select_k: bool = False,
     k: int = 20,
     baseline_cv_mae: dict[str, float] | None = None,
+    cv_only: bool = False,
+    *,
+    min_train_checkout_days: int = 365,
+    use_otb: bool = True,
+    use_season_priors: bool = True,
+    booking_ledger: Any = None,
+    recency_half_life_days: float | None = None,
+    resume: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Tune the top families with Optuna, minimizing CV MAE.
 
     Each study objective evaluates a full leakage-free CV pipeline, so
     preprocessing never sees the validation fold. The promoted run (parent
     MLflow run) is refit on the full training set after the study.
-
-    Promotion guard: tuned params are compared against the model's own
-    default params on the full ``cv_folds`` forward-chaining CV, under the
-    identical preprocessor flags (PCA / SelectKBest). The default config
-    (or the already-computed baseline 5-fold MAE when supplied) can never
-    be beaten by a worse tuned config: the 3-fold tuning winner sometimes
-    loses on 5 folds (optimized XGB 16.182 vs baseline 14.869), so the
-    guard must score 5 folds, not the tuning folds.
-
-    New parameters:
-    - use_pca: if True, add PCA reduction inside each CV fold
-    - use_select_k: if True, add SelectKBest feature selection inside each CV fold
-    - baseline_cv_mae: per-model baseline 5-fold MAE; caps promotion.
     """
     factories = available_model_factories()
     # Use all TUNING_ORDER models (no arbitrary truncation)
     candidates = [name for name in (model_names or TUNING_ORDER) if name in factories]
     numeric_cols, categorical_cols = split_feature_types(X_train, feature_cols)
+    completed = (
+        _load_completed_stage_runs(mlflow_uri, ExperimentStage.OPTIMIZED.value)
+        if resume
+        else {}
+    )
+    _art_raw = str(artifact_root or "")
+    if _art_raw.startswith("file://"):
+        _art_raw = _art_raw.removeprefix("file://")
+    optuna_storage_uri = (
+        f"sqlite:///{(Path(_art_raw).parent / 'optuna_studies.db').resolve()}"
+        if _art_raw and "://" not in _art_raw
+        else None
+    )
     results: dict[str, dict[str, Any]] = {}
 
     def _guard_pipeline(params: dict[str, Any], name: str) -> Pipeline:
+        model_obj, hl = _instantiate_model_with_recency(
+            factory_for(name), params, recency_half_life_days
+        )
         return make_pipeline(
-            factory_for(name)(**params),
+            model_obj,
             numeric_cols,
             categorical_cols,
             use_pca=use_pca,
@@ -1759,12 +2891,45 @@ def run_optimization(
             use_select_k=use_select_k,
             k=k if use_select_k else 20,
             model_name=name,
+            use_otb=use_otb,
+            use_season_priors=use_season_priors,
+            booking_ledger=booking_ledger,
+            recency_half_life_days=hl,
         )
 
     def factory_for(name: str) -> Callable[..., Any]:
         return factories[name]
 
     for model_name in candidates:
+        if model_name in completed:
+            reused = completed[model_name]
+            reused_cv = reused["cv_metrics"]
+            reused_promotion = reused.get("promotion", "default")
+            if reused_promotion == "tuned":
+                deep_accepted = set(factories[model_name]().get_params(deep=True))
+                reused_best = {
+                    k: v
+                    for k, v in _constructor_params(reused["params"]).items()
+                    if k == "recency_half_life_days" or k in deep_accepted
+                }
+            else:
+                reused_best = {}
+            results[model_name] = {
+                "run_id": reused["run_id"],
+                "model_family": reused["model_family"],
+                "params": clean_params(reused["params"]),
+                "best_params": reused_best,
+                "cv_metrics": reused_cv,
+                "test_metrics": {} if cv_only else reused["test_metrics"],
+                "pipeline": None,
+                "n_trials": reused["n_trials"],
+                "promotion": reused_promotion,
+            }
+            print(
+                f"[tune] {model_name} [resume] reused run {reused['run_id']} | "
+                f"CV MAE {reused_cv['mae_cv_mean']:.3f} ± {reused_cv.get('mae_cv_std', 0.0):.3f}"
+            )
+            continue
         if model_name not in TUNING_SPACES:
             print(f"[tune] skipping {model_name}: no search space registered")
             continue
@@ -1775,10 +2940,11 @@ def run_optimization(
 
         def objective(trial: Any, _X: Any = None, _y: Any = None) -> float:
             params = space(trial)
-
-            # Build pipeline with optional PCA and SelectKBest
+            model_obj, hl = _instantiate_model_with_recency(
+                factory, params, recency_half_life_days
+            )
             pipeline = make_pipeline(
-                factory(**params),
+                model_obj,
                 numeric_cols,
                 categorical_cols,
                 use_pca=use_pca,
@@ -1786,14 +2952,22 @@ def run_optimization(
                 n_components=n_components if use_pca else 0.95,
                 use_select_k=use_select_k,
                 k=k if use_select_k else 20,
+                use_otb=use_otb,
+                use_season_priors=use_season_priors,
+                booking_ledger=booking_ledger,
+                recency_half_life_days=hl,
             )
 
-            summary, _ = cross_validate_pipeline(
-                pipeline, X_train, y_train, tuning_folds, seed, groups=groups
+            summary, _ = _call_cross_validate(
+                pipeline,
+                X_train,
+                y_train,
+                tuning_folds,
+                seed,
+                groups=groups,
+                min_train_checkout_days=min_train_checkout_days,
+                trial=trial,
             )
-            # Tune on MAE: RMSE is dominated by a handful of extreme ADR rows
-            # and its fold-to-fold spread is one observation, not model variance
-            # (audit C2). RMSE is still logged for reporting.
             trial.set_user_attr("mean_mae", summary["mae_cv_mean"])
             trial.set_user_attr("std_mae", summary["mae_cv_std"])
             trial.set_user_attr("mean_rmse", summary["rmse_cv_mean"])
@@ -1811,12 +2985,15 @@ def run_optimization(
             task="regression",
             model_family=model_family_from_name(model_name),
             model_name=model_name,
-            estimator_fn=lambda trial, _f=factory, _s=space: _f(**_s(trial)),
+            estimator_fn=lambda trial, _f=factory, _s=space: _instantiate_model_with_recency(
+                _f, _s(trial), recency_half_life_days
+            )[0],
             direction="minimize",
             n_trials=n_trials,
             timeout_sec=timeout_sec,
             seed=seed,
             tracker=tracker,
+            storage_uri=optuna_storage_uri,
             primary_metric="mae",
             # Score every trial on held-out folds, never on its own training rows.
             objective_fn=objective,
@@ -1828,19 +3005,23 @@ def run_optimization(
                 print(f"  no completed trial for {model_name}; skipping promotion")
                 continue
 
-            # Promotion guard (bug fix): score tuned AND default on the full
-            # cv_folds forward-chaining CV with identical preprocessor flags
-            # (the old default pipeline omitted use_pca/use_select_k, and the
-            # 3-fold tuning winner could lose on 5 folds). A supplied baseline
-            # 5-fold MAE additionally caps the tuned score, so an optimized run
-            # is never promoted worse than its own baseline.
-            tuned_summary, _ = cross_validate_pipeline(
+            tuned_summary, _ = _call_cross_validate(
                 _guard_pipeline(dict(tuning.best_params), model_name),
-                X_train, y_train, cv_folds, seed, groups=groups,
+                X_train,
+                y_train,
+                cv_folds,
+                seed,
+                groups=groups,
+                min_train_checkout_days=min_train_checkout_days,
             )
-            default_summary, _ = cross_validate_pipeline(
+            default_summary, _ = _call_cross_validate(
                 _guard_pipeline({}, model_name),
-                X_train, y_train, cv_folds, seed, groups=groups,
+                X_train,
+                y_train,
+                cv_folds,
+                seed,
+                groups=groups,
+                min_train_checkout_days=min_train_checkout_days,
             )
             baseline_mae = (baseline_cv_mae or {}).get(model_name)
             _, promotion = choose_promotion(
@@ -1852,13 +3033,15 @@ def run_optimization(
                 dict(tuning.best_params) if promotion == "tuned" else {}
             )
             print(
-                f"  5-fold guard CV MAE tuned {tuned_summary['mae_cv_mean']:.3f} vs "
+                f"  {cv_folds}-fold guard CV MAE tuned {tuned_summary['mae_cv_mean']:.3f} vs "
                 f"default {default_summary['mae_cv_mean']:.3f}"
                 + (f" vs baseline {baseline_mae:.3f}" if baseline_mae is not None else "")
                 + f" -> promoting {promotion}"
             )
 
-            best_model = factory(**chosen_params)
+            best_model, best_hl = _instantiate_model_with_recency(
+                factory, chosen_params, recency_half_life_days
+            )
             pipeline = make_pipeline(
                 best_model,
                 numeric_cols,
@@ -1868,23 +3051,46 @@ def run_optimization(
                 n_components=n_components if use_pca else 0.95,
                 use_select_k=use_select_k,
                 k=k if use_select_k else 20,
+                use_otb=use_otb,
+                use_season_priors=use_season_priors,
+                booking_ledger=booking_ledger,
+                recency_half_life_days=best_hl,
             )
 
             started = time.time()
-            cv_summary, _ = cross_validate_pipeline(
-                pipeline, X_train, y_train, cv_folds, seed, groups=groups
+            cv_summary, _ = _call_cross_validate(
+                pipeline,
+                X_train,
+                y_train,
+                cv_folds,
+                seed,
+                groups=groups,
+                min_train_checkout_days=min_train_checkout_days,
             )
             pipeline.fit(X_train, y_train)
             train_time = time.time() - started
 
-            started = time.time()
-            predictions = pipeline.predict(X_test)
-            inference_time = time.time() - started
-            test_metrics = regression_metrics(y_test, predictions)
+            if cv_only:
+                inference_time = 0.0
+                test_metrics: dict[str, float] = {}
+            else:
+                started = time.time()
+                predictions = pipeline.predict(X_test)
+                inference_time = time.time() - started
+                test_metrics = regression_metrics(y_test, predictions)
             in_sample_metrics = compute_train_metrics(pipeline, X_train, y_train)
 
             tracker.log_params(
-                clean_params({"model": model_name, "promotion": promotion, **chosen_params})
+                clean_params(
+                    {
+                        **SPLIT_PROTOCOL,
+                        "model": model_name,
+                        "promotion": promotion,
+                        "use_otb": use_otb,
+                        "use_season_priors": use_season_priors,
+                        **chosen_params,
+                    }
+                )
             )
             tracker.log_metrics(
                 loggable_metrics(
@@ -1914,10 +3120,16 @@ def run_optimization(
             "n_trials": tuning.n_completed_trials,
             "promotion": promotion,
         }
-        print(
-            f"  best CV MAE {tuning.best_score:.3f} | promoted CV "
-            f"{cv_summary['mae_cv_mean']:.3f} | holdout MAE {test_metrics['mae']:.3f}"
-        )
+        if cv_only:
+            print(
+                f"  best CV MAE {tuning.best_score:.3f} | promoted CV "
+                f"{cv_summary['mae_cv_mean']:.3f} | holdout SEALED (--cv-only)"
+            )
+        else:
+            print(
+                f"  best CV MAE {tuning.best_score:.3f} | promoted CV "
+                f"{cv_summary['mae_cv_mean']:.3f} | holdout MAE {test_metrics['mae']:.3f}"
+            )
 
     return results
 
@@ -1953,8 +3165,14 @@ class WeightedAverageRegressor(RegressorMixin, BaseEstimator):
 
 
 def _ensemble_family_bucket(name: str, info: dict[str, Any] | None = None) -> str:
-    """Coarse diversity bucket for ensemble base selection (item 3c)."""
+    """Coarse diversity bucket for ensemble base selection."""
     low = name.lower()
+    if low.startswith("logtrend"):
+        if "catboost" in low:
+            return "log_trend_catboost"
+        if "lgbm" in low or "lightgbm" in low:
+            return "log_trend_lgbm"
+        return "log_trend_xgb"
     if "detrended" in low:
         return "detrended_hybrid"
     linear_keys = ("trend", "huber", "linearsvr", "ridge", "lasso", "elastic")
@@ -1962,9 +3180,19 @@ def _ensemble_family_bucket(name: str, info: dict[str, Any] | None = None) -> st
         return "linear_trend"
     gbdt_keys = ("lightgbm", "lgbm", "xgboost", "xgb", "histgradient", "catboost", "gbdt")
     if low.startswith("log") and any(k in low for k in gbdt_keys):
-        return "log_gbdt"
-    if any(k in low for k in gbdt_keys):
-        return "gbdt_l1"
+        if "catboost" in low:
+            return "log_catboost"
+        if "lgbm" in low or "lightgbm" in low:
+            return "log_lgbm"
+        return "log_xgb"
+    if "catboost" in low:
+        return "catboost"
+    if "lgbm" in low or "lightgbm" in low:
+        return "lgbm"
+    if "xgb" in low:
+        return "xgb"
+    if "histgradient" in low:
+        return "histgradient"
     if "forest" in low or "extratrees" in low or "extra" in low:
         return "forest"
     if "mlp" in low or "neural" in low:
@@ -2068,8 +3296,39 @@ def _baseline_params(info: dict[str, Any]) -> dict[str, Any]:
 
 
 _NON_CONSTRUCTOR_KEYS = frozenset(
-    {"model", "promotion", "status", "split_policy", "cv_policy", "grouping",
-     "data_rows", "train_rows", "holdout_rows", "train_window", "holdout_window"}
+    {
+        "model",
+        "promotion",
+        "status",
+        "n_splits",
+        "cv_only",
+        "locked_model",
+        "split_policy",
+        "cv_policy",
+        "cv_n_splits",
+        "min_train_checkout_days",
+        "use_otb",
+        "use_season_priors",
+        "grouping",
+        "data_rows",
+        "pre_cutoff_train_rows",
+        "embargoed_train_rows",
+        "train_rows",
+        "holdout_rows",
+        "cutoff_booking_date",
+        "train_window",
+        "holdout_window",
+        "train_booking_min",
+        "train_booking_max",
+        "holdout_booking_min",
+        "holdout_booking_max",
+        "train_checkout_window",
+        "holdout_checkout_window",
+        "train_checkout_min",
+        "train_checkout_max",
+        "holdout_checkout_min",
+        "holdout_checkout_max",
+    }
 )
 
 
@@ -2145,14 +3404,7 @@ def _compute_forward_chaining_oof(
     seed: int = SEED,
     groups: Any = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Forward-chaining, group-disjoint OOF predictions on *X*/*y* rows."""
-    from hotel_booking.preprocessing.leakage import (
-        ForwardChainingSplit as _FCS,
-    )
-    from hotel_booking.preprocessing.leakage import (
-        arrival_dates_from_features as _dates,
-    )
-
+    """Forward-chaining, group-disjoint booking-date OOF predictions on *X*/*y* rows."""
     frame = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
     target = np.asarray(y, dtype="float64")
     if groups is not None and len(groups) == len(frame):
@@ -2163,10 +3415,18 @@ def _compute_forward_chaining_oof(
         group_arr = near_duplicate_groups(frame)
     else:
         group_arr = None
-    dates = _dates(frame) if isinstance(X, pd.DataFrame) else None
+    book_dates = booking_dates_from_features(frame) if isinstance(X, pd.DataFrame) else None
+    chk_dates = checkout_dates_from_features(frame) if isinstance(X, pd.DataFrame) else None
     matrix = np.full((len(frame), len(estimators or [])), np.nan)
-    if dates is not None:
-        splitter: Any = _FCS(dates, n_splits=int(n_splits))
+    if book_dates is not None:
+        # Inner OOF runs inside outer folds that may already be at the burn-in floor,
+        # so disable burn-in for inner OOF splitting while keeping strict embargo.
+        splitter: Any = ForwardChainingSplit(
+            book_dates,
+            n_splits=int(n_splits),
+            checkout_dates=chk_dates,
+            min_train_checkout_days=0,
+        )
     else:
         splitter = get_cv_splitter(
             "regression",
@@ -2175,6 +3435,8 @@ def _compute_forward_chaining_oof(
             group_aware=group_arr is not None,
         )
     for train_idx, val_idx in splitter.split(frame, target, group_arr):
+        if len(train_idx) < 5 or len(val_idx) == 0:
+            continue
         if group_arr is not None:
             assert_disjoint_splits(
                 group_arr[train_idx],
@@ -2286,8 +3548,13 @@ class _ForwardChainingOOFStacking(BaseEstimator, RegressorMixin):
             oof_target_crc=self.oof_target_crc,
         )
         self.oof_valid_rows_ = int(valid.sum())
-        self.final_estimator_ = clone(self.final_estimator)
-        self.final_estimator_.fit(matrix[valid], target[valid])
+        if self.oof_valid_rows_ >= 2:
+            self.final_estimator_ = clone(self.final_estimator)
+            self.final_estimator_.fit(matrix[valid], target[valid])
+        else:
+            # Tiny synthetic fold where checkout embargo leaves < 2 inner OOF
+            # rows: fall back to uniform base averaging instead of crashing.
+            self.final_estimator_ = None
         self.estimators_ = []
         for name, est in self.estimators or []:
             fitted = clone(est)
@@ -2305,6 +3572,8 @@ class _ForwardChainingOOFStacking(BaseEstimator, RegressorMixin):
         base_preds = np.column_stack(
             [np.asarray(est.predict(X), dtype="float64") for _, est in self.estimators_]
         )
+        if self.final_estimator_ is None:
+            return np.mean(base_preds, axis=1)
         return np.asarray(self.final_estimator_.predict(base_preds), dtype="float64")
 
 
@@ -2684,64 +3953,75 @@ def run_ensembles(
     mlflow_uri: str,
     artifact_root: str,
     tuned_models: dict[str, dict[str, Any]],
-    n_splits: int = 5,
+    n_splits: int = 4,
     seed: int = SEED,
     groups: Any | None = None,
+    cv_only: bool = False,
+    *,
+    min_train_checkout_days: int = 365,
+    use_otb: bool = True,
+    use_season_priors: bool = True,
+    booking_ledger: Any = None,
+    recency_half_life_days: float | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Evaluate promoted balanced ensembles, forward-chain stacking, and shrunk L1 blending."""
     numeric_cols, categorical_cols = split_feature_types(X_train, feature_cols)
     factories = available_model_factories()
     results: dict[str, dict[str, Any]] = {}
 
-    fast_models = {k: v for k, v in tuned_models.items() if k != "CatBoostRegressor"}
-    if len(fast_models) < 2:
-        fast_models = tuned_models
-    fallback_top = _diverse_top_models(fast_models, k=4)
-    if len(fallback_top) < 2:
+    eligible_models = {
+        k: v
+        for k, v in tuned_models.items()
+        if k in factories and (v.get("cv_metrics") or {}).get("mae_cv_mean") is not None
+    }
+    pool_b = _diverse_top_models(eligible_models, k=5, margin=1.5)
+    if len(pool_b) < 2:
         print("[ensemble] fewer than two tuned models available; skipping ensembles")
         return results
-
-    def _pool_or_fallback(pool_names: tuple[str, ...]) -> dict[str, dict[str, Any]]:
-        if all(n in tuned_models and n in factories for n in pool_names):
-            return {n: tuned_models[n] for n in pool_names}
-        return fallback_top
-
-    pool_a = _pool_or_fallback(PROMOTED_POOL_A_NAMES)
-    pool_b = _pool_or_fallback(PROMOTED_POOL_B_NAMES)
-    pool_c = _pool_or_fallback(PROMOTED_POOL_C_NAMES)
+    pool_c = _diverse_top_models(eligible_models, k=5, margin=1.5)
+    pool_a = _diverse_top_models(eligible_models, k=4, margin=1.5)
 
     def _fresh_bases(pool: dict[str, dict[str, Any]]) -> list[tuple[str, Any]]:
         """Return new, unfitted pipelined instances of the selected pool."""
-        return [
-            (
-                name,
-                make_pipeline(
-                    factories[name](**info["best_params"]),
-                    numeric_cols,
-                    categorical_cols,
-                    model_name=name,
-                ),
+        bases: list[tuple[str, Any]] = []
+        for name, info in pool.items():
+            model_obj, hl = _instantiate_model_with_recency(
+                factories[name], info.get("best_params"), recency_half_life_days
             )
-            for name, info in pool.items()
-        ]
+            bases.append(
+                (
+                    name,
+                    make_pipeline(
+                        model_obj,
+                        numeric_cols,
+                        categorical_cols,
+                        model_name=name,
+                        use_otb=use_otb,
+                        use_season_priors=use_season_priors,
+                        booking_ledger=booking_ledger,
+                        recency_half_life_days=hl,
+                    ),
+                )
+            )
+        return bases
 
     print(f"[ensemble] Pool B (K={len(pool_b)}, Voting/Median): {list(pool_b)}")
     print(f"[ensemble] Pool C (K={len(pool_c)}, TrimmedMean): {list(pool_c)}")
     print(f"[ensemble] Pool A (K={len(pool_a)}, Stacking/Blending): {list(pool_a)}")
 
-    # Fit each unique base model strictly inside each CV fold once (and once on
-    # full X_train) so Voting, MedianVoting, TrimmedMeanVoting, and Pool A OOF
-    # reuse exact fold-local predictions without redundant refits or leakage.
-    from hotel_booking.preprocessing.leakage import (
-        ForwardChainingSplit as _FCS,
-    )
-    from hotel_booking.preprocessing.leakage import (
-        arrival_dates_from_features as _dates,
-    )
-
-    dates = _dates(X_train)
-    if dates is not None:
-        splitter: Any = _FCS(dates, n_splits=n_splits)
+    # Fit each unique base model strictly inside each booking-date CV fold once
+    # (and once on full X_train) so Voting, MedianVoting, TrimmedMeanVoting,
+    # and Pool A OOF reuse exact fold-local predictions without redundant refits
+    # or leakage.
+    book_dates = booking_dates_from_features(X_train)
+    chk_dates = checkout_dates_from_features(X_train)
+    if book_dates is not None:
+        splitter: Any = ForwardChainingSplit(
+            book_dates,
+            n_splits=n_splits,
+            checkout_dates=chk_dates,
+            min_train_checkout_days=min_train_checkout_days,
+        )
     else:
         splitter = get_cv_splitter(
             "regression", n_splits=n_splits, seed=seed, group_aware=groups is not None
@@ -2771,11 +4051,18 @@ def run_ensembles(
         f"[ensemble] caching fold-local base predictions for {len(unique_bases)} unique bases..."
     )
     for name, info in unique_bases.items():
+        model_obj, hl = _instantiate_model_with_recency(
+            factories[name], info.get("best_params"), recency_half_life_days
+        )
         base_pipe = make_pipeline(
-            factories[name](**info["best_params"]),
+            model_obj,
             numeric_cols,
             categorical_cols,
             model_name=name,
+            use_otb=use_otb,
+            use_season_priors=use_season_priors,
+            booking_ledger=booking_ledger,
+            recency_half_life_days=hl,
         )
         t0 = time.time()
         fold_preds: list[np.ndarray] = []
@@ -2833,17 +4120,27 @@ def run_ensembles(
         if precomputed_cv is not None:
             cv_summary = precomputed_cv
         else:
-            cv_summary, _ = cross_validate_pipeline(
-                pipeline, X_train, y_train, n_splits, seed, groups=groups
+            cv_summary, _ = _call_cross_validate(
+                pipeline,
+                X_train,
+                y_train,
+                n_splits,
+                seed,
+                groups=groups,
+                min_train_checkout_days=min_train_checkout_days,
             )
         if not skip_fit:
             pipeline.fit(X_train, y_train)
         train_time = (time.time() - started) + float(extra_train_time_sec)
 
-        started = time.time()
-        predictions = pipeline.predict(X_test)
-        inference_time = time.time() - started
-        test_metrics = regression_metrics(y_test, predictions)
+        if cv_only:
+            inference_time = 0.0
+            test_metrics: dict[str, float] = {}
+        else:
+            started = time.time()
+            predictions = pipeline.predict(X_test)
+            inference_time = time.time() - started
+            test_metrics = regression_metrics(y_test, predictions)
         in_sample_metrics = compute_train_metrics(pipeline, X_train, y_train)
 
         run_id = log_run(
@@ -2869,10 +4166,16 @@ def run_ensembles(
             "test_metrics": test_metrics,
             "pipeline": pipeline,
         }
-        print(
-            f"  CV MAE {cv_summary['mae_cv_mean']:.3f} ± {cv_summary['mae_cv_std']:.3f} | "
-            f"holdout MAE {test_metrics['mae']:.3f}"
-        )
+        if cv_only:
+            print(
+                f"  CV MAE {cv_summary['mae_cv_mean']:.3f} ± {cv_summary['mae_cv_std']:.3f} | "
+                "holdout SEALED (--cv-only)"
+            )
+        else:
+            print(
+                f"  CV MAE {cv_summary['mae_cv_mean']:.3f} ± {cv_summary['mae_cv_std']:.3f} | "
+                f"holdout MAE {test_metrics['mae']:.3f}"
+            )
 
     pool_b_names = list(pool_b)
     pool_c_names = list(pool_c)
@@ -2929,11 +4232,12 @@ def run_ensembles(
         valid = np.zeros(len(X_train), dtype=bool)
     print(
         f"[ensemble] forward-chain OOF (Pool A): valid rows {int(valid.sum())}/{len(target)} "
-        f"(first block excluded, no leakage)"
+        f"(burn-in prefix excluded, no leakage)"
     )
 
     target_crc = _target_crc32(target) if oof_matrix.size else None
     inner_splits = min(int(n_splits), 3)
+    blender_min_oof = 4_000
 
     print("[ensemble] StackingRegressor (forward-chain OOF, non-negative Ridge meta-learner)")
     stacking = _ForwardChainingOOFStacking(
@@ -2962,14 +4266,14 @@ def run_ensembles(
     print("[ensemble] WeightedBlending (shrunk L1 simplex on forward-chain OOF)")
     weights = (
         _shrunk_l1_simplex_weights(oof_matrix, target, shrinkage=5.0)
-        if int(valid.sum()) >= 15_000
+        if int(valid.sum()) >= blender_min_oof
         else np.full(len(pool_a), 1.0 / len(pool_a))
     )
     blender = ShrunkL1SimplexBlender(
         estimators=_fresh_bases(pool_a),
         n_splits=inner_splits,
         shrinkage=5.0,
-        min_oof_rows=15_000,
+        min_oof_rows=blender_min_oof,
         seed=seed,
         groups=groups,
         oof_matrix=oof_matrix if oof_matrix.size else None,
@@ -2984,7 +4288,7 @@ def run_ensembles(
             "weights": [round(float(w), 6) for w in weights],
             "optimization": "shrunk_l1_simplex_on_forward_chain_oof",
             "shrinkage": 5.0,
-            "min_oof_rows": 15_000,
+            "min_oof_rows": blender_min_oof,
             "inner_splits": inner_splits,
             "meta_rows": int(valid.sum()),
         },
@@ -3041,6 +4345,16 @@ def write_holdout_diagnostics(
             frame[column] = X_test[column].astype(str).to_numpy()
     if "ArrivalDateMonth" in X_test.columns:
         frame["ArrivalDateMonth"] = X_test["ArrivalDateMonth"].astype(str).to_numpy()
+    test_book = booking_dates_from_features(X_test)
+    if test_book is not None and test_book.notna().all():
+        frame["booking_month"] = test_book.dt.strftime("%Y-%m").to_numpy()
+    if "LeadTime" in X_test.columns:
+        lt = pd.to_numeric(X_test["LeadTime"], errors="coerce").fillna(-1.0)
+        frame["lead_time_bucket"] = pd.cut(
+            lt,
+            bins=[-np.inf, 0.5, 7.5, 30.5, 90.5, 180.5, np.inf],
+            labels=["0", "1-7", "8-30", "31-90", "91-180", ">180"],
+        ).astype(str)
     bands = pd.cut(
         frame["y_true"],
         bins=[-np.inf, 75, 125, 200, 500, np.inf],
@@ -3048,7 +4362,14 @@ def write_holdout_diagnostics(
     )
     frame["adr_band"] = bands.astype(str)
     slices: list[pd.DataFrame] = []
-    for key in ("adr_band", "ReservedRoomType", "MarketSegment", "ArrivalDateMonth"):
+    for key in (
+        "adr_band",
+        "ReservedRoomType",
+        "MarketSegment",
+        "ArrivalDateMonth",
+        "booking_month",
+        "lead_time_bucket",
+    ):
         if key not in frame.columns:
             continue
         grouped = (
@@ -3122,7 +4443,7 @@ def adr_zero_ablation(
             "n_zero_adr": float(int((y_all == 0).sum())),
             # Both arms now use the same chronological split as the main run, so
             # the ablation is comparable with it (audit C1).
-            "split_policy": "chronological_holdout",
+            "split_policy": "booking_date_holdout_with_checkout_embargo",
         }
     }
     for arm, mask in (("A_zero_excluded", y_all > 0), ("B_zero_included", y_all >= 0)):
@@ -3130,12 +4451,14 @@ def adr_zero_ablation(
         y = y_all.loc[mask].reset_index(drop=True)
         groups = groups_all[mask.to_numpy()]
         numeric_cols, categorical_cols = split_feature_types(X, feature_cols)
-        from hotel_booking.preprocessing.leakage import (
-            arrival_dates_from_features as _dates,
-        )
 
         train_idx, test_idx = group_holdout_indices(
-            groups, test_size=test_size, seed=seed, y=y, dates=_dates(X)
+            groups,
+            test_size=test_size,
+            seed=seed,
+            y=y,
+            dates=booking_dates_from_features(X),
+            checkout_dates=checkout_dates_from_features(X),
         )
         assert_disjoint_splits(groups[train_idx], groups[test_idx])
         X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
@@ -3198,17 +4521,229 @@ def winsorize_target(y: pd.Series, percentile: float = 99.9) -> pd.Series:
 # Entry point
 # ---------------------------------------------------------------------------
 
+def _print_split_audit(audit: dict[str, Any]) -> None:
+    """Print a concise structured summary of the holdout split and CV folds."""
+    h = audit.get("holdout") or {}
+    print(
+        f"[split-audit] cutoff={h.get('cutoff_booking_date')} | "
+        f"total={h.get('data_rows')} pre_cutoff_train={h.get('pre_cutoff_train_rows')} "
+        f"embargoed={h.get('embargoed_train_rows')} final_train={h.get('train_rows')} "
+        f"holdout={h.get('holdout_rows')}"
+    )
+    print(
+        f"[split-audit] train booking={h.get('train_window')} "
+        f"checkout={h.get('train_checkout_window')} | "
+        f"holdout booking={h.get('holdout_window')} "
+        f"checkout={h.get('holdout_checkout_window')}"
+    )
+    for f in audit.get("cv_folds") or []:
+        print(
+            f"[split-audit] fold={f['fold']} t_k={f['cutoff_booking_date']} "
+            f"pre={f['pre_embargo_train_rows']} emb={f['embargoed_train_rows']} "
+            f"train={f['train_rows']} val={f['val_rows']} "
+            f"chk_span={f.get('train_checkout_span_days')}d burn_in={f.get('burn_in_applied')} | "
+            f"tr_book={f['train_booking_min']}..{f['train_booking_max']} "
+            f"tr_chk={f['train_checkout_min']}..{f['train_checkout_max']} | "
+            f"va_book={f['val_booking_min']}..{f['val_booking_max']}"
+        )
+
+
+def _attach_booking_ledger_to_pipeline(
+    pipeline: Any,
+    booking_ledger: CausalBookingLedger | None,
+) -> None:
+    """Refresh pre-cutoff causal OTB ledger on cloned pipelines when OTB is enabled."""
+    if booking_ledger is None:
+        return
+    if hasattr(pipeline, "steps"):
+        for _, step in pipeline.steps:
+            _attach_booking_ledger_to_pipeline(step, booking_ledger)
+    if isinstance(pipeline, CausalBookingPaceTransformer):
+        pipeline.booking_ledger = booking_ledger
+    for attr in ("stage2_", "stage1_", "final_estimator_", "estimator", "model"):
+        inner = getattr(pipeline, attr, None)
+        if inner is not None and not isinstance(inner, type):
+            _attach_booking_ledger_to_pipeline(inner, booking_ledger)
+    for attr in ("estimators", "estimators_"):
+        members = getattr(pipeline, attr, None)
+        if isinstance(members, (list, tuple)):
+            for m in members:
+                est = m[1] if isinstance(m, tuple) and len(m) >= 2 else m
+                _attach_booking_ledger_to_pipeline(est, booking_ledger)
+    if hasattr(pipeline, "booking_ledger"):
+        pipeline.booking_ledger = booking_ledger
+
+
+@trace_stage
+def run_locked_holdout_evaluation(
+    *,
+    locked_model: str,
+    data_path: str | Path = str(default_data_path()),
+    mlflow_uri: str = DEFAULT_TRACKING_URI,
+    artifact_root: str = str(DEFAULT_ARTIFACT_DIR),
+    output_dir: str = str(default_output_dir()),
+    report_dir: str = str(default_report_dir()),
+    locked_artifact: str | Path | None = None,
+    locked_cv_mae: float | None = None,
+    locked_cv_std: float | None = None,
+    seed: int = SEED,
+    n_splits: int = 4,
+    min_train_checkout_days: int = 365,
+    use_otb: bool = True,
+    use_season_priors: bool = True,
+    recency_half_life_days: float | None = None,
+    drop_zero_adr: bool = True,
+) -> dict[str, Any]:
+    """Phase B single-shot evaluation of the locked CV #1 winner on the sealed holdout.
+
+    Fits the locked CV #1 pipeline fresh on the full post-embargo training set
+    and evaluates it exactly once on the sealed booking-date holdout.
+    """
+    import joblib
+
+    set_global_seed(seed)
+    os.environ["MLFLOW_TRACKING_URI"] = str(mlflow_uri)
+    print("=" * 70)
+    print(f"REGRESSION LOCKED HOLDOUT EVALUATION — {locked_model}")
+    print("=" * 70)
+
+    X, y, feature_cols = load_and_prepare_data(data_path, drop_zero_adr=drop_zero_adr)
+    X_train, X_test, y_train, y_test = split_data(X, y, seed=seed)
+    groups = train_groups(X, X_train)
+    audit = compute_split_audit(
+        X,
+        X_train,
+        X_test,
+        n_splits=n_splits,
+        min_train_checkout_days=min_train_checkout_days,
+        groups=groups,
+    )
+    _print_split_audit(audit)
+    audit_json, audit_csv = write_split_audit_reports(audit, report_dir)
+    pre_cutoff_ledger = build_pre_cutoff_pms_ledger(X, X_test) if use_otb else None
+
+    if locked_artifact is not None:
+        loaded = joblib.load(Path(locked_artifact))
+        pipeline = clone(loaded)
+        if use_otb and pre_cutoff_ledger is not None:
+            _attach_booking_ledger_to_pipeline(pipeline, pre_cutoff_ledger)
+        source_desc = str(locked_artifact)
+    else:
+        factories = available_model_factories()
+        if locked_model not in factories:
+            raise ValueError(
+                f"Locked model {locked_model!r} not in available factories and "
+                "no --locked-artifact path was supplied."
+            )
+        numeric_cols, categorical_cols = split_feature_types(X_train, feature_cols)
+        pipeline = make_pipeline(
+            factories[locked_model](),
+            numeric_cols,
+            categorical_cols,
+            model_name=locked_model,
+            use_otb=use_otb,
+            use_season_priors=use_season_priors,
+            booking_ledger=pre_cutoff_ledger,
+            recency_half_life_days=recency_half_life_days,
+        )
+        source_desc = f"factory:{locked_model}"
+
+    started = time.time()
+    pipeline.fit(X_train, y_train)
+    train_time = time.time() - started
+    in_sample_metrics = compute_train_metrics(pipeline, X_train, y_train)
+
+    started = time.time()
+    predictions = np.asarray(pipeline.predict(X_test), dtype="float64")
+    inference_time = time.time() - started
+    test_metrics = regression_metrics(y_test, predictions)
+
+    cv_summary: dict[str, float] = {}
+    if locked_cv_mae is not None:
+        cv_summary["mae_cv_mean"] = float(locked_cv_mae)
+    if locked_cv_std is not None:
+        cv_summary["mae_cv_std"] = float(locked_cv_std)
+
+    run_id = log_run(
+        stage=ExperimentStage.ENSEMBLE.value
+        if "voting" in locked_model.lower()
+        or "stacking" in locked_model.lower()
+        or "blending" in locked_model.lower()
+        else ExperimentStage.OPTIMIZED.value,
+        model_name=locked_model,
+        model_family=model_family_from_name(locked_model),
+        params={
+            "model": locked_model,
+            "locked_holdout": True,
+            "locked_source": source_desc,
+            "use_otb": use_otb,
+            "use_season_priors": use_season_priors,
+            "recency_half_life_days": recency_half_life_days,
+        },
+        cv_summary=cv_summary,
+        test_metrics=test_metrics,
+        in_sample_metrics=in_sample_metrics,
+        train_time_sec=train_time,
+        inference_time_sec=inference_time,
+        artifact=pipeline,
+        artifact_name=f"regression_{locked_model}_locked_holdout.joblib",
+        mlflow_uri=mlflow_uri,
+        artifact_root=artifact_root,
+    )
+
+    diag_path = write_holdout_diagnostics(locked_model, pipeline, X_test, y_test, report_dir)
+    locked_report = {
+        "locked_model": locked_model,
+        "locked_source": source_desc,
+        "run_id": run_id,
+        "cv_metrics": cv_summary,
+        "holdout_metrics": test_metrics,
+        "in_sample_metrics": in_sample_metrics,
+        "train_time_sec": float(train_time),
+        "inference_time_sec": float(inference_time),
+        "split_audit": audit,
+    }
+    locked_json = Path(report_dir) / "regression_locked_holdout.json"
+    locked_json.parent.mkdir(parents=True, exist_ok=True)
+    locked_json.write_text(json.dumps(locked_report, indent=2) + "\n", encoding="utf-8")
+
+    print(
+        f"[locked-holdout] {locked_model} | "
+        f"Holdout MAE={test_metrics['mae']:.4f} RMSE={test_metrics['rmse']:.4f} "
+        f"MedAE={test_metrics['medae']:.4f} R2={test_metrics['r2']:.4f} "
+        f"P95={test_metrics['p95_abs_error']:.4f}"
+    )
+    print(f"[locked-holdout] report -> {locked_json}")
+    return {
+        "locked_model": locked_model,
+        "run_id": run_id,
+        "holdout_metrics": test_metrics,
+        "in_sample_metrics": in_sample_metrics,
+        "split_audit": audit,
+        "paths": {
+            "locked_holdout_json": str(locked_json),
+            "holdout_diagnostics_csv": str(diag_path),
+            "split_audit_json": str(audit_json),
+            "split_audit_csv": str(audit_csv),
+        },
+    }
+
+
 def run_regression_pipeline(
     data_path: str | Path = str(default_data_path()),
     mlflow_uri: str = DEFAULT_TRACKING_URI,
     artifact_root: str = str(DEFAULT_ARTIFACT_DIR),
     output_dir: str = str(default_output_dir()),
     report_dir: str = str(default_report_dir()),
-    n_trials: int = 20,
+    n_trials: int = 30,
     timeout_sec: int = 900,
     seed: int = SEED,
-    n_splits: int = 5,
-    tuning_folds: int = 5,
+    n_splits: int = 4,
+    tuning_folds: int = 4,
+    min_train_checkout_days: int = 365,
+    use_otb: bool = True,
+    use_season_priors: bool = True,
+    recency_half_life_days: float | None = None,
     baseline_models: dict[str, Callable[..., Any]] | None = None,
     tuning_model_names: list[str] | None = None,
     run_ensemble: bool = True,
@@ -3221,32 +4756,19 @@ def run_regression_pipeline(
     duplicate_handling: str = "group_folds",
     stage: str = "all",
     quick: bool = False,
-    tune_top_k: int | None = 6,
+    tune_top_k: int | None = 7,
+    cv_only: bool = False,
+    resume: bool = False,
 ) -> dict[str, Any]:
-    """Run the complete regression pipeline and write the tracked reports.
-
-    Parameters
-    ----------
-    use_pca : bool
-        If True, apply PCA dimensionality reduction inside each CV fold (retain
-        *n_components* fraction of variance or number of components).
-    n_components : float or int
-        Passed to ``build_pca_transformer`` when *use_pca* is True. If float,
-        fraction of variance (e.g. 0.95). If int, absolute number of components.
-    use_select_k : bool
-        If True, apply SelectKBest feature selection inside each CV fold.
-    k : int
-        Number of top features to select when *use_select_k* is True.
-    """
+    """Run the complete regression pipeline and write the tracked reports."""
     # Step 0 — Lock every random source so runs are reproducible.
     set_global_seed(seed)
     print("=" * 70)
-    print("REGRESSION PIPELINE — ADR")
+    print("REGRESSION PIPELINE — ADR" + (" (CV-ONLY / HOLDOUT SEALED)" if cv_only else ""))
     print("=" * 70)
 
-    # Step 1 — Load H2, validate the schema, drop the target/leakage columns and
-    # (iteration A) the zero-ADR rows. ``drop_zero_adr=False`` runs iteration B;
-    # the ablation below always evaluates both arms side by side.
+    # Step 1 — Load H2, validate the schema, drop target/leakage columns and
+    # (iteration A) the zero-ADR rows.
     X, y, feature_cols = load_and_prepare_data(data_path, drop_zero_adr=drop_zero_adr)
     print(f"[data] rows={len(X)} features={len(feature_cols)} "
           f"ADR mean={y.mean():.2f} median={y.median():.2f} max={y.max():.2f}")
@@ -3254,13 +4776,20 @@ def run_regression_pipeline(
     # Step 2 — Hold out the evaluation split once; tuning never sees it again.
     X_train, X_test, y_train, y_test = split_data(X, y, seed=seed)
     groups = train_groups(X, X_train)
-    record_split_protocol(X_train, X_test)
-    print(f"[data] train={len(X_train)} test={len(X_test)}")
-    print(
-        f"[split] chronological holdout "
-        f"{SPLIT_PROTOCOL.get('train_window')} -> {SPLIT_PROTOCOL.get('holdout_window')}; "
-        "forward-chaining CV"
+    audit = compute_split_audit(
+        X,
+        X_train,
+        X_test,
+        n_splits=n_splits,
+        min_train_checkout_days=min_train_checkout_days,
+        groups=groups,
     )
+    _print_split_audit(audit)
+    audit_json, audit_csv = write_split_audit_reports(audit, report_dir)
+    print(f"[data] train={len(X_train)} test={len(X_test)}")
+
+    # Build non-target pre-cutoff PMS ledger (strictly booking_date < holdout cutoff).
+    pre_cutoff_ledger = build_pre_cutoff_pms_ledger(X, X_test) if use_otb else None
 
     # Step 3 — Baseline evaluation with the feature step
     baseline_result: dict[str, dict[str, Any]] = {}
@@ -3268,28 +4797,35 @@ def run_regression_pipeline(
     ensemble_results: dict[str, dict[str, Any]] = {}
     if stage not in {"all", "baseline", "optimize", "ensemble"}:
         raise ValueError(f"stage must be baseline|optimize|ensemble|all, got {stage!r}")
-    # The leaderboard reads runs from MLFLOW_TRACKING_URI (see
-    # ExperimentTracker.fetch_runs_df), not from the runner argument, so a
-    # --stage-only run would silently rank the wrong store. Point it at the
-    # store this invocation writes to.
     os.environ["MLFLOW_TRACKING_URI"] = str(mlflow_uri)
     do_baseline = stage in {"all", "baseline"}
-    # "ensemble" needs tuned bases: fall back to default-params bases from
-    # the baseline registry when no tuning ran in this invocation.
     do_optimize = stage in {"all", "optimize", "ensemble"}
     do_ensemble = stage in {"all", "ensemble"} and run_ensemble
     if quick:
-        # Smoke profile: at most three trials per family (still forward-
-        # chaining and group-disjoint).
         n_trials = max(1, min(int(n_trials), 3))
     if do_baseline:
         baseline_result = run_baseline(
-            X_train, X_test, y_train, y_test, feature_cols, mlflow_uri, artifact_root,
-            models=baseline_models, n_splits=n_splits, seed=seed, groups=groups,
+            X_train,
+            X_test,
+            y_train,
+            y_test,
+            feature_cols,
+            mlflow_uri,
+            artifact_root,
+            models=baseline_models,
+            n_splits=n_splits,
+            seed=seed,
+            groups=groups,
+            cv_only=cv_only,
+            min_train_checkout_days=min_train_checkout_days,
+            use_otb=use_otb,
+            use_season_priors=use_season_priors,
+            booking_ledger=pre_cutoff_ledger,
+            recency_half_life_days=recency_half_life_days,
+            resume=resume,
         )
 
-    # Step 4 — Optuna optimization. Default candidates come from the baseline
-    # leaderboard (top diverse families; slow forests / TrendResidual pruned).
+    # Step 4 — Optuna optimization.
     baseline_cv_mae = {
         name: float(info["cv_metrics"]["mae_cv_mean"])
         for name, info in baseline_result.items()
@@ -3300,34 +4836,72 @@ def run_regression_pipeline(
     if effective_tuning_names is None and do_optimize:
         effective_tuning_names = select_tuning_candidates(baseline_result, tune_top_k=tune_top_k)
         print(f"[tune] candidates (top-k={tune_top_k}): {effective_tuning_names}")
-    optuna_results = run_optimization(
-        X_train, X_test, y_train, y_test, feature_cols, mlflow_uri, artifact_root,
-        n_trials=n_trials, timeout_sec=timeout_sec,
-        model_names=effective_tuning_names, tuning_folds=tuning_folds,
-        cv_folds=n_splits, seed=seed, groups=groups,
-        use_pca=use_pca, n_components=n_components, use_select_k=use_select_k, k=k,
-        baseline_cv_mae=baseline_cv_mae or None,
-    ) if do_optimize else {}
+    optuna_results = (
+        run_optimization(
+            X_train,
+            X_test,
+            y_train,
+            y_test,
+            feature_cols,
+            mlflow_uri,
+            artifact_root,
+            n_trials=n_trials,
+            timeout_sec=timeout_sec,
+            model_names=effective_tuning_names,
+            tuning_folds=tuning_folds,
+            cv_folds=n_splits,
+            seed=seed,
+            groups=groups,
+            use_pca=use_pca,
+            n_components=n_components,
+            use_select_k=use_select_k,
+            k=k,
+            baseline_cv_mae=baseline_cv_mae or None,
+            cv_only=cv_only,
+            min_train_checkout_days=min_train_checkout_days,
+            use_otb=use_otb,
+            use_season_priors=use_season_priors,
+            booking_ledger=pre_cutoff_ledger,
+            recency_half_life_days=recency_half_life_days,
+            resume=resume,
+        )
+        if do_optimize
+        else {}
+    )
 
-    # Step 5 — Ensembles. Bases are the best-by-CV config per model across
-    # baseline and optimized runs, so a baseline winner (e.g. XGB 14.869)
-    # is never replaced by its worse tuned config or dropped.
+    # Step 5 — Ensembles.
     ensemble_bases = best_per_model_configs(baseline_result, optuna_results)
     if do_ensemble and not ensemble_bases and baseline_result:
         passed = {n: i for n, i in baseline_result.items() if i.get("status") != "FAILED"}
         ensemble_bases = _baseline_as_bases(passed)
     if do_ensemble and ensemble_bases:
         ensemble_results = run_ensembles(
-            X_train, X_test, y_train, y_test, feature_cols, mlflow_uri, artifact_root,
-            ensemble_bases, n_splits=n_splits, seed=seed, groups=groups
+            X_train,
+            X_test,
+            y_train,
+            y_test,
+            feature_cols,
+            mlflow_uri,
+            artifact_root,
+            ensemble_bases,
+            n_splits=n_splits,
+            seed=seed,
+            groups=groups,
+            cv_only=cv_only,
+            min_train_checkout_days=min_train_checkout_days,
+            use_otb=use_otb,
+            use_season_priors=use_season_priors,
+            booking_ledger=pre_cutoff_ledger,
+            recency_half_life_days=recency_half_life_days,
         )
 
-    # Step 6 — Sensitivity analysis
-    if run_sensitivity:
+    # Step 6 — Sensitivity analysis (skipped in --cv-only so holdout stays sealed)
+    if run_sensitivity and not cv_only:
         adr_zero_sensitivity(data_path, n_splits=3, seed=seed)
 
     # Step 7 — Rank every promoted run in this tracking store and write the
-    # tracked reports, then the holdout residual slices for the best model.
+    # tracked reports, then the holdout residual slices for the best model
+    # (unless holdout is sealed via cv_only=True).
     promoted, csv_path, md_path = generate_leaderboard(
         task="regression",
         primary_metric=PRIMARY_METRIC,
@@ -3336,23 +4910,28 @@ def run_regression_pipeline(
         report_dir=report_dir,
     )
     summary_path = write_summary_csv("regression", promoted, report_dir)
-    best_name, best_pipeline = _best_fitted_pipeline(
-        ensemble_results, optuna_results, baseline_result
-    )
-    if best_pipeline is not None:
-        write_holdout_diagnostics(best_name, best_pipeline, X_test, y_test, report_dir)
+    if not cv_only:
+        best_name, best_pipeline = _best_fitted_pipeline(
+            ensemble_results, optuna_results, baseline_result
+        )
+        if best_pipeline is not None:
+            write_holdout_diagnostics(best_name, best_pipeline, X_test, y_test, report_dir)
     print(f"[report] {csv_path}")
     print(f"[report] {md_path}")
     print(f"[report] {summary_path}")
+    print(f"[report] {audit_json}")
     print("REGRESSION PIPELINE COMPLETE")
     return {
         "baseline": baseline_result,
         "optimized": optuna_results,
         "optimization": optuna_results,
         "ensemble": ensemble_results,
+        "split_audit": audit,
         "paths": {
             "all_runs_csv": str(csv_path),
             "leaderboard_md": str(md_path),
             "summary_csv": str(summary_path),
+            "split_audit_json": str(audit_json),
+            "split_audit_csv": str(audit_csv),
         },
     }

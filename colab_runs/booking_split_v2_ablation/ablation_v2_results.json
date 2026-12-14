@@ -1,0 +1,405 @@
+{
+  "folds": [
+    {
+      "fold": 1,
+      "cutoff_booking_date": "2016-07-04",
+      "pre_embargo_train_rows": 41694,
+      "embargoed_train_rows": 10723,
+      "train_rows": 30971,
+      "val_rows": 2383,
+      "train_booking_min": "2014-10-17",
+      "train_booking_max": "2016-07-02",
+      "train_checkout_min": "2015-07-03",
+      "train_checkout_max": "2016-07-03",
+      "train_checkout_span_days": 366,
+      "min_train_checkout_days": 365,
+      "burn_in_applied": true,
+      "val_booking_min": "2016-07-04",
+      "val_booking_max": "2016-08-10",
+      "val_checkout_min": "2016-07-06",
+      "val_checkout_max": "2017-01-10"
+    },
+    {
+      "fold": 2,
+      "cutoff_booking_date": "2016-08-11",
+      "pre_embargo_train_rows": 44077,
+      "embargoed_train_rows": 9341,
+      "train_rows": 34736,
+      "val_rows": 2464,
+      "train_booking_min": "2014-10-17",
+      "train_booking_max": "2016-08-09",
+      "train_checkout_min": "2015-07-03",
+      "train_checkout_max": "2016-08-10",
+      "train_checkout_span_days": 404,
+      "min_train_checkout_days": 365,
+      "burn_in_applied": true,
+      "val_booking_min": "2016-08-11",
+      "val_booking_max": "2016-09-13",
+      "val_checkout_min": "2016-08-14",
+      "val_checkout_max": "2017-01-10"
+    },
+    {
+      "fold": 3,
+      "cutoff_booking_date": "2016-09-14",
+      "pre_embargo_train_rows": 46541,
+      "embargoed_train_rows": 7927,
+      "train_rows": 38614,
+      "val_rows": 2436,
+      "train_booking_min": "2014-10-17",
+      "train_booking_max": "2016-09-12",
+      "train_checkout_min": "2015-07-03",
+      "train_checkout_max": "2016-09-13",
+      "train_checkout_span_days": 438,
+      "min_train_checkout_days": 365,
+      "burn_in_applied": true,
+      "val_booking_min": "2016-09-14",
+      "val_booking_max": "2016-10-23",
+      "val_checkout_min": "2016-09-15",
+      "val_checkout_max": "2017-01-10"
+    },
+    {
+      "fold": 4,
+      "cutoff_booking_date": "2016-10-24",
+      "pre_embargo_train_rows": 48977,
+      "embargoed_train_rows": 4922,
+      "train_rows": 44055,
+      "val_rows": 2434,
+      "train_booking_min": "2014-10-17",
+      "train_booking_max": "2016-10-22",
+      "train_checkout_min": "2015-07-03",
+      "train_checkout_max": "2016-10-23",
+      "train_checkout_span_days": 478,
+      "min_train_checkout_days": 365,
+      "burn_in_applied": true,
+      "val_booking_min": "2016-10-24",
+      "val_booking_max": "2017-01-09",
+      "val_checkout_min": "2016-10-25",
+      "val_checkout_max": "2017-01-10"
+    }
+  ],
+  "results": [
+    {
+      "rung": "0a_v1_l2_baseline",
+      "description": "v1 22-feat L2 baseline on 4-fold burn-in split",
+      "model_name": "XGBRegressor",
+      "use_otb": false,
+      "use_season_priors": false,
+      "recency_half_life_days": null,
+      "mae_cv_mean": 18.985392689519955,
+      "mae_cv_std": 3.7590645827874627,
+      "rmse_cv_mean": 25.104846558001967,
+      "r2_cv_mean": 0.5187772529927586,
+      "fold_maes": [
+        17.2083,
+        15.2978,
+        18.194,
+        25.2415
+      ],
+      "time_sec": 15.69
+    },
+    {
+      "rung": "0a_v1_l2_baseline",
+      "description": "v1 22-feat L2 baseline on 4-fold burn-in split",
+      "model_name": "LGBMRegressor",
+      "use_otb": false,
+      "use_season_priors": false,
+      "recency_half_life_days": null,
+      "mae_cv_mean": 20.135624752684432,
+      "mae_cv_std": 3.382180970338283,
+      "rmse_cv_mean": 25.93896448946215,
+      "r2_cv_mean": 0.49272077011473003,
+      "fold_maes": [
+        16.8,
+        16.8157,
+        22.609,
+        24.3178
+      ],
+      "time_sec": 22.06
+    },
+    {
+      "rung": "0b_v1_l1_baseline",
+      "description": "v1 22-feat L1 baseline on 4-fold burn-in split",
+      "model_name": "XGBRegressor",
+      "use_otb": false,
+      "use_season_priors": false,
+      "recency_half_life_days": null,
+      "mae_cv_mean": 19.08808320963195,
+      "mae_cv_std": 3.7120313165978263,
+      "rmse_cv_mean": 25.40072699130218,
+      "r2_cv_mean": 0.5097509715222244,
+      "fold_maes": [
+        17.4555,
+        14.8254,
+        19.1285,
+        24.9429
+      ],
+      "time_sec": 12.32
+    },
+    {
+      "rung": "0b_v1_l1_baseline",
+      "description": "v1 22-feat L1 baseline on 4-fold burn-in split",
+      "model_name": "LGBMRegressor",
+      "use_otb": false,
+      "use_season_priors": false,
+      "recency_half_life_days": null,
+      "mae_cv_mean": 19.102372665156818,
+      "mae_cv_std": 2.800390706999229,
+      "rmse_cv_mean": 26.121283152868703,
+      "r2_cv_mean": 0.4942213356160532,
+      "fold_maes": [
+        20.3101,
+        15.2282,
+        18.0538,
+        22.8174
+      ],
+      "time_sec": 19.09
+    },
+    {
+      "rung": "1_plus_otb",
+      "description": "+ CausalBookingPaceTransformer (strictly < b gross OTB)",
+      "model_name": "XGBRegressor",
+      "use_otb": true,
+      "use_season_priors": false,
+      "recency_half_life_days": null,
+      "mae_cv_mean": 17.86015236941314,
+      "mae_cv_std": 2.1829799026231838,
+      "rmse_cv_mean": 24.489029061650463,
+      "r2_cv_mean": 0.5541462524910408,
+      "fold_maes": [
+        17.375,
+        15.1932,
+        17.5996,
+        21.2728
+      ],
+      "time_sec": 14.77
+    },
+    {
+      "rung": "1_plus_otb",
+      "description": "+ CausalBookingPaceTransformer (strictly < b gross OTB)",
+      "model_name": "LGBMRegressor",
+      "use_otb": true,
+      "use_season_priors": false,
+      "recency_half_life_days": null,
+      "mae_cv_mean": 18.022633898931907,
+      "mae_cv_std": 1.5894714560274779,
+      "rmse_cv_mean": 25.106755383929432,
+      "r2_cv_mean": 0.5386797937572756,
+      "fold_maes": [
+        19.0525,
+        15.5402,
+        17.793,
+        19.7048
+      ],
+      "time_sec": 26.6
+    },
+    {
+      "rung": "2_plus_season_priors",
+      "description": "+ SettledSeasonPriorTransformer (post-embargo priors)",
+      "model_name": "XGBRegressor",
+      "use_otb": true,
+      "use_season_priors": true,
+      "recency_half_life_days": null,
+      "mae_cv_mean": 18.28799133552142,
+      "mae_cv_std": 2.8572009875295294,
+      "rmse_cv_mean": 26.080230122182105,
+      "r2_cv_mean": 0.5050760667519578,
+      "fold_maes": [
+        23.2263,
+        16.5554,
+        16.4328,
+        16.9375
+      ],
+      "time_sec": 19.56
+    },
+    {
+      "rung": "2_plus_season_priors",
+      "description": "+ SettledSeasonPriorTransformer (post-embargo priors)",
+      "model_name": "LGBMRegressor",
+      "use_otb": true,
+      "use_season_priors": true,
+      "recency_half_life_days": null,
+      "mae_cv_mean": 19.231060830074583,
+      "mae_cv_std": 3.197243298378036,
+      "rmse_cv_mean": 27.36034032508608,
+      "r2_cv_mean": 0.45550605186963333,
+      "fold_maes": [
+        24.7492,
+        17.7945,
+        17.0377,
+        17.3428
+      ],
+      "time_sec": 34.48
+    },
+    {
+      "rung": "3a_plus_log_trend",
+      "description": "+ LogTrendDetrendedRegressor (YoY log trend + L1 GBDT)",
+      "model_name": "LogTrendXGBRegressor",
+      "use_otb": true,
+      "use_season_priors": true,
+      "recency_half_life_days": null,
+      "mae_cv_mean": 18.58430382911324,
+      "mae_cv_std": 1.319734940312234,
+      "rmse_cv_mean": 25.6659510112697,
+      "r2_cv_mean": 0.518465643644853,
+      "fold_maes": [
+        19.4911,
+        19.7085,
+        16.3817,
+        18.7559
+      ],
+      "time_sec": 54.18
+    },
+    {
+      "rung": "3a_plus_log_trend",
+      "description": "+ LogTrendDetrendedRegressor (YoY log trend + L1 GBDT)",
+      "model_name": "LogTrendLGBMRegressor",
+      "use_otb": true,
+      "use_season_priors": true,
+      "recency_half_life_days": null,
+      "mae_cv_mean": 18.860636986916994,
+      "mae_cv_std": 1.0739918926514478,
+      "rmse_cv_mean": 25.46560694908589,
+      "r2_cv_mean": 0.525071553451492,
+      "fold_maes": [
+        19.9178,
+        18.7359,
+        17.1603,
+        19.6285
+      ],
+      "time_sec": 71.48
+    },
+    {
+      "rung": "3b_recency_270d",
+      "description": "+ Exponential recency half_life=270d",
+      "model_name": "XGBRegressor",
+      "use_otb": true,
+      "use_season_priors": true,
+      "recency_half_life_days": 270.0,
+      "mae_cv_mean": 18.45883355235925,
+      "mae_cv_std": 2.4098278202734944,
+      "rmse_cv_mean": 26.133977612444816,
+      "r2_cv_mean": 0.5037332567154535,
+      "fold_maes": [
+        22.5264,
+        16.2812,
+        17.2342,
+        17.7936
+      ],
+      "time_sec": 19.72
+    },
+    {
+      "rung": "3b_recency_365d",
+      "description": "+ Exponential recency half_life=365d",
+      "model_name": "XGBRegressor",
+      "use_otb": true,
+      "use_season_priors": true,
+      "recency_half_life_days": 365.0,
+      "mae_cv_mean": 18.260891174705705,
+      "mae_cv_std": 2.544913070836695,
+      "rmse_cv_mean": 26.021433010982186,
+      "r2_cv_mean": 0.5072760823850976,
+      "fold_maes": [
+        22.5501,
+        15.9385,
+        16.9759,
+        17.579
+      ],
+      "time_sec": 21.92
+    },
+    {
+      "rung": "3b_recency_540d",
+      "description": "+ Exponential recency half_life=540d",
+      "model_name": "XGBRegressor",
+      "use_otb": true,
+      "use_season_priors": true,
+      "recency_half_life_days": 540.0,
+      "mae_cv_mean": 18.25328257410788,
+      "mae_cv_std": 3.0425929972161616,
+      "rmse_cv_mean": 26.111178812719064,
+      "r2_cv_mean": 0.5039788299201475,
+      "fold_maes": [
+        23.5077,
+        16.1228,
+        16.6566,
+        16.726
+      ],
+      "time_sec": 20.12
+    },
+    {
+      "rung": "3b_recency_365d",
+      "description": "+ Exponential recency half_life=365d",
+      "model_name": "LGBMRegressor",
+      "use_otb": true,
+      "use_season_priors": true,
+      "recency_half_life_days": 365.0,
+      "mae_cv_mean": 18.564154711147186,
+      "mae_cv_std": 2.7900966786533052,
+      "rmse_cv_mean": 26.645233771289938,
+      "r2_cv_mean": 0.4847033386573508,
+      "fold_maes": [
+        23.3825,
+        17.2997,
+        16.8505,
+        16.7238
+      ],
+      "time_sec": 40.89
+    },
+    {
+      "rung": "3c_log_trend_recency_365d",
+      "description": "+ LogTrend + recency half_life=365d",
+      "model_name": "LogTrendXGBRegressor",
+      "use_otb": true,
+      "use_season_priors": true,
+      "recency_half_life_days": 365.0,
+      "mae_cv_mean": 18.148691391656342,
+      "mae_cv_std": 1.013238517777761,
+      "rmse_cv_mean": 24.88112294280864,
+      "r2_cv_mean": 0.5471213814712537,
+      "fold_maes": [
+        18.9399,
+        18.4411,
+        16.422,
+        18.7918
+      ],
+      "time_sec": 53.31
+    },
+    {
+      "rung": "4_pseudohuber_or_huber",
+      "description": "+ PseudoHuber / Huber objective vs L1",
+      "model_name": "XGBRegressor",
+      "use_otb": true,
+      "use_season_priors": true,
+      "recency_half_life_days": null,
+      "mae_cv_mean": 4105.68875629311,
+      "mae_cv_std": 531.505643337831,
+      "rmse_cv_mean": 4105.862570529189,
+      "r2_cv_mean": -12782.069506935284,
+      "fold_maes": [
+        3440.4063,
+        3829.9052,
+        4285.9347,
+        4866.5088
+      ],
+      "time_sec": 15.3
+    },
+    {
+      "rung": "4_pseudohuber_or_huber",
+      "description": "+ PseudoHuber / Huber objective vs L1",
+      "model_name": "LGBMRegressor",
+      "use_otb": true,
+      "use_season_priors": true,
+      "recency_half_life_days": null,
+      "mae_cv_mean": 17.941381706672924,
+      "mae_cv_std": 2.4304551778954155,
+      "rmse_cv_mean": 25.246816826143323,
+      "r2_cv_mean": 0.5373307275284189,
+      "fold_maes": [
+        22.1475,
+        16.4238,
+        16.497,
+        16.6973
+      ],
+      "time_sec": 31.93
+    }
+  ]
+}

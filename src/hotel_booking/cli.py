@@ -81,6 +81,51 @@ def _add_pipeline_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Skip the ensemble/consensus stage.",
     )
+    parser.add_argument(
+        "--cv-only",
+        action="store_true",
+        help="Regression: seal holdout completely (evaluate CV only, never touch holdout).",
+    )
+    parser.add_argument(
+        "--locked-model",
+        type=str,
+        default=None,
+        help="Regression Phase B: evaluate this single locked CV #1 model once on sealed holdout.",
+    )
+    parser.add_argument(
+        "--locked-artifact",
+        type=str,
+        default=None,
+        help="Optional .joblib path for --locked-model to clone and refit on post-embargo train.",
+    )
+    parser.add_argument(
+        "--n-splits",
+        type=int,
+        default=4,
+        help="Regression forward-chaining CV folds (default: 4).",
+    )
+    parser.add_argument(
+        "--min-train-checkout-days",
+        type=int,
+        default=365,
+        help="Regression Fold-1 minimum checkout span in days (default: 365).",
+    )
+    parser.add_argument(
+        "--no-otb",
+        action="store_true",
+        help="Disable CausalBookingPaceTransformer OTB features.",
+    )
+    parser.add_argument(
+        "--no-season-priors",
+        action="store_true",
+        help="Disable SettledSeasonPriorTransformer features.",
+    )
+    parser.add_argument(
+        "--recency-half-life",
+        type=float,
+        default=None,
+        help="Optional exponential recency weighting half-life in days.",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -187,6 +232,14 @@ def _handle_run(args: argparse.Namespace) -> int:
         stage=args.stage,
         quick=args.quick,
         tune_top_k=args.tune_top_k if args.tune_top_k and args.tune_top_k > 0 else None,
+        cv_only=args.cv_only,
+        locked_model=args.locked_model,
+        locked_artifact=args.locked_artifact,
+        n_splits=args.n_splits,
+        min_train_checkout_days=args.min_train_checkout_days,
+        use_otb=not args.no_otb,
+        use_season_priors=not args.no_season_priors,
+        recency_half_life_days=args.recency_half_life,
     )
 
     # A missing dataset is a user error (exit 2), not a crash.

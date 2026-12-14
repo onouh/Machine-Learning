@@ -27,6 +27,7 @@ from hotel_booking.preprocessing.leakage import (
     PREDICTOR_FEATURE_COLUMNS,
     TARGET_ENCODED_COLUMNS,
     BlockVarianceBalancer,
+    CausalBookingPaceTransformer,
     FeatureEngineeringTransformer,
     FoldSafeTargetEncoder,
     ForwardChainingSplit,
@@ -34,6 +35,7 @@ from hotel_booking.preprocessing.leakage import (
     NativeCategoricalEncoder,
     NativeToCatBoostText,
     QuantileClipper,
+    SettledSeasonPriorTransformer,
     arrival_dates_from_features,
     near_duplicate_groups,
 )
@@ -46,6 +48,7 @@ from hotel_booking.regression.runner import (
     DetrendedGBDTRegressor,
     L1SimplexBlender,
     LogTargetRegressor,
+    LogTrendDetrendedRegressor,
     MedianVotingRegressor,
     ShrunkL1SimplexBlender,
     TrimmedMeanVotingRegressor,
@@ -118,10 +121,14 @@ def _synthetic_frame(n_rows: int = 180, seed: int = 42) -> pd.DataFrame:
 def _chronological_frame(n_rows: int = 240, seed: int = 7) -> pd.DataFrame:
     """Create a synthetic frame with ordered arrival dates across 2015-2017."""
     frame = _synthetic_frame(n_rows=n_rows, seed=seed)
+    rng = np.random.default_rng(seed + 1)
     dates = pd.date_range("2015-07-01", periods=n_rows, freq="3D")
     frame["ArrivalDateYear"] = dates.year
     frame["ArrivalDateMonth"] = dates.strftime("%B")
     frame["ArrivalDateDayOfMonth"] = dates.day
+    # Keep LeadTime moderate relative to the synthetic date span so post-embargo
+    # training splits remain well-populated on 150-row test frames.
+    frame["LeadTime"] = rng.integers(0, 30, n_rows)
     return frame
 
 
@@ -142,14 +149,21 @@ class TestSplitDisjointnessAndChronology:
         X_train, X_test, y_train, y_test = split_data(X, y, test_size=0.2, seed=42)
 
         assert set(X_train.index).isdisjoint(set(X_test.index))
-        assert len(X_train) + len(X_test) == len(X)
+        assert len(X_train) + len(X_test) <= len(X)
         assert len(y_train) == len(X_train)
         assert len(y_test) == len(X_test)
 
-        train_dates = arrival_dates_from_features(X_train)
-        test_dates = arrival_dates_from_features(X_test)
-        assert train_dates is not None and test_dates is not None
-        assert train_dates.max() < test_dates.min()
+        from hotel_booking.preprocessing.leakage import (
+            booking_dates_from_features,
+            checkout_dates_from_features,
+        )
+
+        train_book = booking_dates_from_features(X_train)
+        test_book = booking_dates_from_features(X_test)
+        train_chk = checkout_dates_from_features(X_train)
+        assert train_book is not None and test_book is not None and train_chk is not None
+        assert train_book.max() < test_book.min()
+        assert train_chk.max() < test_book.min()
 
         groups = near_duplicate_groups(X)
         train_grp = set(np.unique(groups[X.index.get_indexer(X_train.index)]))
@@ -186,6 +200,12 @@ class TestUnfittedGuards:
 
         with pytest.raises(NotFittedError):
             FeatureEngineeringTransformer().transform(X)
+        with pytest.raises(NotFittedError):
+            CausalBookingPaceTransformer().transform(X)
+        with pytest.raises(NotFittedError):
+            SettledSeasonPriorTransformer().transform(X)
+        with pytest.raises(NotFittedError):
+            LogTrendDetrendedRegressor().predict(X)
         with pytest.raises(NotFittedError):
             FoldSafeTargetEncoder().transform(X)
         with pytest.raises(NotFittedError):
@@ -632,7 +652,13 @@ class TestIteration4LeakageGuards:
 
         for model_obj, is_winsorized in ((bare_mlp, False), (winsor_mlp, True)):
             pipe_a = make_pipeline(model_obj, num_cols, cat_cols, model_name="MLPRegressor")
-            assert list(pipe_a.named_steps) == ["features", "preprocessor", "regressor"]
+            assert list(pipe_a.named_steps) == [
+                "features",
+                "otb_pace",
+                "season_priors",
+                "preprocessor",
+                "regressor",
+            ]
             assert "native_cat" not in pipe_a.named_steps
             with pytest.raises(NotFittedError):
                 pipe_a.predict(X_probe)
@@ -791,18 +817,25 @@ class TestIteration4LeakageGuards:
 
 
 class TestPhaseBProductionWiring:
-    def test_promoted_factories_registered_and_catboost_excluded_from_tuning(self) -> None:
+    def test_promoted_factories_registered_and_catboost_included_in_tuning(self) -> None:
         factories = available_model_factories()
         if "XGBRegressor" in factories:
             assert {
                 "LogXGBRegressor",
+                "LogXGBL1Regressor",
                 "LogXGBTE100Regressor",
+                "LogTrendXGBRegressor",
                 "DetrendedXGBRegressor",
                 "DetrendedXGBPHubRegressor",
             }.issubset(factories)
         if "LGBMRegressor" in factories:
-            assert {"LogLGBMRegressor", "DetrendedLGBMRegressor"}.issubset(factories)
-        assert "CatBoostRegressor" not in TUNING_ORDER
+            assert {"LogLGBMRegressor", "LogTrendLGBMRegressor", "DetrendedLGBMRegressor"}.issubset(
+                factories
+            )
+        if "CatBoostRegressor" in factories:
+            assert "LogTrendCatBoostRegressor" in factories
+        assert "CatBoostRegressor" in TUNING_ORDER
+        assert "LogTrendXGBRegressor" in TUNING_ORDER
         picked = select_tuning_candidates(
             {
                 "CatBoostRegressor": {"cv_metrics": {"mae_cv_mean": 10.0}},
@@ -811,7 +844,8 @@ class TestPhaseBProductionWiring:
             tune_top_k=4,
             available=factories,
         )
-        assert "CatBoostRegressor" not in picked
+        if "CatBoostRegressor" in factories:
+            assert "CatBoostRegressor" in picked
 
     def test_log_xgb_te100_auto_target_encoding_and_canary(self) -> None:
         pytest.importorskip("xgboost")

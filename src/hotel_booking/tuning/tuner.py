@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
@@ -173,6 +174,12 @@ class OptunaTuner:
 
             self.pruner = MedianPruner()
 
+        # Ensure SQLite parent directory exists (e.g., when running outside repo root).
+        if self.storage_uri and self.storage_uri.startswith("sqlite:///"):
+            raw_db = self.storage_uri.removeprefix("sqlite:///").split("?", 1)[0]
+            if raw_db and raw_db != ":memory:":
+                Path(raw_db).parent.mkdir(parents=True, exist_ok=True)
+
         study = optuna.create_study(
             study_name=study_name,
             direction=direction,
@@ -288,7 +295,17 @@ class OptunaTuner:
 
             return score
 
-        except Exception:
+        except Exception as exc:
+            import optuna
+
+            if isinstance(exc, optuna.TrialPruned):
+                if child is not None:
+                    try:
+                        child.log_metric("pruned", 1.0)
+                        child.log_metric("duration_sec", time.time() - t0)
+                    except Exception:
+                        pass
+                raise
             # Prune / penalize rather than crash the study, but never silently:
             # a mis-specified objective must be visible in the logs.
             import logging

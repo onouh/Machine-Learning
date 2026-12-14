@@ -498,7 +498,9 @@ def write_task_report(
             f"holdout {params.get('holdout_rows', '—')})",
         ),
         (
-            "Arrival windows",
+            "Booking windows"
+            if str(params.get("split_policy", "")).startswith("booking_date")
+            else "Arrival windows",
             f"train `{params.get('train_window', '—')}`, "
             f"holdout `{params.get('holdout_window', '—')}`",
         ),
@@ -930,12 +932,19 @@ def _compute_baseline_deltas(
 _PROTOCOL_KEYS: tuple[tuple[str, str], ...] = (
     ("split_policy", "Split policy"),
     ("cv_policy", "CV policy"),
+    ("cv_n_splits", "CV folds"),
+    ("min_train_checkout_days", "Burn-in min checkout span (days)"),
     ("grouping", "Duplicate grouping"),
+    ("cutoff_booking_date", "Holdout booking cutoff"),
     ("data_rows", "Rows evaluated"),
-    ("train_rows", "Training rows"),
+    ("pre_cutoff_train_rows", "Pre-cutoff train rows"),
+    ("embargoed_train_rows", "Embargoed train rows (checkout >= cutoff)"),
+    ("train_rows", "Training rows (post-embargo)"),
     ("holdout_rows", "Holdout rows"),
-    ("train_window", "Training arrival window"),
-    ("holdout_window", "Holdout arrival window"),
+    ("train_window", "Training window"),
+    ("train_checkout_window", "Training checkout window"),
+    ("holdout_window", "Holdout window"),
+    ("holdout_checkout_window", "Holdout checkout window"),
 )
 
 
