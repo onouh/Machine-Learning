@@ -50,3 +50,16 @@ vercel deploy --cwd deploy/vercel
 The ASGI entry point in `deploy/vercel/api/workbench.py` sets hosted mode.
 Deploy only the prepared directory. A fresh checkout needs the preparation
 step before deployment.
+
+The Vercel project points at the repository root. The root `vercel.json`
+skips automatic Git deployments on `main` and the two workbench PR branches.
+A root build would serve the repository without the ASGI function. Publish
+the prepared package explicitly with `vercel deploy --cwd deploy/vercel --prod`
+when releasing the app.
+
+Hosted uploads and downloads travel through the active Streamlit session.
+The browser saves each export locally so another Vercel worker never has to
+look up a temporary file. To check the hosted flow, start the staged app
+with `uvicorn api.workbench:app` from `deploy/vercel` and test each task's
+rankings and report downloads. In Live Inference, upload the matching CSV
+template, score the three examples and download the results.
