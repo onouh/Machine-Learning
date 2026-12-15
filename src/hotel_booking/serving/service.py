@@ -130,10 +130,13 @@ DEMO_MODELS: dict[str, list[tuple[str, str, float]]] = {
 
 def demo_artifacts(task: str | None = None) -> list[ModelArtifact]:
     artifacts: list[ModelArtifact] = []
+    summaries = build_demo_reports_bundle()["summaries"]
     for name, models in DEMO_MODELS.items():
         if task and name != task:
             continue
-        for rank, (model, stage, _) in enumerate(models, start=1):
+        ranked = {(r.model_name, r.stage): r for r in summaries[name].itertuples()}
+        for model, stage, _ in models:
+            row = ranked[model, stage]
             artifacts.append(
                 ModelArtifact(
                     model_id=f"{name}/{model}/{stage}",
@@ -142,8 +145,10 @@ def demo_artifacts(task: str | None = None) -> list[ModelArtifact]:
                     stage=stage,
                     path=Path("(demo)"),
                     source="demo",
-                    rank=rank,
+                    rank=row.rank,
                     primary_metric_name=PRIMARY_METRIC_BY_TASK[name],
+                    primary_metric_cv=row.primary_value,
+                    primary_metric_holdout=row.holdout_value,
                     decision_threshold=0.40 if name == "classification" else None,
                     extra_metadata={"is_demo": True},
                 )
@@ -249,9 +254,12 @@ class InferenceService:
             if ref in {artifact.model_id, str(artifact.path)}:
                 return artifact
         lowered = ref.lower()
+        if lowered.endswith("/tuned"):
+            lowered = lowered[:-6] + "/optimized"
         matches = [
             a for a in artifacts
             if lowered in {
+                a.model_id.lower(),
                 a.model_name.lower(),
                 f"{a.model_name}/{a.stage}".lower(),
                 a.path.name.lower(),

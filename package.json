@@ -1,0 +1,9 @@
+{
+  "name": "hotel-booking-ml-ui",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Frontend assets for the Hotel Booking ML Streamlit workbench",
+  "dependencies": {
+    "thinking-orbs": "^0.3.2"
+  }
+}

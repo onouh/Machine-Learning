@@ -173,6 +173,14 @@ def build_parser() -> argparse.ArgumentParser:
     verify = subparsers.add_parser("verify", help="Verify the MLflow store is reachable.")
     verify.add_argument("--uri", default=DEFAULT_MLFLOW_URI, help="MLflow tracking URI.")
 
+    from hotel_booking.serving.cli_app import add_infer_arguments
+
+    infer = subparsers.add_parser(
+        "infer",
+        help="Run interactive or JSON live-data inference and model comparison.",
+    )
+    add_infer_arguments(infer)
+
     return parser
 
 
@@ -190,6 +198,10 @@ def main() -> int:
         return _handle_eda(args)
     if args.command == "verify":
         return _verify_mlflow(args.uri)
+    if args.command == "infer":
+        from hotel_booking.serving.cli_app import handle_infer_args
+
+        return handle_infer_args(args)
     return 0
 
 

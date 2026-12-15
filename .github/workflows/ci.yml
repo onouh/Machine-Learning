@@ -25,8 +25,16 @@ jobs:
       - name: Install project and development tools
         run: python -m pip install -r requirements.txt
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install workbench assets
+        run: npm ci --ignore-scripts
+
       - name: Run tests
         run: pytest
 
       - name: Run lint
-        run: ruff check src tests main.py app.py
+        run: ruff check src tests main.py app.py scripts/infer_cli.py scripts/ci_run_models.py scripts/prepare_vercel.py deploy/vercel/api

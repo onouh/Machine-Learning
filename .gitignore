@@ -101,3 +101,8 @@ bun.lock
 repo_sync_iter*.tar.gz
 *.tar.gz
 *.pid
+
+# Vercel CLI metadata and generated deployment inputs
+.vercel/
+deploy/vercel/bundle/
+deploy/vercel/.streamlit/
