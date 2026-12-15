@@ -15,7 +15,7 @@ dependencies = [
     "pandas>=2.2",
     "PyYAML>=6.0",
     "scikit-learn>=1.5",
-    "streamlit>=1.35",
+    "streamlit>=1.66",
 ]
 
 [project.optional-dependencies]
@@ -40,3 +40,6 @@ target-version = "py314"
 
 [tool.ruff.lint]
 select = ["E", "F", "I"]
+
+[tool.setuptools.package-data]
+"hotel_booking.ui" = ["workbench.css"]

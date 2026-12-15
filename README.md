@@ -8,6 +8,8 @@ A reproducible Python project for the City Hotel H2 booking dataset. The planned
 - The assignment's City Hotel `H2.csv` dataset, placed locally at `data/raw/H2.csv`.
 - Git for the required repository history and collaboration workflow.
 
+[Open the hosted workbench](https://city-hotel-ml-workbench.vercel.app) or [run the GUI locally](docs/workbench.md).
+
 ## Setup
 
 Create and activate a virtual environment, then install the project and development checks:
