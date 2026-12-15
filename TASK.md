@@ -1,6 +1,6 @@
 # Project Tasks
 
-Status: repository scaffold, data profiling/validation, CLI, Streamlit analysis shell, and focused CI checks are implemented. Modeling, experiments, and prediction/application functionality remain future work.
+Status: repository scaffold, data profiling/validation, CLI, Streamlit analysis shell, focused CI checks, and the three modelling tracks (regression, classification, clustering) are implemented, with tracked leaderboards and per-run artifacts. The leakage remediation from `reports/audit_report.md` is applied in `src/` (chronological splits, MAE/PR-AUC selection, coverage-gated clustering, no de-duplicated holdout scoring). A prediction/serving application remains future work.
 
 ## Milestone 1 — data preparation and baseline experiments
 
@@ -17,12 +17,12 @@ Status: repository scaffold, data profiling/validation, CLI, Streamlit analysis 
 
 ## Milestone 2 — complete system
 
-- [ ] Compare at least three regression models and three classification models, each baseline and tuned.
-- [ ] Compare at least three clustering algorithms, each baseline and optimized using unsupervised criteria.
+- [x] Compare at least three regression models and three classification models, each baseline and tuned.
+- [x] Compare at least three clustering algorithms, each baseline and optimized using unsupervised criteria.
 - [ ] Complete PCA explained-variance analysis and required supervised comparisons; compare original, PCA, and LDA representations for a classifier.
-- [ ] Record search spaces, optimization metrics, best configurations, validation results, test results, and training times.
+- [x] Record search spaces, optimization metrics, best configurations, validation results, test results, and training times.
 - [ ] Interpret clusters and produce required visualizations; sample hierarchical clustering/dendrogram work where justified by scale.
-- [ ] Select final regression and classification models using documented criteria.
+- [x] Select final regression and classification models using documented criteria.
 - [ ] Save reusable fitted preprocessing/model pipelines locally and verify inference loads them without retraining.
 - [ ] Complete CLI commands for analysis, training, tuning, evaluation, clustering, and predictions.
 - [ ] Complete Streamlit views for dataset analysis, model comparisons/tuning, ADR and cancellation prediction, and clustering.

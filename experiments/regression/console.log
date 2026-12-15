@@ -1,0 +1,32 @@
+[data] rows=78122 features=23 train=62430 holdout=15692
+[split] holdout arrival window 2017-04-27 -> 2017-08-31
+[split] train   arrival window 2015-07-01 -> 2017-04-26
+[cv] 3 expanding folds: [(31214, 10405), (41619, 10405), (52024, 10406)]
+[fit] Dummy(mean)
+  CV MAE 26.756 +/- 3.883 | holdout MAE 37.019 RMSE 50.462 R2 -0.6535
+[fit] Ridge
+  CV MAE 15.643 +/- 0.932 | holdout MAE 17.720 RMSE 24.341 R2 0.6153
+[fit] ElasticNet
+  CV MAE 18.741 +/- 1.960 | holdout MAE 23.758 RMSE 32.757 R2 0.3033
+[fit] RandomForest
+  CV MAE 15.608 +/- 1.224 | holdout MAE 19.349 RMSE 26.500 R2 0.5440
+[fit] LightGBM
+  CV MAE 16.585 +/- 0.988 | holdout MAE 17.713 RMSE 25.896 R2 0.5646
+[fit] LightGBM_log_target
+  CV MAE 16.320 +/- 1.722 | holdout MAE 18.824 RMSE 25.602 R2 0.5744
+[fit] LightGBM+SelectKBest
+  CV MAE 21.602 +/- 1.818 | holdout MAE 18.190 RMSE 26.879 R2 0.5309
+[tune] LightGBM, 8 Optuna trials on 3 folds
+  best CV MAE 15.798 params={'n_estimators': 350, 'learning_rate': 0.021962256150304792, 'num_leaves': 54, 'min_child_samples': 18, 'colsample_bytree': 0.5325257964926398, 'subsample': 0.9795542149013333, 'reg_lambda': 14.230243744913723}
+  holdout MAE 18.409 RMSE 25.389
+[select] RandomForest by CV mean MAE
+[importance] top 5 on validation folds:
+  ReservedRoomType             +4.559 ADR MAE
+  Agent                        +4.253 ADR MAE
+  LeadTime                     +2.165 ADR MAE
+  Meal                         +2.063 ADR MAE
+  ArrivalDateWeekNumber        +1.998 ADR MAE
+[sensitivity] refitting the selected family on the ADR >= 0 population
+  zero-ADR-included holdout MAE 18.484 (n=16067)
+[done] wrote /Users/ONouh/Downloads/Project/Machine-Learning/experiments/regression/results and /Users/ONouh/Downloads/Project/Machine-Learning/experiments/regression/summary.md
+EXIT=0

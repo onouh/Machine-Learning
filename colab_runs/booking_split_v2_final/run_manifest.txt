@@ -1,0 +1,8 @@
+stamp=20261214T104520Z
+stage=all quick=False n_trials=30 n_splits=4 min_train_checkout_days=365 use_otb=True use_season_priors=False recency_half_life=365.0 tune_top_k=7 resume=False cv_only=False locked_model=LogLGBMRegressor
+data_path=/content/repo/data/raw/H2.csv rows=79330 columns=31
+mlflow_uri=sqlite:////content/runs/booking_split_v2_final/mlflow.db
+output_root=/content/runs/booking_split_v2_final
+repo_url= branch=
+env={'python': '3.13.18', 'platform': 'Linux-6.6.159+-x86_64-with-glibc2.39', 'cpu_count': 2, 'torch_cuda': True, 'torch_device': 'Tesla T4', 'nvidia_smi': 'Tesla T4'}
+note=Zip this folder's contents (reports/, outputs/, mlartifacts/, mlflow.db) back to your machine before the runtime disconnects.

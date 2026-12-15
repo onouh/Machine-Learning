@@ -1,0 +1,44 @@
+=== START ablation_iter5 2026-12-12T04:51:04Z ===
+Iteration 5 CV-Only Polish | X_train=62430 | cuda=True | holdout=SEALED
+
+=== ITERATION 5 BASE CANDIDATES (Full-Fold CV, Log-Duan + Detrended) ===
+Config                                 | CV MAE           | F1    F2    F3    F4    F5     | InMAE (Ratio)   | RMSE      | Time
+----------------------------------------------------------------------------------------------------------------------------------
+/usr/local/lib/python3.13/dist-packages/xgboost/core.py:569: UserWarning: [04:51:21] WARNING: /__w/xgboost/xgboost/src/common/error_msg.cc:62: Falling back to prediction using DMatrix due to mismatched devices. This might lead to higher memory usage and slower performance. XGBoost is running on: cuda:0, while the input data is on: cpu.
+Potential solutions:
+- Use a data structure that matches the device ordinal in the booster.
+- Set the device for booster before call to inplace_predict.
+
+This warning will only be shown once.
+
+  return func(**kwargs)
+LogXGB_L2_d6_mc20_n600                 | 14.380 +/- 2.267 | 14.24 18.62 13.42 13.78 11.84  | in= 5.39 (2.67x) | rmse=27.55 |  23.6s
+LogXGB_L2_d6_mc20_n600_te100           | 14.541 +/- 2.409 | 14.39 18.98 13.91 13.77 11.65  | in= 5.92 (2.46x) | rmse=27.77 |  27.7s
+LogLGBM_L2_l63_mc50_n500               | 15.263 +/- 5.091 | 13.02 25.27 13.90 13.06 11.06  | in= 4.67 (3.27x) | rmse=28.90 |  57.6s
+LogCatBoost_GPU_L2_d6_i800             | 15.893 +/- 6.047 | 13.01 27.86 13.96 13.33 11.30  | in= 7.70 (2.07x) | rmse=29.45 | 151.3s
+DetrendedLGBM_Huber_te100              | 14.711 +/- 1.868 | 15.94 16.74 14.20 15.31 11.36  | in= 6.65 (2.21x) | rmse=27.43 | 156.6s
+DetrendedLGBM_Huber_te100_L1_strong    | 14.850 +/- 2.040 | 16.17 16.79 14.03 16.04 11.22  | in= 6.65 (2.23x) | rmse=27.55 | 165.6s
+DetrendedXGB_Huber_te100_L1            | 14.921 +/- 2.459 | 15.92 16.79 13.21 17.67 11.01  | in= 5.94 (2.51x) | rmse=27.50 | 146.0s
+DetrendedXGB_Huber_te100_PHub          | 15.306 +/- 2.371 | 16.96 15.80 14.31 18.16 11.31  | in= 5.70 (2.68x) | rmse=28.00 | 145.8s
+
+=== ITERATION 5 ENSEMBLES (Zero-Overhead Balanced Pools) ===
+Config                                 | CV MAE           | F1    F2    F3    F4    F5     | InMAE (Ratio)   | RMSE      | Time
+----------------------------------------------------------------------------------------------------------------------------------
+
+[PoolA_K4] members (K=4): ['LogXGB_L2_d6_mc20_n600', 'LogXGB_L2_d6_mc20_n600_te100', 'DetrendedLGBM_Huber_te100', 'DetrendedXGB_Huber_te100_L1']
+PoolA_K4_EqualVote                     | 14.143 +/- 2.035 | 14.39 17.34 13.16 14.69 11.12  | n/a             | rmse=27.02 |  0.11s
+PoolA_K4_MedianVote                    | 14.093 +/- 2.024 | 14.38 17.35 13.12 14.48 11.14  | n/a             | rmse=26.99 |  0.11s
+PoolA_K4_TrimmedMeanVote               | 14.093 +/- 2.024 | 14.38 17.35 13.12 14.48 11.14  | n/a             | rmse=26.99 |  0.11s
+
+[PoolB_K6] members (K=6): ['LogXGB_L2_d6_mc20_n600', 'LogLGBM_L2_l63_mc50_n500', 'LogXGB_L2_d6_mc20_n600_te100', 'DetrendedLGBM_Huber_te100', 'DetrendedXGB_Huber_te100_L1', 'DetrendedXGB_Huber_te100_PHub']
+PoolB_K6_EqualVote                     | 14.184 +/- 2.284 | 14.23 17.89 13.18 14.76 10.87  | n/a             | rmse=27.13 |  0.11s
+PoolB_K6_MedianVote                    | 14.004 +/- 2.092 | 14.24 17.33 13.06 14.49 10.90  | n/a             | rmse=26.92 |  0.11s
+PoolB_K6_TrimmedMeanVote               | 14.071 +/- 2.116 | 14.23 17.37 13.09 14.76 10.90  | n/a             | rmse=26.98 |  0.11s
+
+[PoolC_K5] members (K=5): ['LogXGB_L2_d6_mc20_n600', 'LogLGBM_L2_l63_mc50_n500', 'LogXGB_L2_d6_mc20_n600_te100', 'DetrendedLGBM_Huber_te100', 'DetrendedXGB_Huber_te100_L1']
+PoolC_K5_EqualVote                     | 14.124 +/- 2.491 | 13.83 18.54 13.14 14.21 10.89  | n/a             | rmse=27.18 |  0.11s
+PoolC_K5_MedianVote                    | 14.041 +/- 2.429 | 13.72 18.47 13.20 13.78 11.03  | n/a             | rmse=27.20 |  0.11s
+PoolC_K5_TrimmedMeanVote               | 13.986 +/- 2.279 | 13.86 17.97 13.11 14.05 10.94  | n/a             | rmse=27.03 |  0.11s
+
+>>> PHASE A BEST CV ENSEMBLE: PoolC_K5_TrimmedMeanVote | CV MAE = 13.986 +/- 2.279 | RMSE = 27.03 | members = ['LogXGB_L2_d6_mc20_n600', 'LogLGBM_L2_l63_mc50_n500', 'LogXGB_L2_d6_mc20_n600_te100', 'DetrendedLGBM_Huber_te100', 'DetrendedXGB_Huber_te100_L1']
+=== DONE ablation_iter5 2026-12-12T05:05:55Z ===

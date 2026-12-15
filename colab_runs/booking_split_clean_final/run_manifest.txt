@@ -1,0 +1,8 @@
+stamp=20261213T093110Z
+stage=all quick=False n_trials=20 tune_top_k=6 resume=False cv_only=False locked_model=XGBRegressor
+data_path=/content/repo/data/raw/H2.csv rows=79330 columns=31
+mlflow_uri=sqlite:////content/hotel_booking_runs/booking_split_clean_final/mlflow.db
+output_root=/content/hotel_booking_runs/booking_split_clean_final
+repo_url= branch=
+env={'python': '3.13.18', 'platform': 'Linux-6.6.159+-x86_64-with-glibc2.39', 'cpu_count': 2, 'torch_cuda': True, 'torch_device': 'Tesla T4', 'nvidia_smi': 'Tesla T4'}
+note=Zip this folder's contents (reports/, outputs/, mlartifacts/, mlflow.db) back to your machine before the runtime disconnects.

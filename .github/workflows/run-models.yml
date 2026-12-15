@@ -1,0 +1,106 @@
+name: Run Models On-Demand
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: Pipeline task to execute
+        type: choice
+        required: true
+        default: regression
+        options:
+          - regression
+          - classification
+          - clustering
+          - eda
+          - evaluate
+          - infer
+          - all
+      models:
+        description: "'all', one model name, or comma-separated models (e.g. Ridge,XGBRegressor)"
+        type: string
+        required: false
+        default: "all"
+      mode:
+        description: Execution profile
+        type: choice
+        required: true
+        default: smoke
+        options:
+          - smoke
+          - fast
+          - full
+          - ensemble
+      dataset_path:
+        description: Optional path to H2 CSV (smoke mode generates synthetic data when empty)
+        type: string
+        required: false
+        default: ""
+      resume:
+        description: Resume from checkpointed stage/MLflow store in run artifacts
+        type: boolean
+        required: false
+        default: false
+      extra_args:
+        description: Optional validated CLI flags (e.g. --n-trials 5 --seed 7 --quick)
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  run-models:
+    name: Run (${{ inputs.task }} / ${{ inputs.mode }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      PYTHONHASHSEED: "42"
+      INPUT_TASK: ${{ inputs.task }}
+      INPUT_MODELS: ${{ inputs.models }}
+      INPUT_MODE: ${{ inputs.mode }}
+      INPUT_DATASET_PATH: ${{ inputs.dataset_path }}
+      INPUT_RESUME: ${{ inputs.resume }}
+      INPUT_EXTRA_ARGS: ${{ inputs.extra_args }}
+      RUN_DIR: outputs/ci_runs/${{ inputs.task }}-${{ inputs.mode }}
+
+    steps:
+      - name: Check out triggering ref
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+
+      - name: Restore checkpoint cache (when resume=true)
+        if: ${{ inputs.resume }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.RUN_DIR }}
+          key: ml-checkpoint-${{ github.ref_name }}-${{ inputs.task }}-${{ inputs.mode }}-${{ github.run_id }}
+          restore-keys: |
+            ml-checkpoint-${{ github.ref_name }}-${{ inputs.task }}-${{ inputs.mode }}-
+            ml-checkpoint-${{ inputs.task }}-${{ inputs.mode }}-
+
+      - name: Install project dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,boosting]" || python -m pip install -e ".[dev]"
+
+      - name: Validate dispatch inputs
+        run: python scripts/ci_run_models.py --from-env --validate-only
+
+      - name: Execute pipeline task
+        run: python scripts/ci_run_models.py --from-env
+
+      - name: Upload run outputs and artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ml-${{ inputs.task }}-${{ inputs.mode }}-run-${{ github.run_id }}
+          path: ${{ env.RUN_DIR }}
+          if-no-files-found: warn
+          retention-days: 14

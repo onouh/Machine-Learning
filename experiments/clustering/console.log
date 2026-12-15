@@ -1,0 +1,22 @@
+[data] full rows=79330 sampled rows=6000 features=23
+[features] ['LeadTime', 'ArrivalDateYear', 'ArrivalDateMonth', 'ArrivalDateWeekNumber', 'ArrivalDateDayOfMonth', 'StaysInWeekendNights', 'StaysInWeekNights', 'Adults', 'Children', 'Babies', 'Meal', 'Country', 'MarketSegment', 'DistributionChannel', 'IsRepeatedGuest', 'PreviousCancellations', 'PreviousBookingsNotCanceled', 'ReservedRoomType', 'DepositType', 'Agent', 'CustomerType', 'RequiredCarParkingSpaces', 'TotalOfSpecialRequests']
+[split] train=4798 (2015-07-01 -> 2017-04-30) holdout=1202 (2017-05-01 -> 2017-08-31)
+[embed] one-hot width=80 PCA=10 explained=0.644
+/Users/ONouh/Downloads/Project/Machine-Learning/.venv/lib/python3.15/site-packages/sklearn/cluster/_hdbscan/hdbscan.py:722: FutureWarning: The default value of `copy` will change from False to True in 1.10. Explicitly set a value for `copy` to silence this warning.
+  warn(
+/Users/ONouh/Downloads/Project/Machine-Learning/.venv/lib/python3.15/site-packages/sklearn/cluster/_hdbscan/hdbscan.py:722: FutureWarning: The default value of `copy` will change from False to True in 1.10. Explicitly set a value for `copy` to silence this warning.
+  warn(
+/Users/ONouh/Downloads/Project/Machine-Learning/.venv/lib/python3.15/site-packages/sklearn/cluster/_hdbscan/hdbscan.py:722: FutureWarning: The default value of `copy` will change from False to True in 1.10. Explicitly set a value for `copy` to silence this warning.
+  warn(
+[stage1] 24 candidates, 12 eligible
+[stability] KMeans_k5                    ARI 0.802 +/- 0.189
+[stability] GMM_k6_full                  ARI 0.510 +/- 0.125
+[stability] KMeans_k4                    ARI 0.686 +/- 0.001
+[stability] GMM_k5_full                  ARI 0.459 +/- 0.077
+[stability] GMM_k6_diag                  ARI 0.423 +/- 0.138
+[stability] KMeans_k3                    ARI 0.947 +/- 0.073
+[stability] Agglomerative_ward_k3        ARI 0.784 +/- 0.256
+[stability] GMM_k3_full                  ARI 0.480 +/- 0.203
+[select] KMeans_k5 silhouette=0.221 stability=0.8017185392690002
+[done] wrote /Users/ONouh/Downloads/Project/Machine-Learning/experiments/clustering/results and /Users/ONouh/Downloads/Project/Machine-Learning/experiments/clustering/summary.md
+EXIT=0
