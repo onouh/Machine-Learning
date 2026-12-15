@@ -111,6 +111,17 @@ python main.py eda                 # EDA figures + column summary -> outputs/eda
 python scripts/clean_data.py       # writes data/processed/H2_cleaned.csv
 ```
 
+## Live inference and CI
+
+Run `python main.py infer --list-models` to inspect the saved pipelines and
+`python main.py infer` to enter a booking or compare models interactively.
+`python scripts/infer_cli.py --help` lists the JSON and logging options.
+Use only trusted model files.
+
+The **Run Models On-Demand** workflow accepts a task, models, mode and
+optional dataset path. Smoke mode can use synthetic data. The workflow
+uploads run outputs and a summary.
+
 ## Project organization
 
 - `src/hotel_booking/pipeline.py`: unified dispatcher that selects the

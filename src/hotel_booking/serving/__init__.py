@@ -28,6 +28,7 @@ from hotel_booking.serving.schemas import (
 from hotel_booking.serving.service import (
     InferenceService,
     InputValidationError,
+    demo_artifacts,
     summarize_results,
 )
 
@@ -42,6 +43,7 @@ __all__ = [
     "PredictionResult",
     "build_demo_reports_bundle",
     "build_reference_schema",
+    "demo_artifacts",
     "discover_artifacts",
     "extract_schema",
     "load_model",
