@@ -49,3 +49,11 @@ def test_profile_dataset_reports_duplicates_missingness_and_labels() -> None:
     country = next(column for column in profile["column_profile"] if column["name"] == "Country")
     assert country["missing"] == 1
     assert country["cardinality"] == 1
+
+
+def test_tidytuesday_column_map_matches_expected_columns() -> None:
+    from hotel_booking.utils.colab import TIDYTUESDAY_TO_H2_COLUMNS
+
+    assert len(TIDYTUESDAY_TO_H2_COLUMNS) == len(EXPECTED_COLUMNS) == 31
+    assert set(TIDYTUESDAY_TO_H2_COLUMNS.values()) == set(EXPECTED_COLUMNS)
+

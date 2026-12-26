@@ -528,12 +528,13 @@ def _fallback_default(name: str, dtype: str, values: list[str] | None, hints: di
 
 def build_reference_schema(task: str, model_id: str = "reference") -> InputSchema:
     """Schema built from H2 hints alone (demo mode / models without metadata)."""
-    excluded: set[str] = set()
     if task == "regression":
-        # DepositType is excluded from ADR regression as a post-booking / target-proxy field.
+        # DepositType is excluded from all tasks as a post-booking / target-proxy field.
         excluded = {"ADR", "DepositType"}
-    elif task != "classification":
-        excluded = {"ADR"}
+    elif task == "classification":
+        excluded = {"DepositType"}
+    else:
+        excluded = {"ADR", "DepositType"}
     names = [n for n in REFERENCE_FEATURES if n not in excluded]
     features = [spec_from_hints(n) for n in names]
     return InputSchema(task=task, model_id=model_id, features=features, raw_feature_names=names)

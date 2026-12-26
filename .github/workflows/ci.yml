@@ -40,4 +40,4 @@ jobs:
         run: pytest
 
       - name: Run lint
-        run: ruff check src tests main.py app.py scripts/infer_cli.py scripts/ci_run_models.py
+        run: ruff check src tests main.py app.py scripts/infer_cli.py scripts/ci_run_models.py colab_regression.py colab_classification.py colab_clustering.py colab_benchmark_all.py

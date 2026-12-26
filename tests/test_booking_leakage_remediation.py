@@ -111,6 +111,9 @@ def test_deposit_type_excluded_from_leakage_list_features_and_schema() -> None:
 
     schema = build_reference_schema("regression")
     assert "DepositType" not in schema.raw_feature_names
+    for task in ("classification", "clustering"):
+        assert "DepositType" in leakage_columns_for_task(task)
+        assert "DepositType" not in build_reference_schema(task).raw_feature_names
 
 
 def test_split_helper_metadata_columns_never_enter_feature_matrix() -> None:

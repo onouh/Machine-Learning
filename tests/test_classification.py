@@ -112,9 +112,47 @@ class TestFeatureContract:
             "BookingChanges",
             "DaysInWaitingList",
             "AssignedRoomType",
+            "DepositType",
         ):
             assert column not in features
-        assert "LeadTime" in features and "DepositType" in features
+        assert "LeadTime" in features
+
+    def test_booking_date_split_enforces_checkout_embargo(self):
+        from hotel_booking.classification.runner import split_data
+        from hotel_booking.preprocessing.leakage import (
+            booking_dates_from_features,
+            checkout_dates_from_features,
+        )
+
+        frame = _synthetic_frame(240, seed=7)
+        X = frame[get_feature_columns(frame)].copy()
+        y = frame[TARGET_COLUMN].astype(int)
+        X_train, X_test, _, _ = split_data(X, y, test_size=0.2, seed=42)
+        cut_ts = booking_dates_from_features(X_test).min()
+        assert (booking_dates_from_features(X_train) < cut_ts).all()
+        assert (checkout_dates_from_features(X_train) < cut_ts).all()
+
+    def test_oof_ensembles_require_fit(self):
+        from sklearn.exceptions import NotFittedError
+        from sklearn.linear_model import LogisticRegression
+
+        from hotel_booking.classification.runner import (
+            _ForwardChainingOOFBlenderClassifier,
+            _ForwardChainingOOFStackingClassifier,
+            make_pipeline,
+            split_feature_types,
+        )
+
+        frame = _synthetic_frame(40, seed=3)
+        cols = get_feature_columns(frame)
+        num, cat = split_feature_types(frame[cols], cols)
+        base = [("lr", make_pipeline(LogisticRegression(max_iter=200), num, cat))]
+        for est in (
+            _ForwardChainingOOFStackingClassifier(estimators=base, n_splits=2),
+            _ForwardChainingOOFBlenderClassifier(estimators=base, n_splits=2),
+        ):
+            with pytest.raises(NotFittedError):
+                est.predict_proba(frame[cols])
 
     def test_metrics_and_threshold(self):
         y_true = np.array([0, 0, 1, 1])
@@ -123,6 +161,7 @@ class TestFeatureContract:
         assert metrics["roc_auc"] == pytest.approx(1.0)
         assert metrics["f1"] == pytest.approx(1.0)
         assert 0.0 <= metrics["log_loss"] <= 2.0
+        assert 0.0 <= metrics["brier_score"] <= 1.0
 
         # A high threshold that sends everything negative must hurt F1.
         assert best_threshold(y_true, y_proba, grid=np.array([0.95])) == pytest.approx(
@@ -133,6 +172,7 @@ class TestFeatureContract:
         factories = available_model_factories()
         families = {model_family_from_name(name) for name in factories}
         assert len(factories) >= 5
+        assert "DummyClassifier" in factories
         assert {"linear", "forest", "gbdt"}.issubset(families)
 
 

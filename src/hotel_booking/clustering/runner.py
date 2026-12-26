@@ -45,6 +45,8 @@ Stages
 
 from __future__ import annotations
 
+import json
+import shutil
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -79,12 +81,15 @@ from hotel_booking.experiment.tracker import (
     loggable_metrics,
 )
 from hotel_booking.preprocessing.leakage import (
+    CLUSTERING_NON_STATIONARY_COLUMNS,
+    arrival_dates_from_features,
     assert_disjoint_splits,
+    booking_dates_from_features,
     build_preprocessor,
     deduplicate_train_data,
-    duplicate_groups,
     group_holdout_indices,
     leakage_columns_for_task,
+    near_duplicate_groups,
 )
 from hotel_booking.reporting.leaderboard import (
     composite_scores,
@@ -140,17 +145,21 @@ def record_split_protocol(
     train_frame: pd.DataFrame | None = None,
     holdout_frame: pd.DataFrame | None = None,
 ) -> None:
-    """Record how the analysis sample was split."""
-    from hotel_booking.preprocessing.leakage import (
-        arrival_dates_from_features as _dates,
-    )
-
+    """Record how the analysis sample was split (booking_date chronological)."""
     SPLIT_PROTOCOL.clear()
+    has_booking = (
+        train_frame is not None and booking_dates_from_features(train_frame) is not None
+    )
     SPLIT_PROTOCOL.update(
         {
-            "split_policy": "chronological_holdout",
+            "split_policy": (
+                "booking_date_chronological_holdout"
+                if has_booking
+                else "chronological_holdout"
+            ),
             "cv_policy": "bootstrap_ari_stability",
-            "grouping": "exact_duplicate_groups",
+            "grouping": "near_duplicate_booking_key",
+            "dropped_non_stationary": sorted(CLUSTERING_NON_STATIONARY_COLUMNS),
             "data_rows": int(n_rows),
             "train_rows": int(n_train),
             "holdout_rows": int(n_holdout),
@@ -159,8 +168,10 @@ def record_split_protocol(
     for key, frame in (("train_window", train_frame), ("holdout_window", holdout_frame)):
         if frame is None:
             continue
-        values = _dates(frame)
-        if values is not None:
+        values = booking_dates_from_features(frame)
+        if values is None:
+            values = arrival_dates_from_features(frame)
+        if values is not None and len(values):
             SPLIT_PROTOCOL[key] = f"{values.min():%Y-%m-%d}..{values.max():%Y-%m-%d}"
 
 
@@ -353,23 +364,21 @@ def prepare_embeddings(
     n_components: int = PCA_COMPONENTS,
     test_size: float = CLUSTER_TEST_SIZE,
     seed: int = SEED,
+    duplicate_handling: str = "group_folds",
 ) -> dict[str, Any]:
-    """Split the analysis sample, then fit preprocessing + PCA on train only.
+    """Split chronologically first, then drop non-stationary columns and fit preprocessor+PCA.
 
-    The holdout is never used to fit the imputer, scaler, encoder or PCA, so the
-    train-vs-test cluster comparison in Phase 3 is an honest generalisation
-    check rather than an in-sample re-score.
+    The holdout is never used to fit the imputer, scaler, encoder or PCA, and
+    ``ArrivalDateYear`` is dropped only after reconstructing ``booking_date`` for
+    the chronological split so clusters capture booking behavior rather than
+    calendar year.
     """
-    from hotel_booking.preprocessing.leakage import (
-        arrival_dates_from_features as _dates,
-    )
-
-    groups = duplicate_groups(X)
-    # Chronological, like the supervised tracks: the holdout is the latest
-    # quarter of stays, so the cluster comparison is a forward check rather than
-    # an interpolation across time (audit C1).
+    groups = near_duplicate_groups(X)
+    dates = booking_dates_from_features(X)
+    if dates is None:
+        dates = arrival_dates_from_features(X)
     train_idx, test_idx = group_holdout_indices(
-        groups, test_size=test_size, seed=seed, dates=_dates(X)
+        groups, test_size=test_size, seed=seed, dates=dates
     )
     assert_disjoint_splits(
         groups[train_idx],
@@ -378,32 +387,71 @@ def prepare_embeddings(
         label_b="clustering holdout",
     )
 
-    X_train = X.iloc[train_idx]
-    X_test = X.iloc[test_idx]
-    numeric_cols, categorical_cols = split_feature_types(X_train, feature_cols)
-    preprocessor = make_preprocessor(numeric_cols, categorical_cols)
-    train_matrix = np.asarray(preprocessor.fit_transform(X_train), dtype="float64")
-    test_matrix = np.asarray(preprocessor.transform(X_test), dtype="float64")
+    X_train = X.iloc[train_idx].copy()
+    X_test = X.iloc[test_idx].copy()
+    train_grp = groups[train_idx]
+    dedup_telemetry: dict[str, Any] | None = None
+    if duplicate_handling in ("deduplicate_train", "deduplicate_and_group"):
+        X_train, _, train_grp, dedup_telemetry = deduplicate_train_data(
+            X_train, None, train_grp, duplicate_handling=duplicate_handling
+        )
+        print(
+            f"[dedup] mode={dedup_telemetry['mode']} "
+            f"raw={dedup_telemetry['raw_row_count']} "
+            f"dedup={dedup_telemetry['deduplicated_row_count']} "
+            f"removed={dedup_telemetry['exact_duplicates_removed']} "
+            f"conflicts={dedup_telemetry['conflicting_label_duplicates']}"
+        )
 
-    n_components = int(min(n_components, train_matrix.shape[0] - 1, train_matrix.shape[1]))
-    pca = PCA(n_components=n_components, random_state=seed)
-    embedding_train = np.asarray(pca.fit_transform(train_matrix), dtype="float64")
-    embedding_test = np.asarray(pca.transform(test_matrix), dtype="float64")
+    model_feature_cols = [
+        col for col in feature_cols if col not in CLUSTERING_NON_STATIONARY_COLUMNS
+    ]
+    if not model_feature_cols:
+        model_feature_cols = list(feature_cols)
+
+    X_train_model = X_train[model_feature_cols]
+    X_test_model = X_test[model_feature_cols]
+    numeric_cols, categorical_cols = split_feature_types(X_train_model, model_feature_cols)
+    preprocessor = make_preprocessor(numeric_cols, categorical_cols)
+    max_comp = max(1, min(n_components, len(X_train_model) - 1, len(model_feature_cols)))
+    # Fit preprocessor first to determine exact encoded feature width safely.
+    train_matrix = np.asarray(preprocessor.fit_transform(X_train_model), dtype="float64")
+    eff_components = int(
+        min(n_components, max(1, train_matrix.shape[0] - 1), train_matrix.shape[1])
+    )
+    embedding_pipeline = Pipeline(
+        steps=[
+            ("preprocessor", make_preprocessor(numeric_cols, categorical_cols)),
+            ("pca", PCA(n_components=eff_components, random_state=seed)),
+        ]
+    )
+    embedding_train = np.asarray(
+        embedding_pipeline.fit_transform(X_train_model), dtype="float64"
+    )
+    embedding_test = np.asarray(
+        embedding_pipeline.transform(X_test_model), dtype="float64"
+    )
+    fitted_preprocessor = embedding_pipeline.named_steps["preprocessor"]
+    fitted_pca = embedding_pipeline.named_steps["pca"]
     explained = {
-        "pca_components": float(n_components),
-        "pca_explained_variance": float(pca.explained_variance_ratio_.sum()),
+        "pca_components": float(eff_components),
+        "pca_explained_variance": float(fitted_pca.explained_variance_ratio_.sum()),
     }
+    _ = max_comp  # reserved sanity check
     return {
         "train": embedding_train,
         "test": embedding_test,
         "train_idx": train_idx,
         "test_idx": test_idx,
         "explained": explained,
-        "preprocessor": preprocessor,
-        "pca": pca,
+        "embedding_pipeline": embedding_pipeline,
+        "preprocessor": fitted_preprocessor,
+        "pca": fitted_pca,
+        "model_feature_cols": model_feature_cols,
         "X_train": X_train,
         "X_test": X_test,
         "n_features": int(train_matrix.shape[1]),
+        "dedup_telemetry": dedup_telemetry,
     }
 
 
@@ -1130,9 +1178,11 @@ def segment_profiles(
         }
         for column in summary_columns:
             record[f"mean_{column}"] = float(group[column].mean())
-        for column in ("MarketSegment", "DistributionChannel", "DepositType"):
-            if column in group:
-                record[f"top_{column}"] = str(group[column].mode().iloc[0])
+        for column in ("MarketSegment", "DistributionChannel", "CustomerType"):
+            if column in group and group[column].dropna().size > 0:
+                modes = group[column].mode(dropna=True)
+                if len(modes) > 0:
+                    record[f"top_{column}"] = str(modes.iloc[0])
         rows.append(record)
 
     profiles = pd.DataFrame(rows).sort_values("bookings", ascending=False)
@@ -1145,6 +1195,9 @@ def write_segment_report(
     metrics: dict[str, float],
     model_name: str,
     report_dir: str | Path,
+    *,
+    test_metrics: dict[str, float] | None = None,
+    holdout_sizes: dict[str, int] | None = None,
 ) -> Path:
     """Write the tracked business-segment report for the promoted partition."""
     report_dir = Path(report_dir)
@@ -1157,8 +1210,8 @@ def write_segment_report(
         f"Promoted partition: **{model_name}** "
         f"({metrics.get('n_clusters', float('nan')):.0f} clusters).",
         "",
-        "| Metric | Value |",
-        "| --- | --- |",
+        "| Metric | Train | Holdout |",
+        "| --- | ---: | ---: |",
     ]
     for key in (
         "silhouette",
@@ -1168,8 +1221,16 @@ def write_segment_report(
         "n_clusters",
         "noise_share",
     ):
-        if key in metrics and np.isfinite(metrics[key]):
-            lines.append(f"| {key} | {metrics[key]:.4f} |")
+        tr_val = metrics.get(key, float("nan"))
+        te_val = (test_metrics or {}).get(key, float("nan"))
+        if np.isfinite(tr_val) or np.isfinite(te_val):
+            tr_str = f"{tr_val:.4f}" if np.isfinite(tr_val) else "—"
+            te_str = f"{te_val:.4f}" if np.isfinite(te_val) else "—"
+            lines.append(f"| {key} | {tr_str} | {te_str} |")
+    if holdout_sizes:
+        lines += ["", "## Holdout cluster sizes", ""]
+        for label, count in sorted(holdout_sizes.items(), key=lambda item: str(item[0])):
+            lines.append(f"- Cluster `{label}`: {int(count):,} bookings")
     lines += ["", "## Segment profiles", ""]
     if profiles.empty:
         lines.append("_No profiles available._")
@@ -1187,6 +1248,147 @@ def write_segment_report(
     return target
 
 
+def write_clustering_diagnostics(
+    model_name: str,
+    embedding_train: np.ndarray,
+    labels_train: np.ndarray,
+    embedding_test: np.ndarray,
+    labels_test: np.ndarray,
+    train_metrics: dict[str, float],
+    test_metrics: dict[str, float],
+    metrics_frame: pd.DataFrame,
+    profiles: pd.DataFrame,
+    stability: pd.DataFrame,
+    report_dir: str | Path,
+    figure_dir: str | Path | None = None,
+) -> dict[str, Path]:
+    """Write clustering_holdout_metrics.json and diagnostic PNG plots."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    report_path = Path(report_dir)
+    report_path.mkdir(parents=True, exist_ok=True)
+    fig_path = Path(figure_dir) if figure_dir is not None else report_path / "figures"
+    fig_path.mkdir(parents=True, exist_ok=True)
+
+    train_vals, train_cnts = np.unique(labels_train, return_counts=True)
+    test_vals, test_cnts = np.unique(labels_test, return_counts=True)
+    train_sizes = {str(int(k)): int(v) for k, v in zip(train_vals, train_cnts)}
+    holdout_sizes = {str(int(k)): int(v) for k, v in zip(test_vals, test_cnts)}
+    tvd_rows = stability[stability["metric"] == "size_distribution_tvd"]
+    size_tvd = float(tvd_rows["delta"].iloc[0]) if not tvd_rows.empty else float("nan")
+
+    def _clean(d: dict[str, Any]) -> dict[str, float | None]:
+        out: dict[str, float | None] = {}
+        for k, v in d.items():
+            try:
+                fv = float(v)
+                out[k] = fv if np.isfinite(fv) else None
+            except (TypeError, ValueError):
+                out[k] = None
+        return out
+
+    payload: dict[str, Any] = {
+        "task": "clustering",
+        "selected_model": model_name,
+        "split_protocol": dict(SPLIT_PROTOCOL),
+        "train_metrics": _clean(train_metrics),
+        "holdout_metrics": _clean(test_metrics),
+        "train_cluster_sizes": train_sizes,
+        "holdout_cluster_sizes": holdout_sizes,
+        "size_distribution_tvd": size_tvd if np.isfinite(size_tvd) else None,
+        "segment_profiles": profiles.to_dict(orient="records"),
+    }
+    metrics_json = report_path / "clustering_holdout_metrics.json"
+    metrics_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    paths: dict[str, Path] = {"metrics_json": metrics_json}
+
+    # Plot 1: 2D PCA scatter of train & holdout assignments
+    if embedding_train.shape[1] >= 2:
+        fig, axes = plt.subplots(1, 2, figsize=(11, 4.5), sharex=True, sharey=True)
+        sc0 = axes[0].scatter(
+            embedding_train[:, 0],
+            embedding_train[:, 1],
+            c=labels_train,
+            s=8,
+            alpha=0.5,
+            cmap="tab10",
+        )
+        tr_sil = train_metrics.get("silhouette", float("nan"))
+        axes[0].set_title(f"Train Clusters ({model_name}, sil={tr_sil:.3f})")
+        axes[0].set_xlabel("PC1")
+        axes[0].set_ylabel("PC2")
+        axes[0].grid(alpha=0.25)
+        axes[1].scatter(
+            embedding_test[:, 0],
+            embedding_test[:, 1],
+            c=labels_test,
+            s=10,
+            alpha=0.6,
+            cmap="tab10",
+        )
+        axes[1].set_title(
+            f"Holdout Nearest-Centroid (sil={test_metrics.get('silhouette', float('nan')):.3f})"
+        )
+        axes[1].set_xlabel("PC1")
+        axes[1].grid(alpha=0.25)
+        fig.colorbar(sc0, ax=axes.ravel().tolist(), shrink=0.85, label="Cluster")
+        fig.tight_layout()
+        pca_png = fig_path / "clustering_pca_scatter.png"
+        fig.savefig(pca_png, dpi=150)
+        plt.close(fig)
+        paths["pca_scatter_png"] = pca_png
+
+    # Plot 2: Train vs holdout cluster shares
+    all_keys = sorted(set(train_sizes) | set(holdout_sizes), key=lambda k: int(k))
+    tr_total = max(1, sum(train_sizes.values()))
+    te_total = max(1, sum(holdout_sizes.values()))
+    tr_shares = [train_sizes.get(k, 0) / tr_total for k in all_keys]
+    te_shares = [holdout_sizes.get(k, 0) / te_total for k in all_keys]
+    x = np.arange(len(all_keys))
+    width = 0.36
+    fig, ax = plt.subplots(figsize=(6.5, 4.2))
+    ax.bar(x - width / 2, tr_shares, width, label="Train")
+    ax.bar(x + width / 2, te_shares, width, label="Holdout")
+    ax.set_xticks(x, labels=[f"C{k}" for k in all_keys])
+    ax.set_ylabel("Share of Bookings")
+    ax.set_title(f"Cluster Size Distribution — {model_name}")
+    ax.legend()
+    ax.grid(axis="y", alpha=0.3)
+    fig.tight_layout()
+    size_png = fig_path / "clustering_size_distribution.png"
+    fig.savefig(size_png, dpi=150)
+    plt.close(fig)
+    paths["size_distribution_png"] = size_png
+
+    # Plot 3: Model comparison (silhouette + Davies-Bouldin)
+    if not metrics_frame.empty and "silhouette" in metrics_frame.columns:
+        comp = metrics_frame.dropna(subset=["silhouette"]).copy()
+        if not comp.empty:
+            fig, axes = plt.subplots(1, 2, figsize=(11, max(4.0, 0.35 * len(comp))))
+            comp_sil = comp.sort_values("silhouette", ascending=True)
+            axes[0].barh(comp_sil.index.astype(str), comp_sil["silhouette"])
+            axes[0].set_title("Silhouette Score (higher is better)")
+            axes[0].grid(axis="x", alpha=0.3)
+            if "davies_bouldin" in comp.columns:
+                comp_db = comp.dropna(subset=["davies_bouldin"]).sort_values(
+                    "davies_bouldin", ascending=False
+                )
+                axes[1].barh(comp_db.index.astype(str), comp_db["davies_bouldin"])
+                axes[1].set_title("Davies-Bouldin Index (lower is better)")
+                axes[1].grid(axis="x", alpha=0.3)
+            fig.tight_layout()
+            cmp_png = fig_path / "clustering_model_comparison.png"
+            fig.savefig(cmp_png, dpi=150)
+            plt.close(fig)
+            paths["model_comparison_png"] = cmp_png
+
+    return paths
+
+
 # ---------------------------------------------------------------------------
 # Full pipeline
 # ---------------------------------------------------------------------------
@@ -1197,6 +1399,7 @@ def run_clustering_pipeline(
     artifact_root: str = str(DEFAULT_ARTIFACT_DIR),
     output_dir: str = str(default_output_dir()),
     report_dir: str = str(default_report_dir()),
+    figure_dir: str | Path | None = None,
     n_trials: int = 20,
     timeout_sec: int = 900,
     seed: int = SEED,
@@ -1205,27 +1408,30 @@ def run_clustering_pipeline(
     baseline_candidates_override: list[
         tuple[str, dict[str, Any], Callable[..., Any]]
     ] | None = None,
-        run_consensus: bool = True,
+    run_consensus: bool = True,
     duplicate_handling: str = "group_folds",
 ) -> dict[str, Any]:
     """Run the complete clustering pipeline and write the tracked reports.
 
-    Stages: sample -> PCA embedding -> baseline -> tuned -> consensus -> report.
-    No labels are used at any stage (see ``docs/leakage_audit.md``).
+    Stages: sample -> chronological split & train-only dedup -> PCA embedding
+    (ArrivalDateYear dropped post-split) -> baseline -> tuned -> consensus ->
+    holdout check -> diagnostics. No labels are used at any stage.
     """
-    # Step 0 — Lock every random source so runs are reproducible.
     set_global_seed(seed)
     print("=" * 70)
     print("CLUSTERING PIPELINE — booking segments")
-    # Step 1 — Load, validate and draw the deterministic analysis subsample
-    # (quadratic clustering methods make the full 79k rows impractical).
     X, frame, feature_cols = load_and_prepare_data(data_path, n_rows=n_rows, seed=seed)
     print(f"[data] analysis rows={len(X)} (of {len(frame)}) features={len(feature_cols)}")
-    # Step 2 — Split first, then fit preprocessing + PCA on the training part
-    # only. The holdout is used exactly once, to assign and score clusters.
-    prepared = prepare_embeddings(X, feature_cols, pca_components, seed=seed)
+    prepared = prepare_embeddings(
+        X,
+        feature_cols,
+        pca_components,
+        seed=seed,
+        duplicate_handling=duplicate_handling,
+    )
     embedding = prepared["train"]
     embedding_test = prepared["test"]
+    model_feature_cols = prepared["model_feature_cols"]
     record_split_protocol(
         len(X),
         int(embedding.shape[0]),
@@ -1233,27 +1439,14 @@ def run_clustering_pipeline(
         prepared.get("X_train"),
         prepared.get("X_test"),
     )
-    # Step 2b — Optional train-only deduplication
-    if duplicate_handling in ("deduplicate_train", "deduplicate_and_group"):
-        groups = duplicate_groups(X)
-        X_dedup, _, groups_dedup, dedup_telemetry = deduplicate_train_data(
-            X, None, groups, duplicate_handling=duplicate_handling
-        )
-        print(
-            f"[dedup] mode={dedup_telemetry['mode']} "
-            f"raw={dedup_telemetry['raw_row_count']} "
-            f"dedup={dedup_telemetry['deduplicated_row_count']} "
-            f"removed={dedup_telemetry['exact_duplicates_removed']} "
-            f"conflicts={dedup_telemetry['conflicting_label_duplicates']}"
-        )
     explained = prepared["explained"]
     print(
-        f"[embed] PCA components={explained['pca_components']:.0f} "
+        f"[embed] model_features={len(model_feature_cols)} "
+        f"PCA components={explained['pca_components']:.0f} "
         f"explained variance={explained['pca_explained_variance']:.3f} | "
         f"train={embedding.shape[0]} holdout={embedding_test.shape[0]}"
     )
 
-    # Step 3 — Baseline: every candidate clusterer with sensible defaults.
     baseline_results = run_baseline(
         embedding,
         mlflow_uri,
@@ -1261,7 +1454,6 @@ def run_clustering_pipeline(
         candidates=baseline_candidates_override,
         seed=seed,
     )
-    # Step 4 — Optimize: Optuna tunes KMeans/GaussianMixture by silhouette only.
     tuned_results = run_optimization(
         embedding,
         mlflow_uri,
@@ -1270,15 +1462,12 @@ def run_clustering_pipeline(
         timeout_sec=timeout_sec,
         seed=seed,
     )
-    # Step 5 — Consensus partition over bootstrap runs (clustering's ensemble).
     consensus_results: dict[str, dict[str, Any]] = {}
     if run_consensus:
         consensus_results = run_consensus_ensemble(
             embedding, tuned_results, mlflow_uri, artifact_root, seed=seed
         )
 
-    # Step 6 — Rank every promoted partition with the single selection score
-    # (composite) and write the tracked reports.
     promoted, csv_path, md_path = generate_leaderboard(
         task="clustering",
         primary_metric=PRIMARY_METRIC,
@@ -1287,8 +1476,6 @@ def run_clustering_pipeline(
     )
     summary_path = write_summary_csv("clustering", promoted, report_dir)
 
-    # Step 7 — Promote rank 1 of that same ranking (no second selection rule),
-    # then profile the promoted partition.
     candidates = {**baseline_results, **tuned_results, **consensus_results}
     promotable = promoted[promoted["model_name"].isin(candidates)]
     if promotable.empty:
@@ -1296,23 +1483,19 @@ def run_clustering_pipeline(
     best_name = str(promotable.iloc[0]["model_name"])
     best = candidates[best_name]
 
-    # Standalone artifact with the same scores that produced the rank.
     metrics_frame = pd.DataFrame(
         {name: info["metrics"] for name, info in candidates.items()}
     ).T
     metrics_frame["composite"] = composite_scores(metrics_frame)
 
-    # Labels are ordered like the training split, so profile exactly those rows.
-    profiles = segment_profiles(prepared["X_train"], best["labels"], feature_cols)
-    segments_path = write_segment_report(
-        profiles, best["metrics"], best_name, report_dir
-    )
+    profiles = segment_profiles(prepared["X_train"], best["labels"], model_feature_cols)
     Path(output_dir).mkdir(parents=True, exist_ok=True)
-    profiles.to_csv(Path(output_dir) / "clustering_segment_profiles.csv", index=False)
+    Path(report_dir).mkdir(parents=True, exist_ok=True)
+    profiles_out_path = Path(output_dir) / "clustering_segment_profiles.csv"
+    profiles.to_csv(profiles_out_path, index=False)
+    shutil.copy2(profiles_out_path, Path(report_dir) / "clustering_segment_profiles.csv")
     metrics_frame.to_csv(Path(output_dir) / "clustering_composite_scores.csv")
 
-    # Step 8 — Generalisation check: assign the untouched holdout to the promoted
-    # train partition and compare quality + size distribution.
     labels_test = assign_to_clusters(best["labels"], embedding, embedding_test)
     train_metrics = clustering_metrics(embedding, best["labels"], seed=seed)
     test_metrics = clustering_metrics(embedding_test, labels_test, seed=seed)
@@ -1321,24 +1504,46 @@ def run_clustering_pipeline(
     )
     stability_path = Path(output_dir) / "clustering_cluster_stability.csv"
     stability.to_csv(stability_path, index=False)
+    shutil.copy2(stability_path, Path(report_dir) / "clustering_cluster_stability.csv")
+
+    test_vals, test_cnts = np.unique(labels_test, return_counts=True)
+    holdout_sizes = {str(int(k)): int(v) for k, v in zip(test_vals, test_cnts)}
+    segments_path = write_segment_report(
+        profiles,
+        best["metrics"],
+        best_name,
+        report_dir,
+        test_metrics=test_metrics,
+        holdout_sizes=holdout_sizes,
+    )
+    diag_paths = write_clustering_diagnostics(
+        best_name,
+        embedding,
+        best["labels"],
+        embedding_test,
+        labels_test,
+        train_metrics,
+        test_metrics,
+        metrics_frame,
+        profiles,
+        stability,
+        report_dir,
+        figure_dir=figure_dir,
+    )
     print(
         f"[stability] train silhouette {train_metrics['silhouette']:.4f} | "
         f"holdout silhouette {test_metrics['silhouette']:.4f}"
     )
 
-    # Step 9 — Feature-dominance audit: is the partition genuine multi-feature
-    # structure, or one binary column in disguise?
     dominance = feature_dominance_audit(
         prepared["X_train"],
         best["labels"],
         prepared["preprocessor"],
-        feature_cols,
+        model_feature_cols,
         seed=seed,
     )
     dominance_path = Path(output_dir) / "clustering_feature_dominance.csv"
     dominance.to_csv(dominance_path, index=False)
-    # Gate promotion: reject if any feature's binary ARI indicates a trivial
-    # binary split that disguises classification (binary ARI close to 1.0).
     max_binary_ari = float(dominance["binary_ari"].max())
     if not np.isnan(max_binary_ari) and max_binary_ari >= 0.9:
         raise RuntimeError(
@@ -1347,8 +1552,10 @@ def run_clustering_pipeline(
             f"{dominance.loc[dominance['binary_ari'].idxmax(), 'feature']}."
         )
     dominance_md = write_dominance_report(dominance, best_name, report_dir)
-    print(f"[dominance] top feature: {dominance.iloc[0]['feature']} "
-          f"(share {dominance.iloc[0]['mutual_info_share']:.3f})")
+    print(
+        f"[dominance] top feature: {dominance.iloc[0]['feature']} "
+        f"(share {dominance.iloc[0]['mutual_info_share']:.3f})"
+    )
 
     print(f"[report] {csv_path}")
     print(f"[report] {md_path}")
@@ -1376,5 +1583,6 @@ def run_clustering_pipeline(
             "cluster_stability": str(stability_path),
             "feature_dominance": str(dominance_path),
             "dominance_report": str(dominance_md),
+            **{k: str(v) for k, v in diag_paths.items()},
         },
     }
