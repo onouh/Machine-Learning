@@ -49,6 +49,7 @@ import numpy as np
 import pandas as pd
 from pandas.api.types import is_numeric_dtype
 from sklearn.base import BaseEstimator, RegressorMixin, check_is_fitted, clone
+from sklearn.dummy import DummyRegressor
 from sklearn.ensemble import (
     ExtraTreesRegressor,
     HistGradientBoostingRegressor,
@@ -399,6 +400,7 @@ def _factory(cls: Callable[..., Any], **defaults: Any) -> Callable[..., Any]:
 def available_model_factories() -> dict[str, Callable[..., Any]]:
     """Return the ordered candidate-model registry for the regression task."""
     factories: dict[str, Callable[..., Any]] = {
+        "DummyRegressor": lambda **kw: DummyRegressor(strategy="median"),
         "Ridge": lambda **kw: Ridge(**{"alpha": 100.0, "random_state": SEED, **kw}),
         "Lasso": lambda **kw: Lasso(**{"random_state": SEED, "max_iter": 5000, **kw}),
         "ElasticNet": lambda **kw: ElasticNet(**{"random_state": SEED, "max_iter": 5000, **kw}),
@@ -1758,7 +1760,7 @@ TUNING_ORDER = (
 )
 
 #: Families never tuned by default (baseline score only).
-NEVER_TUNE_BY_DEFAULT = frozenset({"TrendResidualRegressor"})
+NEVER_TUNE_BY_DEFAULT = frozenset({"DummyRegressor", "TrendResidualRegressor"})
 #: A forest more than this many MAE behind the best baseline is not tuned.
 FOREST_TUNE_MARGIN = 1.5
 
@@ -4317,19 +4319,85 @@ def _best_fitted_pipeline(*result_sets: dict[str, dict[str, Any]]) -> tuple[str 
     return best_name, best_pipeline
 
 
+def write_regression_diagnostic_plots(
+    model_name: str,
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    figure_dir: str | Path,
+) -> dict[str, Path]:
+    """Save headless matplotlib predicted-vs-actual and residual diagnostic plots."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig_path = Path(figure_dir)
+    fig_path.mkdir(parents=True, exist_ok=True)
+    yt = np.asarray(y_true, dtype="float64")
+    yp = np.asarray(y_pred, dtype="float64")
+    residuals = yt - yp
+    metrics = regression_metrics(yt, yp)
+
+    rng = np.random.default_rng(SEED)
+    if len(yt) > 5000:
+        idx = rng.choice(len(yt), size=5000, replace=False)
+        yt_plot, yp_plot, res_plot = yt[idx], yp[idx], residuals[idx]
+    else:
+        yt_plot, yp_plot, res_plot = yt, yp, residuals
+
+    fig, ax = plt.subplots(figsize=(6.0, 5.2))
+    ax.scatter(yt_plot, yp_plot, s=10, alpha=0.35)
+    lo = float(min(np.min(yt_plot), np.min(yp_plot)))
+    hi = float(max(np.max(yt_plot), np.max(yp_plot)))
+    ax.plot([lo, hi], [lo, hi], "--", color="red", linewidth=1.2, label="y = x")
+    ax.set_title(
+        f"{model_name} — Predicted vs Actual ADR\n"
+        f"(MAE={metrics['mae']:.2f}, RMSE={metrics['rmse']:.2f}, R²={metrics['r2']:.3f})"
+    )
+    ax.set_xlabel("Actual ADR (EUR)")
+    ax.set_ylabel("Predicted ADR (EUR)")
+    ax.legend()
+    ax.grid(alpha=0.3)
+    fig.tight_layout()
+    pred_png = fig_path / "regression_pred_vs_actual.png"
+    fig.savefig(pred_png, dpi=150)
+    plt.close(fig)
+
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.4))
+    axes[0].scatter(yp_plot, res_plot, s=10, alpha=0.35)
+    axes[0].axhline(0.0, linestyle="--", color="red", linewidth=1.2)
+    axes[0].set_title("Residuals vs Predicted ADR")
+    axes[0].set_xlabel("Predicted ADR (EUR)")
+    axes[0].set_ylabel("Residual (Actual − Predicted)")
+    axes[0].grid(alpha=0.3)
+
+    axes[1].hist(residuals, bins=50, edgecolor="white", alpha=0.85)
+    axes[1].axvline(0.0, linestyle="--", color="red", linewidth=1.2)
+    axes[1].set_title(f"Residual Distribution (MedAE={metrics['medae']:.2f})")
+    axes[1].set_xlabel("Residual (EUR)")
+    axes[1].set_ylabel("Count")
+    axes[1].grid(axis="y", alpha=0.3)
+    fig.tight_layout()
+    res_png = fig_path / "regression_residuals.png"
+    fig.savefig(res_png, dpi=150)
+    plt.close(fig)
+
+    return {"pred_vs_actual_png": pred_png, "residuals_png": res_png}
+
+
 def write_holdout_diagnostics(
     model_name: str,
     pipeline: Any,
     X_test: pd.DataFrame,
     y_test: pd.Series,
     report_dir: str | Path,
+    figure_dir: str | Path | None = None,
+    *,
+    cv_summary: dict[str, Any] | None = None,
+    split_audit: dict[str, Any] | None = None,
+    baseline_metrics: dict[str, Any] | None = None,
 ) -> Path:
-    """Write holdout residual slices for the best fitted model.
-
-    Slices follow the leakage audit failure modes: ADR band, reserved room
-    type, market segment and arrival month. The holdout is only measured, never
-    used to select the model printed here (selection is by CV MAE).
-    """
+    """Write holdout residual slices, JSON metrics, and diagnostic PNGs for the best model."""
     predictions = np.asarray(pipeline.predict(X_test), dtype="float64")
     errors = np.asarray(y_test, dtype="float64") - predictions
     frame = pd.DataFrame(
@@ -4406,7 +4474,30 @@ def write_holdout_diagnostics(
             f"{row['mae']:.3f} | {row['bias']:.3f} |"
         )
     md_target.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"[report] holdout diagnostics -> {target} and {md_target}")
+
+    metrics_json = Path(report_dir) / "regression_holdout_metrics.json"
+    metrics_json.write_text(
+        json.dumps(
+            {
+                "task": "regression",
+                "selected_model": model_name,
+                "cv_metrics": dict(cv_summary or {}),
+                "holdout_metrics": overall,
+                "baseline_comparison": baseline_metrics or {},
+                "split_audit": split_audit or {},
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    resolved_fig_dir = (
+        Path(figure_dir) if figure_dir is not None else Path(report_dir) / "figures"
+    )
+    write_regression_diagnostic_plots(
+        model_name, np.asarray(y_test, dtype="float64"), predictions, resolved_fig_dir
+    )
+    print(f"[report] holdout diagnostics -> {target}, {md_target}, and {metrics_json}")
     return target
 
 
@@ -4583,6 +4674,7 @@ def run_locked_holdout_evaluation(
     artifact_root: str = str(DEFAULT_ARTIFACT_DIR),
     output_dir: str = str(default_output_dir()),
     report_dir: str = str(default_report_dir()),
+    figure_dir: str | Path | None = None,
     locked_artifact: str | Path | None = None,
     locked_cv_mae: float | None = None,
     locked_cv_std: float | None = None,
@@ -4691,7 +4783,16 @@ def run_locked_holdout_evaluation(
         artifact_root=artifact_root,
     )
 
-    diag_path = write_holdout_diagnostics(locked_model, pipeline, X_test, y_test, report_dir)
+    diag_path = write_holdout_diagnostics(
+        locked_model,
+        pipeline,
+        X_test,
+        y_test,
+        report_dir,
+        figure_dir=figure_dir,
+        cv_summary=cv_summary,
+        split_audit=audit,
+    )
     locked_report = {
         "locked_model": locked_model,
         "locked_source": source_desc,
@@ -4735,6 +4836,7 @@ def run_regression_pipeline(
     artifact_root: str = str(DEFAULT_ARTIFACT_DIR),
     output_dir: str = str(default_output_dir()),
     report_dir: str = str(default_report_dir()),
+    figure_dir: str | Path | None = None,
     n_trials: int = 30,
     timeout_sec: int = 900,
     seed: int = SEED,
@@ -4915,7 +5017,28 @@ def run_regression_pipeline(
             ensemble_results, optuna_results, baseline_result
         )
         if best_pipeline is not None:
-            write_holdout_diagnostics(best_name, best_pipeline, X_test, y_test, report_dir)
+            baseline_comp: dict[str, Any] = {}
+            for ref_name in ("DummyRegressor", "Ridge"):
+                ref_info = baseline_result.get(ref_name)
+                if ref_info and ref_info.get("status") != "FAILED":
+                    baseline_comp[ref_name] = ref_info.get("test_metrics", {})
+            best_info = (
+                ensemble_results.get(best_name)
+                or optuna_results.get(best_name)
+                or baseline_result.get(best_name)
+                or {}
+            )
+            write_holdout_diagnostics(
+                best_name,
+                best_pipeline,
+                X_test,
+                y_test,
+                report_dir,
+                figure_dir=figure_dir,
+                cv_summary=best_info.get("cv_metrics"),
+                split_audit=audit,
+                baseline_metrics=baseline_comp,
+            )
     print(f"[report] {csv_path}")
     print(f"[report] {md_path}")
     print(f"[report] {summary_path}")

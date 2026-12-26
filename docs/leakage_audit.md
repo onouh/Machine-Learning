@@ -1,42 +1,39 @@
-# Leakage audit
+# Leakage Audit
 
-Status: preliminary; update after feature availability and prediction timing are confirmed. This is not evidence that a model has been trained.
+Status: **implemented and enforced across Regression, Classification, and Clustering** on `main` (verified by static tests in `tests/test_booking_leakage_remediation.py`, `tests/test_leakage_guards.py`, `tests/test_classification.py`, and `tests/test_clustering.py`).
 
-## Regression: ADR
+## Shared Temporal & Duplicate-Group Controls
 
-- Target: `ADR`.
-- Confirm the prediction point (for example, booking creation) before choosing predictors. A feature recorded after rate assignment or after booking changes may not be available then.
-- Never include `ADR` itself, or transformations derived from it, among predictors.
-- `ReservationStatus` and `ReservationStatusDate` describe a later reservation outcome/status process and should not be used for a booking-time ADR estimate without a justified use case.
-- Compare analyses with ADR=0 included and excluded; the business meaning of these 1,208 records is unresolved.
+- **Chronological split timestamp:** `booking_date = arrival_date - LeadTime` (used strictly for split ordering and audit metadata; never passed as a raw leakage feature).
+- **Label-availability embargo:** Every supervised holdout split and forward-chaining CV fold enforces `booking_date < cutoff` **and** `checkout_date < cutoff` (`arrival_date + total_nights < cutoff`) on training rows so in-flight stays whose final outcomes are unknown at the cutoff never enter training.
+- **Near-duplicate isolation:** `near_duplicate_groups` hashes the 14-column stay key (`BOOKING_KEY_COLUMNS`) and `assert_disjoint_splits` rejects any train/validation/holdout overlap.
+- **Fold-local preprocessing:** Imputers, scalers, encoders, `QuantileClipper`, `FoldSafeTargetEncoder`, `CausalBookingPaceTransformer`, `FeatureEngineeringTransformer`, `PCA`, `LDA`, and `SelectKBest` are fit strictly inside `sklearn.pipeline.Pipeline` / `ColumnTransformer` objects on training folds only.
+- **Optuna tuning CV:** `OptunaTuner._supervised_cv_objective` uses `ForwardChainingSplit` with checkout-date embargo and `near_duplicate_groups` whenever booking dates are reconstructible (no random shuffling across time).
 
-## Classification: IsCanceled
+## Regression (`ADR`)
 
-- Assumed prediction point: booking creation; verify this against the PMS workflow.
-- `ReservationStatus` is direct outcome leakage: in the supplied CSV it agrees exactly with `IsCanceled` (`Check-Out` corresponds to 0; `Canceled` and `No-Show` correspond to 1).
-- Exclude `ReservationStatusDate` from booking-creation prediction.
-- Exclude fields that can accrue or change after creation from the creation-time baseline, including `BookingChanges`, `DaysInWaitingList`, and `AssignedRoomType`, unless source timing proves they are already available at the defined prediction point.
-- Check availability timing for `ADR`, `RequiredCarParkingSpaces`, `TotalOfSpecialRequests`, and other operational fields before including them.
+- **Target:** `ADR` (EUR/night; `ADR > 0` primary track, zero-ADR sensitivity ablation tracked separately).
+- **Excluded features (`REGRESSION_LEAKAGE_COLUMNS | {"Company"}`):** `ADR`, `IsCanceled`, `ReservationStatus`, `ReservationStatusDate`, `BookingChanges`, `DaysInWaitingList`, `AssignedRoomType`, `DepositType`, `Company`.
+- **Why `DepositType` is excluded:** Post-booking payment field (`Non Refund` reflects payments recorded after booking creation compared against stay cost / `ADR`).
+- **Baseline & ensembles:** Includes `DummyRegressor(strategy="median")` baseline (excluded from tuning and promoted pools) and strictly fold-local `_ForwardChainingOOFStacking` / `ShrunkL1SimplexBlender` wrappers.
 
-## Clustering
+## Classification (`IsCanceled`)
 
-- Keep the process unsupervised: do not include `IsCanceled`, `ReservationStatus`, or `ReservationStatusDate` in the feature representation used to discover booking segments.
-- Exclude future/post-booking outcomes and document any timing assumptions for booking attributes.
-- The data has no customer key; interpret clusters as booking profiles, not longitudinal customer segments.
+- **Target:** `IsCanceled` (booking-creation prediction point).
+- **Excluded features (`CLASSIFICATION_LEAKAGE_COLUMNS | {"Company"}`):** `ReservationStatus` (exact outcome mirror), `ReservationStatusDate`, `BookingChanges`, `DaysInWaitingList`, `AssignedRoomType`, `DepositType`, `Company`.
+- **Split & CV:** Strict `booking_date` chronological holdout with checkout-date embargo and expanding-window `ForwardChainingSplit` (`min_train_checkout_days=365` burn-in, falling back gracefully on tiny synthetic frames).
+- **Decision threshold:** Tuned exclusively on out-of-fold training probabilities (`best_threshold`), frozen for single-shot holdout evaluation.
+- **Ensembles:** `VotingClassifier` (soft), `_ForwardChainingOOFStackingClassifier`, and `_ForwardChainingOOFBlenderClassifier` each wrap per-base-model `Pipeline` objects so every preprocessor and meta-learner fits strictly inside fold-local forward-chaining splits.
+- **Naive comparator:** Includes `DummyClassifier(strategy="prior")` baseline.
 
-## Workflow controls (implemented)
+## Clustering (Booking Segments)
 
-Status: implemented and verified on 2026-12-06. The machine-checkable subset is
-`neural.experiments.run_leakage_checks`, which writes
-`outputs/phase1_leakage_checks.csv`. The 15-check pass/fail write-up from that date
-is kept in
-[`outputs/quarantine/legacy_docs/leakage_audit_report.md`](../outputs/quarantine/legacy_docs/leakage_audit_report.md);
-it quotes pre-fix line numbers, so it records the repair and is not a current
-result.
+- **Unsupervised rule:** No outcome labels or target fields enter embeddings or hyperparameter selection.
+- **Excluded features (`CLUSTERING_LEAKAGE_COLUMNS`):** `IsCanceled`, `ReservationStatus`, `ReservationStatusDate`, `ADR`, `BookingChanges`, `DaysInWaitingList`, `AssignedRoomType`, `DepositType`.
+- **Non-stationary column exclusion:** `ArrivalDateYear` (`CLUSTERING_NON_STATIONARY_COLUMNS`) is retained solely to reconstruct `booking_date` for chronological holdout splitting, then dropped **before** fitting the unified `Pipeline([preprocessor, PCA])` on training rows only.
+- **Train-only deduplication:** Optional `deduplicate_train` / `deduplicate_and_group` runs strictly on `X_train` after splitting, leaving the chronological holdout unmodified.
+- **Segment profiling:** Reports `MarketSegment`, `DistributionChannel`, and `CustomerType` (no `DepositType`). No customer key exists in `H2.csv`, so clusters represent booking profiles rather than longitudinal customer segments.
 
-- [x] Imputers, encoders, scalers, feature selection, PCA/LDA and numeric clipping are fit on training data only, as steps of a per-fold cloned `Pipeline` (`preprocessing/leakage.py`).
-- [x] Tuning stays inside training/CV. The leaderboard ranks on the CV mean; the holdout is a report-only column (`reporting/leaderboard.py`). Supervised Optuna objectives are CV-based (`tuning/tuner.py`).
-- [x] Exact duplicate rows are hashed into groups (`preprocessing.leakage.duplicate_groups`) and both CV and the 20% holdout use `StratifiedGroupKFold`/`GroupKFold`. `assert_disjoint_splits` raises if a group ever spans a split, and it is called on the holdout and on every fold.
-- [x] Resampling for imbalanced classification happens inside the training fold only (`preprocessing/balancing.py`); `pos_weight` is recomputed per fold.
-- [x] Clustering never uses labels, fits preprocessing/PCA on the training split, assigns the holdout by nearest train centroid, and reports a per-feature dominance audit (`clustering/runner.py`).
-- [x] Excluded fields per task are declared once in `preprocessing/leakage.py` and re-checked automatically before any training run.
+## Known Dataset Snapshot Limitation
+
+`H2.csv` (António et al., 2019) stores day-before-arrival PMS snapshots rather than immutable booking-creation event logs. Retained attributes (`ReservedRoomType`, `Meal`, `Adults`, `Children`, `Babies`) may therefore reflect pre-arrival amendments. Results should be interpreted as booking-creation approximations bounded by `H2.csv` snapshot semantics.

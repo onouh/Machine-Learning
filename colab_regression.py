@@ -43,9 +43,7 @@ from __future__ import annotations
 
 import argparse
 import os
-import platform
 import shutil
-import subprocess
 import sys
 import zipfile
 from datetime import datetime, timezone
@@ -175,6 +173,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--locked-cv-std", type=float, default=None,
         help="Optional Phase A CV MAE std to record alongside the locked holdout run.",
     )
+    parser.add_argument(
+        "--drive-root",
+        default="/content/drive/MyDrive/hotel_booking_runs",
+        help="Google Drive root directory when Drive is mounted.",
+    )
+    parser.add_argument(
+        "--run-name",
+        default="regression_main",
+        help="Run folder / downloadable archive prefix.",
+    )
     return parser.parse_args(argv)
 
 
@@ -189,46 +197,26 @@ def _mark_checkpoint(output_root: Path, stage_key: str) -> None:
 
 
 def probe_environment() -> dict[str, object]:
-    """Print CPU/GPU facts; never raises (Colab GPU detection is best-effort)."""
-    info: dict[str, object] = {
-        "python": platform.python_version(),
-        "platform": platform.platform(),
-        "cpu_count": os.cpu_count(),
-    }
-    print(f"[env] python={info['python']} platform={info['platform']} cpus={info['cpu_count']}")
-    try:
-        import torch
+    """Print CPU/GPU/RAM/library metadata via the shared Colab helper."""
+    from hotel_booking.utils.colab import collect_runtime_metadata
 
-        info["torch_cuda"] = bool(torch.cuda.is_available())
-        info["torch_device"] = torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
-        print(f"[env] torch cuda={info['torch_cuda']} device={info['torch_device']}")
-    except Exception as exc:  # torch is optional; sklearn CPU path is the norm here
-        info["torch_cuda"] = f"unavailable ({exc.__class__.__name__})"
-        print(f"[env] torch unavailable: {exc}")
-    try:
-        out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-            capture_output=True, text=True, timeout=10, check=False,
-        )
-        info["nvidia_smi"] = (out.stdout or out.stderr or "").strip()
-        print(f"[env] nvidia-smi: {info['nvidia_smi'] or '(none)'}")
-    except Exception as exc:
-        info["nvidia_smi"] = f"unavailable ({exc.__class__.__name__})"
+    info = collect_runtime_metadata()
+    print(
+        f"[env] python={info['python_version']} cpus={info['cpu_count']} "
+        f"ram_gb={info['ram_gb']} gpu={info['gpu_name']} torch_cuda={info['torch_cuda']}"
+    )
     return info
 
 
 def mount_drive() -> None:
     """Mount Google Drive when running on Colab; a no-op everywhere else."""
-    try:
-        from google.colab import drive  # type: ignore[import-not-found]
-    except Exception:
-        print("[drive] google.colab not importable — not on Colab, skipping mount.")
-        return
-    drive.mount("/content/drive")
+    from hotel_booking.utils.colab import try_mount_drive
+
+    try_mount_drive("/content/drive")
 
 
-def resolve_data_path(raw: str) -> Path:
-    """Resolve local / Drive / uploaded H2.csv; download gs:// objects."""
+def resolve_data_path(raw: str, *, mount_drive_flag: bool = False) -> Path:
+    """Resolve local / Drive / gs:// / TidyTuesday-downloaded / uploaded H2.csv."""
     if raw.startswith("gs://"):
         try:
             from google.cloud import storage  # type: ignore[import-not-found]
@@ -242,27 +230,21 @@ def resolve_data_path(raw: str) -> Path:
         storage.Client().bucket(bucket_name).blob(blob_name).download_to_filename(str(local))
         print(f"[data] downloaded {raw} -> {local}")
         return local
-    path = Path(raw).expanduser()
-    if not path.is_file() and path.name == "H2.csv":
-        for candidate in (
-            Path.cwd() / "H2.csv",
-            Path("/content") / "H2.csv",
-            PROJECT_ROOT / "data" / "raw" / "H2.csv",
-        ):
-            if candidate.is_file():
-                print(f"[data] {raw} not found; using upload/repo copy {candidate}")
-                return candidate
-    return path
+    from hotel_booking.utils.colab import ensure_h2_dataset
+
+    return ensure_h2_dataset(
+        raw or None,
+        mount_drive=mount_drive_flag,
+        cache_path=PROJECT_ROOT / "data" / "raw" / "H2.csv",
+    )
 
 
 def validate_data(path: Path) -> dict[str, object]:
     """Fail fast on a missing/wrong file before any training starts."""
-    import pandas as pd
-
     if not path.is_file():
         raise SystemExit(
             f"Dataset not found: {path}. Put H2.csv on Drive (or run the notebook's "
-            "upload cell), then pass --data-path pointing at it."
+            "dataset setup cell), then pass --data-path pointing at it."
         )
     frame = pd.read_csv(path, nrows=5)
     missing = sorted(REQUIRED_COLUMNS - set(frame.columns))
@@ -287,21 +269,7 @@ def _stage_suffix(stage: str) -> str:
 def _top_joblib_paths(
     runnersummary: Path | None, output_root: Path, report_dir: Path, top_n: int = 3
 ) -> list[Path]:
-    """Return the top-`top_n` promoted .joblib files, best first, exact match.
-
-    Bug fix: matching by model name alone archived ``regression_XGBRegressor_
-    tuned.joblib`` (Rank #9) for Rank #1 ``XGBRegressor (baseline)``. The
-    summary CSV carries ``rank``, ``stage``, ``model_name`` and ``run_id``;
-    each top row now resolves to exactly one artifact:
-
-    1. ``mlartifacts/<run_id>/artifacts/regression_<model>_<suffix>.joblib``
-       (exact ``(stage, model_name)`` via run_id directory), else
-    2. any ``mlartifacts`` joblib named ``regression_<model>_<suffix>.joblib``
-       (exact filename). Rank order comes from the CSV ``rank`` column.
-    Unmatched rows are skipped (never filled with a same-name wrong-stage
-    file), so the zip holds exactly Ranks 1-N. Only top_n models are
-    bundled: full artifacts stay in ``--output-root/mlartifacts``.
-    """
+    """Return the top-`top_n` promoted .joblib files, best first, exact match."""
     summary_path: Path | None = None
     for cand in (report_dir / "regression_summary.csv", runnersummary):
         if cand and cand.is_file() and cand.stat().st_size:
@@ -353,24 +321,18 @@ def _top_joblib_paths(
             used.add(match)
     return picked[:top_n]
 
+
 def write_export_zip(
     output_root: Path,
     report_dir: Path,
     stamp: str,
     summary_csv: Path | None = None,
 ) -> Path:
-    """Zip reports + MLflow store + top-3 models so a dead runtime loses nothing.
-
-    Full .joblib artifacts stay in ``--output-root/artifacts`` on Drive.
-    The downloadable bundle carries all CSV/Markdown reports, ``mlflow.db``,
-    the lightweight ``outputs/`` CSVs, the run manifest, and only the
-    top-3 promoted ``.joblib`` models by CV MAE. A baseline-only run used to
-    pack every forest (283 MB); this bundle stays well under 30 MB.
-    """
+    """Zip reports + figures + outputs + MLflow DB + top-3 models so nothing is lost."""
     archive = output_root / f"hotel_booking_regression_{stamp}.zip"
     top_models = _top_joblib_paths(summary_csv, output_root, report_dir, top_n=3)
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
-        for base in (report_dir, output_root / "outputs"):
+        for base in (report_dir, output_root / "figures", output_root / "outputs"):
             if base.is_dir():
                 for item in sorted(base.rglob("*")):
                     if item.is_file():
@@ -387,6 +349,7 @@ def write_export_zip(
     print(f"[export] {archive} ({archive.stat().st_size} bytes) top_models={top_names}")
     return archive
 
+
 def accounting(results: dict[str, dict[str, object]]) -> tuple[int, int, int]:
     total = len(results)
     failed = sum(1 for r in results.values() if r.get("status") == "FAILED")
@@ -394,11 +357,14 @@ def accounting(results: dict[str, dict[str, object]]) -> tuple[int, int, int]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from hotel_booking.utils.colab import export_colab_bundle
+
     args = parse_args(argv)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     output_root = Path(args.output_root).expanduser()
     output_dir = output_root / "outputs"
     report_dir = output_root / "reports"
+    figure_dir = output_root / "figures"
     artifact_root = output_root / "mlartifacts"
     mlflow_uri = f"sqlite:///{(output_root / 'mlflow.db').resolve()}"
     existing_db = output_root / "mlflow.db"
@@ -408,10 +374,8 @@ def main(argv: list[str] | None = None) -> int:
             "Rerun with --resume to keep completed runs (Colab checkpointing) "
             "or pick a fresh --output-root."
         )
-    for directory in (output_root, output_dir, report_dir, artifact_root):
+    for directory in (output_root, output_dir, report_dir, figure_dir, artifact_root):
         directory.mkdir(parents=True, exist_ok=True)
-    # The leaderboard reader (ExperimentTracker.fetch_runs_df) reads this env
-    # var, so export it before the first run is logged.
     os.environ["MLFLOW_TRACKING_URI"] = mlflow_uri
     os.environ["MLFLOW_ARTIFACT_ROOT"] = str(artifact_root.resolve())
 
@@ -427,7 +391,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.mount_drive:
         mount_drive()
 
-    data_path = resolve_data_path(args.data_path)
+    data_path = resolve_data_path(args.data_path, mount_drive_flag=args.mount_drive)
     data_info = validate_data(data_path)
 
     from hotel_booking.regression.runner import (
@@ -451,7 +415,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"output_root={output_root}",
                 f"repo_url={args.repo_url} branch={args.branch}",
                 f"env={env_info}",
-                "note=Zip this folder's contents (reports/, outputs/, mlartifacts/, "
+                "note=Zip this folder's contents (reports/, figures/, outputs/, mlartifacts/, "
                 "mlflow.db) back to your machine before the runtime disconnects.",
                 "",
             ]
@@ -469,6 +433,7 @@ def main(argv: list[str] | None = None) -> int:
             artifact_root=str(artifact_root),
             output_dir=str(output_dir),
             report_dir=str(report_dir),
+            figure_dir=str(figure_dir),
             locked_artifact=args.locked_artifact,
             locked_cv_mae=args.locked_cv_mae,
             locked_cv_std=args.locked_cv_std,
@@ -484,6 +449,15 @@ def main(argv: list[str] | None = None) -> int:
             output_root, report_dir, stamp,
             summary_csv=report_dir / "regression_summary.csv",
         )
+        export_colab_bundle(
+            output_root=output_root,
+            report_dir=report_dir,
+            figure_dir=figure_dir,
+            run_name=args.run_name,
+            drive_root=args.drive_root,
+            metadata=env_info,
+            extra_files=[manifest],
+        )
         hm = locked_result["holdout_metrics"]
         print("=" * 70)
         print(
@@ -497,22 +471,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[done] export zip: {archive}")
         return 0
 
-    # Stage checkpointing (--resume): with --resume, stages already logged
-    # in this output root's MLflow store are kept and reported, not wiped;
-    # re-running the remaining stages appends to the same store. Checkpoint
-    # markers record completed stages in this invocation's terms.
     if args.resume and _checkpoint_done(output_root, "baseline"):
-        print("[resume] baseline stage already completed in this output root; "
-              "keeping its MLflow runs and re-running downstream stages only "
-              "is not split across invocations — running the full pipeline "
-              "against the preserved store (no data is deleted).")
-    # The sensitivity arm re-traverses the data; skip it for the Colab smoke run.
+        print(
+            "[resume] baseline stage already completed in this output root; "
+            "keeping its MLflow runs and preserving the existing store."
+        )
     result = run_regression_pipeline(
         data_path=str(data_path),
         mlflow_uri=mlflow_uri,
         artifact_root=str(artifact_root),
         output_dir=str(output_dir),
         report_dir=str(report_dir),
+        figure_dir=str(figure_dir),
         n_trials=args.n_trials,
         timeout_sec=args.timeout,
         seed=args.seed,
@@ -534,7 +504,6 @@ def main(argv: list[str] | None = None) -> int:
         _mark_checkpoint(output_root, _done_stage)
 
     baseline = result.get("baseline") or {}
-    # Baseline-only invocations legitimately have no tuning/ensemble rows.
     passed, failed, total = accounting(baseline)
     print("=" * 70)
     print(f"BASELINE ACCOUNTING: {passed} passed, {failed} failed out of {total} models")
@@ -557,6 +526,15 @@ def main(argv: list[str] | None = None) -> int:
         output_root, report_dir, stamp,
         summary_csv=report_dir / "regression_summary.csv",
     )
+    export_colab_bundle(
+        output_root=output_root,
+        report_dir=report_dir,
+        figure_dir=figure_dir,
+        run_name=args.run_name,
+        drive_root=args.drive_root,
+        metadata=env_info,
+        extra_files=[manifest],
+    )
     print(f"[done] reports: {report_dir}")
     print(f"[done] mlflow db: {output_root / 'mlflow.db'}")
     print(f"[done] export zip: {archive}")
@@ -567,8 +545,10 @@ def main(argv: list[str] | None = None) -> int:
     if passed + failed != total:
         return 1
     if shutil.which("git") and args.repo_url:
-        print(f"[note] repo={args.repo_url} branch={args.branch or '(default)'} "
-              "(cloning is the notebook's job; this launcher only records it)")
+        print(
+            f"[note] repo={args.repo_url} branch={args.branch or '(default)'} "
+            "(cloning is the notebook's job; this launcher only records it)"
+        )
     return 0
 
 

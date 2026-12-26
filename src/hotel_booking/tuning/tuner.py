@@ -328,24 +328,54 @@ class OptunaTuner:
     def _supervised_cv_objective(self, trial, estimator, X, y, fit_params: dict[str, Any]) -> float:
         """Mean CV score for a bare estimator, oriented for Optuna.
 
-        Classification uses stratified folds; regression uses shuffled K-fold.
-        The score is the estimator's own ``score`` (accuracy / R²), or the
-        injected scorer. For ``direction="minimize"`` the mean is negated so
-        Optuna still maximises.
+        When *X* is a DataFrame with reconstructible booking dates, uses strict
+        forward-chaining, group-disjoint CV with checkout-date embargo so tuning
+        never shuffles across time. Falls back to non-shuffled K-fold / stratified
+        K-fold on synthetic arrays without dates.
         """
+        import pandas as pd
         from sklearn.model_selection import KFold, StratifiedKFold, cross_val_score
+
+        from hotel_booking.preprocessing.leakage import (
+            ForwardChainingSplit,
+            booking_dates_from_features,
+            checkout_dates_from_features,
+            near_duplicate_groups,
+        )
 
         if y is None:
             raise ValueError(
                 "Supervised tuning needs a target; pass objective_fn for custom metrics."
             )
         n_splits = 3
-        if self.task == TaskType.CLASSIFICATION.value:
-            cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=self.seed)
+        groups = None
+        if isinstance(X, pd.DataFrame):
+            book_dates = booking_dates_from_features(X)
+            if book_dates is not None:
+                chk_dates = checkout_dates_from_features(X)
+                groups = near_duplicate_groups(X)
+                cv: Any = ForwardChainingSplit(
+                    book_dates,
+                    n_splits=n_splits,
+                    checkout_dates=chk_dates,
+                    min_train_checkout_days=0,
+                )
+            elif self.task == TaskType.CLASSIFICATION.value:
+                cv = StratifiedKFold(n_splits=n_splits, shuffle=False)
+            else:
+                cv = KFold(n_splits=n_splits, shuffle=False)
+        elif self.task == TaskType.CLASSIFICATION.value:
+            cv = StratifiedKFold(n_splits=n_splits, shuffle=False)
         else:
-            cv = KFold(n_splits=n_splits, shuffle=True, random_state=self.seed)
+            cv = KFold(n_splits=n_splits, shuffle=False)
         scores = cross_val_score(
-            estimator, X, y, cv=cv, scoring=self.scoring, fit_params=fit_params or None
+            estimator,
+            X,
+            y,
+            groups=groups,
+            cv=cv,
+            scoring=self.scoring,
+            fit_params=fit_params or None,
         )
         mean = float(np.mean(scores))
         return mean if self.direction == "maximize" else -mean

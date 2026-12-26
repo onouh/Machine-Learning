@@ -43,6 +43,9 @@ CLASSIFICATION_LEAKAGE_COLUMNS = frozenset(
         "BookingChanges",
         "DaysInWaitingList",
         "AssignedRoomType",
+        # Post-booking payment field: DepositType ("Non Refund") reflects post-creation
+        # payment status and acts as a strong proxy for outcome/ADR leakage.
+        "DepositType",
     }
 )
 
@@ -83,8 +86,14 @@ CLUSTERING_LEAKAGE_COLUMNS = frozenset(
         "BookingChanges",
         "DaysInWaitingList",
         "AssignedRoomType",
+        # Post-booking payment field excluded consistently across all three tasks.
+        "DepositType",
     }
 )
+
+# Calendar-year metadata used strictly to reconstruct booking_date for
+# chronological splitting, then excluded before fitting unsupervised embeddings.
+CLUSTERING_NON_STATIONARY_COLUMNS = frozenset({"ArrivalDateYear"})
 
 # ---------------------------------------------------------------------------
 # Leakage columns helper

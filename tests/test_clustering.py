@@ -85,9 +85,19 @@ class TestFeatureContract:
         frame = _synthetic_frame(20)
         features = get_feature_columns(frame)
         assert set(features).isdisjoint(EXCLUDED_FEATURES)
-        for column in ("IsCanceled", "ReservationStatus", "ReservationStatusDate"):
+        for column in ("IsCanceled", "ReservationStatus", "ReservationStatusDate", "DepositType"):
             assert column not in features
         assert "LeadTime" in features
+
+    def test_arrival_year_dropped_post_split(self):
+        from hotel_booking.clustering.runner import prepare_embeddings
+
+        frame = _synthetic_frame(120)
+        features = get_feature_columns(frame)
+        assert "ArrivalDateYear" in features
+        prepared = prepare_embeddings(frame[features], features, n_components=4, seed=42)
+        assert "ArrivalDateYear" not in prepared["model_feature_cols"]
+        assert "embedding_pipeline" in prepared
 
     def test_degenerate_partition_is_flagged(self):
         rng = np.random.default_rng(0)
@@ -183,6 +193,10 @@ class TestPipelineEndToEnd:
 
         profiles = pd.read_csv(tmp_path / "outputs" / "clustering_segment_profiles.csv")
         assert not profiles.empty
+        assert "top_DepositType" not in profiles.columns
+        assert (tmp_path / "docs" / "reports" / "clustering_holdout_metrics.json").is_file()
+        assert (tmp_path / "docs" / "reports" / "clustering_segment_profiles.csv").is_file()
+        assert (tmp_path / "docs" / "reports" / "clustering_cluster_stability.csv").is_file()
 
         # Holdout evaluation and the dominance audit are first-class outputs.
         stability = result["cluster_stability"]
