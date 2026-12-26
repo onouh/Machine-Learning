@@ -1,0 +1,197 @@
+{
+  "rows": 79330,
+  "columns": 31,
+  "exact_duplicate_rows": 25902,
+  "column_profile": [
+    {
+      "name": "IsCanceled",
+      "dtype": "Int64",
+      "missing": 0,
+      "cardinality": 2
+    },
+    {
+      "name": "LeadTime",
+      "dtype": "Int64",
+      "missing": 0,
+      "cardinality": 453
+    },
+    {
+      "name": "ArrivalDateYear",
+      "dtype": "Int64",
+      "missing": 0,
+      "cardinality": 3
+    },
+    {
+      "name": "ArrivalDateMonth",
+      "dtype": "string",
+      "missing": 0,
+      "cardinality": 12
+    },
+    {
+      "name": "ArrivalDateWeekNumber",
+      "dtype": "Int64",
+      "missing": 0,
+      "cardinality": 53
+    },
+    {
+      "name": "ArrivalDateDayOfMonth",
+      "dtype": "Int64",
+      "missing": 0,
+      "cardinality": 31
+    },
+    {
+      "name": "StaysInWeekendNights",
+      "dtype": "Int64",
+      "missing": 0,
+      "cardinality": 14
+    },
+    {
+      "name": "StaysInWeekNights",
+      "dtype": "Int64",
+      "missing": 0,
+      "cardinality": 29
+    },
+    {
+      "name": "Adults",
+      "dtype": "Int64",
+      "missing": 0,
+      "cardinality": 5
+    },
+    {
+      "name": "Children",
+      "dtype": "Int64",
+      "missing": 4,
+      "cardinality": 4
+    },
+    {
+      "name": "Babies",
+      "dtype": "Int64",
+      "missing": 0,
+      "cardinality": 5
+    },
+    {
+      "name": "Meal",
+      "dtype": "string",
+      "missing": 0,
+      "cardinality": 4
+    },
+    {
+      "name": "Country",
+      "dtype": "string",
+      "missing": 24,
+      "cardinality": 166
+    },
+    {
+      "name": "MarketSegment",
+      "dtype": "string",
+      "missing": 0,
+      "cardinality": 8
+    },
+    {
+      "name": "DistributionChannel",
+      "dtype": "string",
+      "missing": 0,
+      "cardinality": 5
+    },
+    {
+      "name": "IsRepeatedGuest",
+      "dtype": "Int64",
+      "missing": 0,
+      "cardinality": 2
+    },
+    {
+      "name": "PreviousCancellations",
+      "dtype": "Int64",
+      "missing": 0,
+      "cardinality": 10
+    },
+    {
+      "name": "PreviousBookingsNotCanceled",
+      "dtype": "Int64",
+      "missing": 0,
+      "cardinality": 73
+    },
+    {
+      "name": "ReservedRoomType",
+      "dtype": "string",
+      "missing": 0,
+      "cardinality": 8
+    },
+    {
+      "name": "AssignedRoomType",
+      "dtype": "string",
+      "missing": 0,
+      "cardinality": 9
+    },
+    {
+      "name": "BookingChanges",
+      "dtype": "Int64",
+      "missing": 0,
+      "cardinality": 21
+    },
+    {
+      "name": "DepositType",
+      "dtype": "string",
+      "missing": 0,
+      "cardinality": 3
+    },
+    {
+      "name": "Agent",
+      "dtype": "string",
+      "missing": 8131,
+      "cardinality": 223
+    },
+    {
+      "name": "Company",
+      "dtype": "string",
+      "missing": 75641,
+      "cardinality": 207
+    },
+    {
+      "name": "DaysInWaitingList",
+      "dtype": "Int64",
+      "missing": 0,
+      "cardinality": 115
+    },
+    {
+      "name": "CustomerType",
+      "dtype": "string",
+      "missing": 0,
+      "cardinality": 4
+    },
+    {
+      "name": "ADR",
+      "dtype": "Float64",
+      "missing": 0,
+      "cardinality": 5405
+    },
+    {
+      "name": "RequiredCarParkingSpaces",
+      "dtype": "Int64",
+      "missing": 0,
+      "cardinality": 4
+    },
+    {
+      "name": "TotalOfSpecialRequests",
+      "dtype": "Int64",
+      "missing": 0,
+      "cardinality": 6
+    },
+    {
+      "name": "ReservationStatus",
+      "dtype": "string",
+      "missing": 0,
+      "cardinality": 3
+    },
+    {
+      "name": "ReservationStatusDate",
+      "dtype": "string",
+      "missing": 0,
+      "cardinality": 864
+    }
+  ],
+  "is_canceled_counts": {
+    "0": 46228,
+    "1": 33102
+  }
+}
