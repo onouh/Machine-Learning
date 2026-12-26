@@ -1,0 +1,21 @@
+[data] rows=79330 features=24 train=63263 holdout=16067
+[imbalance] positive rate overall 0.4173 train 0.4132 holdout 0.4332
+[split] holdout 2017-04-26 -> 2017-08-31
+[cv] 3 expanding folds: [(31628, 10546), (42174, 10545), (52719, 10544)]
+[fit] Dummy(prior)
+  CV PR-AUC 0.4097 +/- 0.0245 | holdout PR-AUC 0.4332 ROC-AUC 0.5000 F1 0.6045 @ 0.05
+[fit] LogisticRegression
+  CV PR-AUC 0.8482 +/- 0.0131 | holdout PR-AUC 0.8501 ROC-AUC 0.8649 F1 0.7101 @ 0.19
+[fit] RandomForest
+  CV PR-AUC 0.8526 +/- 0.0386 | holdout PR-AUC 0.8594 ROC-AUC 0.8797 F1 0.7531 @ 0.24
+[fit] LightGBM
+  CV PR-AUC 0.8499 +/- 0.0498 | holdout PR-AUC 0.8670 ROC-AUC 0.8858 F1 0.7200 @ 0.06
+[fit] LightGBM+SelectKBest
+  CV PR-AUC 0.8291 +/- 0.0547 | holdout PR-AUC 0.8570 ROC-AUC 0.8794 F1 0.7018 @ 0.05
+[fit] LightGBM_no_DepositType
+  CV PR-AUC 0.8576 +/- 0.0221 | holdout PR-AUC 0.8652 ROC-AUC 0.8844 F1 0.7457 @ 0.12
+[tune] LightGBM, 8 Optuna trials on 3 folds
+  best CV PR-AUC 0.8694
+[select] LightGBM_tuned by CV mean PR-AUC
+[done] wrote /Users/ONouh/Downloads/Project/Machine-Learning/experiments/classification/results and /Users/ONouh/Downloads/Project/Machine-Learning/experiments/classification/summary.md
+EXIT=0

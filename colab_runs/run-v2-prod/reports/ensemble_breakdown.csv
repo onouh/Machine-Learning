@@ -1,0 +1,4 @@
+task,ensemble,constituents,meta_learner,primary_metric,cv_mean,cv_std,holdout,delta_vs_best_single,rank,run_id,git_commit
+regression,VotingRegressor,CatBoostRegressor; HuberRegressor,—,mae,15.16033671185588,2.9189510817338764,17.49299017411482,-0.36833916751409923,1,6a995e6951bf4e8082f81e1d1075f20c,609d123
+regression,WeightedBlending,CatBoostRegressor; HuberRegressor,—,mae,15.68619143902786,4.236350729581557,17.50200659496476,0.157515559657881,4,efd233c4124546ecada2f6819e6d99e3,609d123
+regression,StackingRegressor,CatBoostRegressor; HuberRegressor,HuberRegressor (stacked on OOF),mae,17.181646535072762,6.239802770502184,40.20722958817252,1.6529706557027826,11,d4cf707aaf8c4facb5ce7e2911e22dad,609d123
