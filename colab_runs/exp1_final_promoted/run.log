@@ -1,0 +1,202 @@
+======================================================================
+HOTEL BOOKING — ADR REGRESSION (Colab-compatible launcher)
+stage=all quick=False n_trials=3 output_root=/content/drive/MyDrive/hotel_booking_runs/exp1_final_promoted stamp=20261212T234811Z
+======================================================================
+[env] python=3.13.18 platform=Linux-6.6.159+-x86_64-with-glibc2.39 cpus=2
+[env] torch cuda=True device=Tesla T4
+[env] nvidia-smi: Tesla T4
+[data] OK /content/work/Machine-Learning/data/raw/H2.csv rows=79330 columns=31
+======================================================================
+REGRESSION PIPELINE — ADR
+======================================================================
+[data] rows=78122 features=23 ADR mean=106.93 median=100.00 max=5400.00
+[data] train=62430 test=15692
+[split] chronological holdout 2015-07-01..2017-04-26 -> 2017-04-27..2017-08-31; forward-chaining CV
+[baseline] Ridge
+2026/12/12 23:48:34 INFO mlflow.store.db.utils: Creating initial MLflow database tables...
+2026/12/12 23:48:34 INFO mlflow.store.db.utils: Updating database tables
+2026-12-12 23:48:39,226 INFO started run 757199d4550e40cb9dea1e029311e409 (regression / baseline)
+2026-12-12 23:48:40,150 INFO finished run 757199d4550e40cb9dea1e029311e409 in 1.05s
+  CV MAE 17.971 ± 4.595 | holdout MAE 17.490 RMSE 24.059 | R2 0.6241
+[baseline] Lasso
+2026-12-12 23:48:54,893 INFO started run 66f9881404984fb783689f6176f75945 (regression / baseline)
+2026-12-12 23:48:55,838 INFO finished run 66f9881404984fb783689f6176f75945 in 1.05s
+  CV MAE 24.273 ± 7.218 | holdout MAE 21.583 RMSE 30.356 | R2 0.4017
+[baseline] ElasticNet
+2026-12-12 23:49:08,892 INFO started run 518b5b391dbd442c96a32336f7c6b7e4 (regression / baseline)
+2026-12-12 23:49:09,843 INFO finished run 518b5b391dbd442c96a32336f7c6b7e4 in 1.08s
+  CV MAE 20.968 ± 2.697 | holdout MAE 25.662 RMSE 35.578 | R2 0.1781
+[baseline] LinearSVR
+2026-12-12 23:49:27,601 INFO started run d40393e3683b46e089d0be301d79db4d (regression / baseline)
+2026-12-12 23:49:28,640 INFO finished run d40393e3683b46e089d0be301d79db4d in 1.17s
+  CV MAE 16.591 ± 2.853 | holdout MAE 17.733 RMSE 24.496 | R2 0.6104
+[baseline] HuberRegressor
+2026-12-12 23:51:36,314 INFO started run 787ec7b1303146a8ba50cfc3375acc47 (regression / baseline)
+2026-12-12 23:51:37,287 INFO finished run 787ec7b1303146a8ba50cfc3375acc47 in 1.13s
+  CV MAE 15.371 ± 1.497 | holdout MAE 17.833 RMSE 24.598 | R2 0.6071
+[baseline] RandomForestRegressor
+2026-12-12 23:52:19,307 INFO started run ac49eec9f4be4567a5f7037c69f6c497 (regression / baseline)
+2026-12-12 23:52:26,884 INFO finished run ac49eec9f4be4567a5f7037c69f6c497 in 7.71s
+  CV MAE 16.395 ± 3.387 | holdout MAE 20.369 RMSE 27.490 | R2 0.5093
+[baseline] ExtraTreesRegressor
+2026-12-12 23:53:21,723 INFO started run a46afd7275eb4bafb61ae4bf4b74594a (regression / baseline)
+2026-12-12 23:53:29,212 INFO finished run a46afd7275eb4bafb61ae4bf4b74594a in 7.62s
+  CV MAE 18.112 ± 2.706 | holdout MAE 20.670 RMSE 28.079 | R2 0.4881
+[baseline] HistGradientBoostingRegressor
+2026-12-12 23:53:59,377 INFO started run 8675a8b42b404ee78f4b20a5252682f4 (regression / baseline)
+2026-12-12 23:54:00,552 INFO finished run 8675a8b42b404ee78f4b20a5252682f4 in 1.30s
+  CV MAE 16.279 ± 3.887 | holdout MAE 18.983 RMSE 26.291 | R2 0.5512
+[baseline] MLPRegressor
+2026-12-12 23:56:07,536 INFO started run 2b5941d6342c430785d46dc177410e59 (regression / baseline)
+2026-12-12 23:56:08,762 INFO finished run 2b5941d6342c430785d46dc177410e59 in 1.36s
+  CV MAE 19.285 ± 2.647 | holdout MAE 18.045 RMSE 23.755 | R2 0.6336
+[baseline] TrendResidualRegressor
+2026-12-12 23:57:43,355 INFO started run 40695126d73b4c2e92963fa200a595bb (regression / baseline)
+2026-12-12 23:57:44,370 INFO finished run 40695126d73b4c2e92963fa200a595bb in 1.13s
+  CV MAE 17.965 ± 4.764 | holdout MAE 19.078 RMSE 26.697 | R2 0.5372
+[baseline] XGBRegressor
+/usr/local/lib/python3.13/dist-packages/xgboost/core.py:569: UserWarning: [23:57:45] WARNING: /__w/xgboost/xgboost/src/common/error_msg.cc:62: Falling back to prediction using DMatrix due to mismatched devices. This might lead to higher memory usage and slower performance. XGBoost is running on: cuda:0, while the input data is on: cpu.
+Potential solutions:
+- Use a data structure that matches the device ordinal in the booster.
+- Set the device for booster before call to inplace_predict.
+
+This warning will only be shown once.
+
+  return func(**kwargs)
+2026-12-12 23:58:01,509 INFO started run cdd3bdd9debc4a6d826d28544f0669e7 (regression / baseline)
+2026-12-12 23:58:02,508 INFO finished run cdd3bdd9debc4a6d826d28544f0669e7 in 1.14s
+  CV MAE 15.087 ± 2.485 | holdout MAE 15.942 RMSE 22.773 | R2 0.6632
+[baseline] LogXGBRegressor
+2026-12-12 23:58:29,360 INFO started run a18b531e2757498a9ddaf113933bd7a6 (regression / baseline)
+2026-12-12 23:58:30,353 INFO finished run a18b531e2757498a9ddaf113933bd7a6 in 1.13s
+  CV MAE 14.380 ± 2.267 | holdout MAE 17.321 RMSE 24.120 | R2 0.6222
+[baseline] LogXGBTE100Regressor
+2026-12-12 23:59:02,269 INFO started run 8c5078ef21134ec290c2739c31385b30 (regression / baseline)
+2026-12-12 23:59:03,305 INFO finished run 8c5078ef21134ec290c2739c31385b30 in 1.18s
+  CV MAE 14.541 ± 2.409 | holdout MAE 17.257 RMSE 24.198 | R2 0.6198
+[baseline] DetrendedXGBRegressor
+2026-12-13 00:02:36,777 INFO started run 3ba3012aeb7d4fe6900da52f92679161 (regression / baseline)
+2026-12-13 00:02:38,063 INFO finished run 3ba3012aeb7d4fe6900da52f92679161 in 1.44s
+  CV MAE 14.921 ± 2.459 | holdout MAE 14.622 RMSE 20.678 | R2 0.7224
+[baseline] DetrendedXGBPHubRegressor
+2026-12-13 00:06:13,583 INFO started run 4081f9e286154c679354846e6f31ff7e (regression / baseline)
+2026-12-13 00:06:14,870 INFO finished run 4081f9e286154c679354846e6f31ff7e in 1.46s
+  CV MAE 15.306 ± 2.371 | holdout MAE 14.482 RMSE 20.672 | R2 0.7225
+[baseline] LGBMRegressor
+2026-12-13 00:06:37,051 INFO started run a1ecfb8bf98048948141e571928d2d8c (regression / baseline)
+2026-12-13 00:06:38,457 INFO finished run a1ecfb8bf98048948141e571928d2d8c in 1.57s
+  CV MAE 16.316 ± 4.358 | holdout MAE 17.945 RMSE 24.986 | R2 0.5946
+[baseline] LogLGBMRegressor
+2026-12-13 00:07:44,554 INFO started run 2b9834dc75d4426682169f5d6dc0f527 (regression / baseline)
+2026-12-13 00:07:45,800 INFO finished run 2b9834dc75d4426682169f5d6dc0f527 in 1.44s
+  CV MAE 15.263 ± 5.091 | holdout MAE 17.353 RMSE 24.186 | R2 0.6202
+[baseline] DetrendedLGBMRegressor
+2026-12-13 00:11:34,113 INFO started run 0dfa2576f6314ba8b9e58230e27c2f50 (regression / baseline)
+2026-12-13 00:11:35,498 INFO finished run 0dfa2576f6314ba8b9e58230e27c2f50 in 1.55s
+  CV MAE 14.711 ± 1.868 | holdout MAE 15.744 RMSE 22.029 | R2 0.6849
+[baseline] CatBoostRegressor
+2026-12-13 00:20:46,348 INFO started run 5da6cdaad2a0403d97322d61f4db23bd (regression / baseline)
+2026-12-13 00:20:47,506 INFO finished run 5da6cdaad2a0403d97322d61f4db23bd in 1.31s
+  CV MAE 16.062 ± 3.642 | holdout MAE 18.498 RMSE 25.743 | R2 0.5697
+[tune] candidates (top-k=4): ['XGBRegressor', 'HuberRegressor', 'HistGradientBoostingRegressor', 'LGBMRegressor', 'LinearSVR']
+[tune] XGBRegressor (3 trials, 5-fold CV)
+2026-12-13 00:20:47,766 INFO started run 89108a251eb14337857c58117968d4c2 (regression / optimized)
+[I 2026-12-13 00:20:47,883] A new study created in RDB with name: hotel_booking_regression_XGBRegressor_1797121247
+[I 2026-12-13 00:21:05,067] Trial 0 finished with value: 15.224395637949428 and parameters: {'n_estimators': 200, 'max_depth': 10, 'learning_rate': 0.14518497439122724, 'subsample': 0.8394633936788146, 'colsample_bytree': 0.6624074561769746, 'min_child_weight': 4}. Best is trial 0 with value: 15.224395637949428.
+[I 2026-12-13 00:21:16,533] Trial 1 finished with value: 15.540278314980913 and parameters: {'n_estimators': 100, 'max_depth': 9, 'learning_rate': 0.10185822566867639, 'subsample': 0.8832290311184181, 'colsample_bytree': 0.608233797718321, 'min_child_weight': 20}. Best is trial 0 with value: 15.224395637949428.
+[I 2026-12-13 00:21:30,103] Trial 2 finished with value: 15.897294286320939 and parameters: {'n_estimators': 350, 'max_depth': 4, 'learning_rate': 0.03272447970178924, 'subsample': 0.6733618039413735, 'colsample_bytree': 0.7216968971838151, 'min_child_weight': 11}. Best is trial 0 with value: 15.224395637949428.
+  5-fold guard CV MAE tuned 15.224 vs default 15.087 vs baseline 15.087 -> promoting default_params
+2026-12-13 00:22:15,391 INFO finished run 89108a251eb14337857c58117968d4c2 in 87.85s
+  best CV MAE 15.224 | promoted CV 15.087 | holdout MAE 15.942
+[tune] HuberRegressor (3 trials, 5-fold CV)
+2026-12-13 00:22:15,612 INFO started run 4b38e748ef384542a1338a84aa2a8cd6 (regression / optimized)
+[I 2026-12-13 00:22:15,667] A new study created in RDB with name: hotel_booking_regression_HuberRegressor_1797121335
+[I 2026-12-13 00:25:31,644] Trial 0 finished with value: 18.014784141203386 and parameters: {'alpha': 0.8468008575248331, 'epsilon': 1.9531785910894204}. Best is trial 0 with value: 18.014784141203386.
+  5-fold guard CV MAE tuned 18.015 vs default 15.371 vs baseline 15.371 -> promoting default_params
+2026-12-13 00:32:09,752 INFO finished run 4b38e748ef384542a1338a84aa2a8cd6 in 594.32s
+  best CV MAE 18.015 | promoted CV 15.371 | holdout MAE 17.833
+[tune] HistGradientBoostingRegressor (3 trials, 5-fold CV)
+2026-12-13 00:32:09,936 INFO started run e1d2dcf0ff1040d5b118a9c8afdc450f (regression / optimized)
+[I 2026-12-13 00:32:09,974] A new study created in RDB with name: hotel_booking_regression_HistGradientBoostingRegressor_1797121929
+[I 2026-12-13 00:32:42,191] Trial 0 finished with value: 16.41623570556006 and parameters: {'max_iter': 200, 'learning_rate': 0.262516606324193, 'max_leaf_nodes': 50, 'min_samples_leaf': 34, 'l2_regularization': 1.77071686435378e-07}. Best is trial 0 with value: 16.41623570556006.
+[I 2026-12-13 00:33:12,670] Trial 1 finished with value: 16.580194738642717 and parameters: {'max_iter': 150, 'learning_rate': 0.023406777359270506, 'max_leaf_nodes': 57, 'min_samples_leaf': 34, 'l2_regularization': 0.004619347374377372}. Best is trial 0 with value: 16.41623570556006.
+[I 2026-12-13 00:33:34,529] Trial 2 finished with value: 16.180486296154374 and parameters: {'max_iter': 100, 'learning_rate': 0.27652378632447694, 'max_leaf_nodes': 55, 'min_samples_leaf': 18, 'l2_regularization': 2.8483918709107956e-07}. Best is trial 2 with value: 16.180486296154374.
+  5-fold guard CV MAE tuned 16.180 vs default 16.279 vs baseline 16.279 -> promoting tuned
+2026-12-13 00:34:44,716 INFO finished run e1d2dcf0ff1040d5b118a9c8afdc450f in 154.93s
+  best CV MAE 16.180 | promoted CV 16.180 | holdout MAE 18.930
+[tune] LGBMRegressor (3 trials, 5-fold CV)
+2026-12-13 00:34:44,925 INFO started run 4d35899b9c8647a2954497f75fe5549d (regression / optimized)
+[I 2026-12-13 00:34:44,967] A new study created in RDB with name: hotel_booking_regression_LGBMRegressor_1797122084
+[I 2026-12-13 00:35:07,421] Trial 0 finished with value: 15.637465828665663 and parameters: {'n_estimators': 200, 'num_leaves': 122, 'learning_rate': 0.14518497439122724, 'subsample': 0.8394633936788146, 'colsample_bytree': 0.6624074561769746, 'reg_lambda': 2.5348407664333426e-07}. Best is trial 0 with value: 15.637465828665663.
+[I 2026-12-13 00:35:21,604] Trial 1 finished with value: 16.00450157199752 and parameters: {'n_estimators': 100, 'num_leaves': 112, 'learning_rate': 0.10185822566867639, 'subsample': 0.8832290311184181, 'colsample_bytree': 0.608233797718321, 'reg_lambda': 5.360294728728285}. Best is trial 0 with value: 15.637465828665663.
+[I 2026-12-13 00:35:41,963] Trial 2 finished with value: 16.154634595212286 and parameters: {'n_estimators': 350, 'num_leaves': 38, 'learning_rate': 0.03272447970178924, 'subsample': 0.6733618039413735, 'colsample_bytree': 0.7216968971838151, 'reg_lambda': 0.00052821153945323}. Best is trial 0 with value: 15.637465828665663.
+  5-fold guard CV MAE tuned 15.637 vs default 16.316 vs baseline 16.316 -> promoting tuned
+2026-12-13 00:36:48,892 INFO finished run 4d35899b9c8647a2954497f75fe5549d in 124.14s
+  best CV MAE 15.637 | promoted CV 15.637 | holdout MAE 17.544
+[tune] LinearSVR (3 trials, 5-fold CV)
+2026-12-13 00:36:49,105 INFO started run 49be4d2049c3497abb0fce6377f2d5ff (regression / optimized)
+[I 2026-12-13 00:36:49,148] A new study created in RDB with name: hotel_booking_regression_LinearSVR_1797122209
+[I 2026-12-13 00:36:56,002] Trial 0 finished with value: 20.081206839491347 and parameters: {'C': 0.03148911647956861, 'epsilon': 0.4753571532049581}. Best is trial 0 with value: 20.081206839491347.
+[I 2026-12-13 00:37:07,833] Trial 1 finished with value: 16.810938695279532 and parameters: {'C': 0.8471801418819978, 'epsilon': 0.2993292420985183}. Best is trial 1 with value: 16.810938695279532.
+[I 2026-12-13 00:37:16,654] Trial 2 finished with value: 21.632339138791025 and parameters: {'C': 0.004207988669606638, 'epsilon': 0.07799726016810132}. Best is trial 1 with value: 16.810938695279532.
+  5-fold guard CV MAE tuned 16.811 vs default 16.591 vs baseline 16.591 -> promoting default_params
+2026-12-13 00:37:58,372 INFO finished run 49be4d2049c3497abb0fce6377f2d5ff in 69.44s
+  best CV MAE 16.811 | promoted CV 16.591 | holdout MAE 17.733
+[ensemble] Pool B (K=6, Voting/Median): ['LogXGBRegressor', 'LogXGBTE100Regressor', 'LogLGBMRegressor', 'DetrendedLGBMRegressor', 'DetrendedXGBRegressor', 'DetrendedXGBPHubRegressor']
+[ensemble] Pool C (K=5, TrimmedMean): ['LogXGBRegressor', 'LogXGBTE100Regressor', 'LogLGBMRegressor', 'DetrendedLGBMRegressor', 'DetrendedXGBRegressor']
+[ensemble] Pool A (K=4, Stacking/Blending): ['LogXGBRegressor', 'LogXGBTE100Regressor', 'LogLGBMRegressor', 'HuberRegressor']
+[ensemble] caching fold-local base predictions for 7 unique bases...
+[ensemble] VotingRegressor
+2026-12-13 00:56:56,565 INFO started run 9004b90e52704edca870367bdef38d44 (regression / ensemble)
+2026-12-13 00:56:58,215 INFO finished run 9004b90e52704edca870367bdef38d44 in 1.87s
+  CV MAE 14.184 ± 2.284 | holdout MAE 15.317
+[ensemble] MedianVotingRegressor
+2026-12-13 00:57:26,983 INFO started run 52798c2e771d41e8bab55e55aeb9d95a (regression / ensemble)
+2026-12-13 00:57:28,571 INFO finished run 52798c2e771d41e8bab55e55aeb9d95a in 1.76s
+  CV MAE 14.004 ± 2.092 | holdout MAE 15.449
+[ensemble] TrimmedMeanVotingRegressor (trim_count=1)
+2026-12-13 00:57:52,749 INFO started run 8c8e00501f284c81a6a907c27710a156 (regression / ensemble)
+2026-12-13 00:57:54,247 INFO finished run 8c8e00501f284c81a6a907c27710a156 in 1.67s
+  CV MAE 13.986 ± 2.279 | holdout MAE 15.913
+[ensemble] forward-chain OOF (Pool A): valid rows 52018/62430 (first block excluded, no leakage)
+[ensemble] StackingRegressor (forward-chain OOF, non-negative Ridge meta-learner)
+2026-12-13 01:06:08,689 INFO started run 915540faa96e4cb9b8597079b10a699a (regression / ensemble)
+2026-12-13 01:06:10,141 INFO finished run 915540faa96e4cb9b8597079b10a699a in 1.65s
+  CV MAE 16.605 ± 3.633 | holdout MAE 15.354
+[ensemble] WeightedBlending (shrunk L1 simplex on forward-chain OOF)
+2026-12-13 01:14:04,801 INFO started run 302ea77313e64c0f87db776c32250360 (regression / ensemble)
+2026-12-13 01:14:06,207 INFO finished run 302ea77313e64c0f87db776c32250360 in 1.61s
+  CV MAE 14.252 ± 2.741 | holdout MAE 16.857
+[report] holdout diagnostics -> /content/drive/MyDrive/hotel_booking_runs/exp1_final_promoted/reports/regression_holdout_diagnostics.csv and /content/drive/MyDrive/hotel_booking_runs/exp1_final_promoted/reports/regression_holdout_diagnostics.md
+[report] /content/drive/MyDrive/hotel_booking_runs/exp1_final_promoted/outputs/regression_all_runs.csv
+[report] /content/drive/MyDrive/hotel_booking_runs/exp1_final_promoted/reports/regression_leaderboard.md
+[report] /content/drive/MyDrive/hotel_booking_runs/exp1_final_promoted/reports/regression_summary.csv
+REGRESSION PIPELINE COMPLETE
+======================================================================
+BASELINE ACCOUNTING: 19 passed, 0 failed out of 19 models
+  CatBoostRegressor: CV MAE=16.061654123339032 | holdout MAE=18.498205854166986
+  DetrendedLGBMRegressor: CV MAE=14.711370252184793 | holdout MAE=15.743722460915487
+  DetrendedXGBPHubRegressor: CV MAE=15.305956566217095 | holdout MAE=14.482260020716984
+  DetrendedXGBRegressor: CV MAE=14.921244145767133 | holdout MAE=14.621695092173372
+  ElasticNet: CV MAE=20.967626880246463 | holdout MAE=25.66240162576621
+  ExtraTreesRegressor: CV MAE=18.11153119494139 | holdout MAE=20.670401850937203
+  HistGradientBoostingRegressor: CV MAE=16.278696673733016 | holdout MAE=18.982562512321593
+  HuberRegressor: CV MAE=15.371347243964085 | holdout MAE=17.83251838719017
+  LGBMRegressor: CV MAE=16.3163308892181 | holdout MAE=17.94483807175398
+  Lasso: CV MAE=24.27290495848391 | holdout MAE=21.58273738347416
+  LinearSVR: CV MAE=16.59119117622813 | holdout MAE=17.73278586566362
+  LogLGBMRegressor: CV MAE=15.262931855873848 | holdout MAE=17.353299178532893
+  LogXGBRegressor: CV MAE=14.380320865313132 | holdout MAE=17.320838930783403
+  LogXGBTE100Regressor: CV MAE=14.541132541038394 | holdout MAE=17.256851223157724
+  MLPRegressor: CV MAE=19.28533006090847 | holdout MAE=18.045310951220593
+  RandomForestRegressor: CV MAE=16.39486075532941 | holdout MAE=20.369430277526064
+  Ridge: CV MAE=17.970800885696868 | holdout MAE=17.490258254113627
+  TrendResidualRegressor: CV MAE=17.96536711456707 | holdout MAE=19.077959460051442
+  XGBRegressor: CV MAE=15.087068790124274 | holdout MAE=15.941957442453555
+  LinearSVR holdout MAE=17.73278586566362 (ceiling 18.47)
+======================================================================
+[export] /content/drive/MyDrive/hotel_booking_runs/exp1_final_promoted/hotel_booking_regression_20261212T234811Z.zip (13163972 bytes) top_models=['regression_TrimmedMeanVotingRegressor_ensemble.joblib', 'regression_MedianVotingRegressor_ensemble.joblib', 'regression_VotingRegressor_ensemble.joblib']
+[done] reports: /content/drive/MyDrive/hotel_booking_runs/exp1_final_promoted/reports
+[done] mlflow db: /content/drive/MyDrive/hotel_booking_runs/exp1_final_promoted/mlflow.db
+[done] export zip: /content/drive/MyDrive/hotel_booking_runs/exp1_final_promoted/hotel_booking_regression_20261212T234811Z.zip
+

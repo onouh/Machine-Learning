@@ -1,0 +1,15 @@
+=== experiment run log ===
+command      : python experiments/clustering/run_clustering.py
+cwd          : /Users/ONouh/Downloads/Project/Machine-Learning
+git_commit   : d0ed589
+seed         : 42
+data_path    : /Users/ONouh/Downloads/Project/Machine-Learning/data/raw/H2.csv
+python       : 3.15.2
+platform     : macOS-15.8.3-x86_64-i386-64bit-Mach-O
+numpy        : 2.5.4
+pandas       : 3.1.0
+sklearn      : 1.9.1
+joblib       : 1.6.0
+analysis_rows: 6000
+pca_components: 10
+selected     : KMeans_k5

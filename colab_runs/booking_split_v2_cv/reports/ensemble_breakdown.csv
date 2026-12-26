@@ -1,0 +1,6 @@
+task,ensemble,constituents,meta_learner,primary_metric,cv_mean,cv_std,holdout,delta_vs_best_single,rank,run_id,git_commit
+regression,TrimmedMeanVotingRegressor,LogLGBMRegressor; LogXGBRegressor; XGBRegressor; ExtraTreesRegressor; LogXGBTE100Regressor,—,mae,16.166587630522876,1.055546920592617,,0.30124265778701975,2,7833483de1d4432eaecfc6f1da4e67b1,unknown
+regression,VotingRegressor,LogLGBMRegressor; LogXGBRegressor; XGBRegressor; ExtraTreesRegressor; LogXGBTE100Regressor,—,mae,16.179268585487467,1.0235225813684,,0.3139236127516103,3,2d842de119354cb9880239f631a57269,unknown
+regression,MedianVotingRegressor,LogLGBMRegressor; LogXGBRegressor; XGBRegressor; ExtraTreesRegressor; LogXGBTE100Regressor,—,mae,16.22238106709488,1.06679505761394,,0.3570360943590227,4,091fda3497674e89ad1dbd7d6dcc37c5,unknown
+regression,WeightedBlending,LogLGBMRegressor; LogXGBRegressor; XGBRegressor; ExtraTreesRegressor,—,mae,16.37433296809656,1.0241291407141435,,0.5089879953607035,6,c7abe64cc25e4f84b49a2982236e1f5c,unknown
+regression,StackingRegressor,LogLGBMRegressor; LogXGBRegressor; XGBRegressor; ExtraTreesRegressor,"Ridge(alpha=100.0, positive=True) (stacked on OOF)",mae,24.11908238051381,4.268758423413187,,8.253737407777953,36,f66a003b6381463c9c267754997d78d3,unknown
