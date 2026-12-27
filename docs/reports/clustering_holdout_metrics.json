@@ -1,0 +1,74 @@
+{
+  "task": "clustering",
+  "selected_model": "GaussianMixture",
+  "split_protocol": {
+    "split_policy": "booking_date_chronological_holdout",
+    "cv_policy": "bootstrap_ari_stability",
+    "grouping": "near_duplicate_booking_key",
+    "dropped_non_stationary": [
+      "ArrivalDateYear"
+    ],
+    "data_rows": 8000,
+    "train_rows": 5989,
+    "holdout_rows": 2011,
+    "train_window": "2014-10-17..2016-12-11",
+    "holdout_window": "2016-12-12..2017-08-30"
+  },
+  "train_metrics": {
+    "n_clusters": 2.0,
+    "noise_share": 0.0,
+    "min_cluster_share": 0.3668392052095508,
+    "max_cluster_share": 0.6331607947904492,
+    "silhouette": 0.21511144566439452,
+    "calinski_harabasz": 1516.7378746320694,
+    "davies_bouldin": 1.7968170657704567
+  },
+  "holdout_metrics": {
+    "n_clusters": 2.0,
+    "noise_share": 0.0,
+    "min_cluster_share": 0.46345101939333666,
+    "max_cluster_share": 0.5365489806066633,
+    "silhouette": 0.23431846892576774,
+    "calinski_harabasz": 547.4039358348826,
+    "davies_bouldin": 1.8002548032105867
+  },
+  "train_cluster_sizes": {
+    "0": 3792,
+    "1": 2197
+  },
+  "holdout_cluster_sizes": {
+    "0": 1079,
+    "1": 932
+  },
+  "size_distribution_tvd": 0.09661181418378584,
+  "segment_profiles": [
+    {
+      "cluster": 0,
+      "bookings": 3792,
+      "share": 0.6331607947904492,
+      "mean_LeadTime": 136.5944092827004,
+      "mean_StaysInWeekNights": 2.0625,
+      "mean_StaysInWeekendNights": 0.7083333333333334,
+      "mean_Adults": 1.7753164556962024,
+      "mean_PreviousCancellations": 0.13554852320675106,
+      "mean_TotalOfSpecialRequests": 0.0,
+      "top_MarketSegment": "Groups",
+      "top_DistributionChannel": "TA/TO",
+      "top_CustomerType": "Transient"
+    },
+    {
+      "cluster": 1,
+      "bookings": 2197,
+      "share": 0.3668392052095508,
+      "mean_LeadTime": 104.29631315430132,
+      "mean_StaysInWeekNights": 2.3136094674556213,
+      "mean_StaysInWeekendNights": 0.8948566226672735,
+      "mean_Adults": 1.9517523896222122,
+      "mean_PreviousCancellations": 0.030040964952207556,
+      "mean_TotalOfSpecialRequests": 1.37960855712335,
+      "top_MarketSegment": "Online TA",
+      "top_DistributionChannel": "TA/TO",
+      "top_CustomerType": "Transient"
+    }
+  ]
+}

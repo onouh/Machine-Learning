@@ -1,0 +1,26 @@
+{
+  "timestamp_utc": "2026-12-26T23:19:53.344444+00:00",
+  "git_commit": "8fe3377",
+  "git_branch": "main",
+  "python_version": "3.13.18",
+  "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+  "cpu_count": 2,
+  "ram_gb": 12.67,
+  "gpu_name": "Tesla T4",
+  "gpu_memory": "15360 MiB",
+  "torch_cuda": true,
+  "in_colab": true,
+  "packages": {
+    "numpy": "2.4.6",
+    "pandas": "2.2.3",
+    "scikit-learn": "1.6.1",
+    "scipy": "1.16.3",
+    "lightgbm": "4.6.0",
+    "xgboost": "3.4.1",
+    "catboost": "1.2.10",
+    "optuna": "4.9.0",
+    "mlflow": "3.19.0",
+    "matplotlib": "3.10.0",
+    "joblib": "1.6.0"
+  }
+}

@@ -1,0 +1,3 @@
+cluster,bookings,share,mean_LeadTime,mean_StaysInWeekNights,mean_StaysInWeekendNights,mean_Adults,mean_PreviousCancellations,mean_TotalOfSpecialRequests,top_MarketSegment,top_DistributionChannel,top_CustomerType
+0,3792,0.6331607947904492,136.5944092827004,2.0625,0.7083333333333334,1.7753164556962024,0.13554852320675106,0.0,Groups,TA/TO,Transient
+1,2197,0.3668392052095508,104.29631315430132,2.3136094674556213,0.8948566226672735,1.9517523896222122,0.030040964952207556,1.37960855712335,Online TA,TA/TO,Transient
