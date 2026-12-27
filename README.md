@@ -4,7 +4,7 @@
 
 Production-structured, leakage-hardened Python ML suite for the **City Hotel (`H2.csv`)** booking demand dataset (António et al., 2019 — 79,330 bookings, 31 columns). Covers **ADR Regression**, **Cancellation Classification (`IsCanceled`)**, **Booking-Segment Clustering**, a **shared inference layer & CLI**, and an interactive **Streamlit workbench**.
 
-All model training, hyperparameter tuning, cross-validation, clustering, and evaluation runs are designed to execute cleanly and reproducibly on **Google Colab** (zero local training runs required).
+All model training, hyperparameter tuning, cross-validation, clustering, and chronological holdout evaluations are executed and reproducible on **Google Colab** (zero local training runs required).
 
 ---
 
@@ -72,16 +72,91 @@ See [docs/leakage_audit.md](docs/leakage_audit.md) for full details and the `H2.
 
 ---
 
+## Verified Google Colab Runtime Environment
+
+All benchmark metrics, reports, and figures below were generated end-to-end on Google Colab from commit `8fe3377` (`main`). Full provenance is tracked in [docs/reports/colab_runtime_metadata.json](docs/reports/colab_runtime_metadata.json) and [docs/reports/benchmark_summary.json](docs/reports/benchmark_summary.json).
+
+| Field | Value |
+|---|---|
+| **Git Commit / Branch** | `8fe3377` (`main`) |
+| **Execution Window (UTC)** | `2026-12-26T23:19:53Z` → `2026-12-27T04:10:17Z` (`in_colab: true`) |
+| **Accelerator / Compute** | `Tesla T4` (`15360 MiB`, `torch_cuda: true`), `2` vCPU, `12.67 GiB` RAM |
+| **Platform / Python** | `Linux-6.6.159+-x86_64-with-glibc2.39`, Python `3.13.18` |
+| **Core Libraries** | `scikit-learn 1.6.1`, `lightgbm 4.6.0`, `xgboost 3.4.1`, `catboost 1.2.10`, `optuna 4.9.0`, `mlflow 3.19.0`, `numpy 2.4.6`, `pandas 2.2.3`, `scipy 1.16.3`, `matplotlib 3.10.0` |
+
+---
+
 ## Chronological Holdout Benchmark Results
 
-> **Strict provenance policy:** Only numbers directly exported from executed **Google Colab** runs on the clean booking-date split are shown below. Earlier arrival-date-split reports (which retained `DepositType`) have been removed from `docs/reports/`.
+Every number below traces directly to exported artifacts under [`docs/reports/`](docs/reports/) generated on Google Colab from `main` (`8fe3377`). Earlier arrival-date-split reports (which retained `DepositType`) were removed.
 
-| Task | Model | Status / Provenance | Primary Holdout Metrics | Runtime / Environment |
+| Task | Winning Model | Split (Cutoff / Window) | CV (Selection Metric) | Chronological Holdout Metrics |
 |---|---|---|---|---|
-| **ADR Regression** (prior v2 Colab reference) | `LogLGBMRegressor` (tuned, OTB + 365d recency) | **Prior v2 Colab T4 run** ([regression_locked_holdout.json](colab_runs/booking_split_v2_final/reports/regression_locked_holdout.json), run `20430234979b4094848d273d5126ceb5`, `n_train=51,411`, `n_holdout=15,707`, cutoff `2017-01-11`) — *awaiting consolidated `main` re-run with `DummyRegressor` baseline & plots* | CV MAE: `15.8653 ± 0.9039` · Holdout MAE: **`17.7772`** · RMSE: **`24.8977`** · MedAE: `12.8624` · R²: **`0.6680`** · P95: `50.0364` | Python `3.13.18` · Tesla T4 GPU · 2 vCPU |
-| **ADR Regression** (consolidated `main`) | *Pending Colab run* | Run [`colab_full_benchmark.ipynb`](notebooks/colab_full_benchmark.ipynb) (or [`colab_regression.ipynb`](notebooks/colab_regression.ipynb)) | MAE, RMSE, R², MedAE, `DummyRegressor` & `Ridge` baselines *(pending Colab export)* | Pending Google Colab |
-| **Cancellation Classification** (`IsCanceled`) | *Pending Colab run* | Run [`colab_full_benchmark.ipynb`](notebooks/colab_full_benchmark.ipynb) (or [`colab_classification.ipynb`](notebooks/colab_classification.ipynb)) | ROC-AUC, PR-AUC, F1, Brier, ECE, `DummyClassifier` baseline *(pending Colab export)* | Pending Google Colab |
-| **Booking Clustering** (unsupervised) | *Pending Colab run* | Run [`colab_full_benchmark.ipynb`](notebooks/colab_full_benchmark.ipynb) (or [`colab_clustering.ipynb`](notebooks/colab_clustering.ipynb)) | Train & Holdout Silhouette, Davies-Bouldin, cluster sizes, segment profiles *(pending Colab export)* | Pending Google Colab |
+| **ADR Regression** (`EUR/night`) | `VotingRegressor` (`LogXGBTE100`, `LogLGBM`, `XGB`, `LogTrendCatBoost`, `LogXGB`) | `n_train=51,411`, `embargoed=11,004`, `n_holdout=15,707` (cutoff `2017-01-11`) | 4-fold MAE: `15.7469 ± 0.9274` · RMSE: `22.5803 ± 1.4808` · R²: `0.6272 ± 0.0648` | **MAE `17.6211`** · **RMSE `24.6543`** · MedAE `12.9569` · **R² `0.6745`** · MAPE `16.20%` · P95 `49.0875` |
+| **Cancellation Classification** (`IsCanceled`) | `VotingClassifier` (soft-voting `XGB`, `HistGradientBoosting`, `RandomForest`) | `n_train=52,347`, `embargoed=11,035`, `n_holdout=15,948` (cutoff `2017-01-11`) | 4-fold PR-AUC: `0.6708 ± 0.0228` · ROC-AUC: `0.8336 ± 0.0115` · Brier: `0.1626 ± 0.0183` | **ROC-AUC `0.8657`** · **PR-AUC `0.7759`** · Log-Loss `0.4464` · **Brier `0.1452`** · **ECE `0.0687`** · **F1 `0.6745`** (@ `0.50`) / `0.6379` (@ `0.19`) |
+| **Booking Clustering** (unsupervised) | `GaussianMixture` (`k=2`, `ArrivalDateYear` dropped post-split) | `n_train=5,989` (`2014-10-17..2016-12-11`), `n_holdout=2,011` (`2016-12-12..2017-08-30`) | Composite: `0.7717` · Bootstrap ARI: `0.4038` | **Silhouette `0.2343`** · **Davies-Bouldin `1.8003`** · Calinski-Harabasz `547.40` · Sizes `{0: 1,079, 1: 932}` · TVD `0.0966` |
+
+### Baseline & Single-Model Comparisons (Chronological Holdout)
+
+#### ADR Regression (EUR/night)
+
+| Model | Stage | Holdout MAE | Holdout RMSE | Holdout R² | Notes |
+|---|---|---:|---:|---:|---|
+| **`VotingRegressor`** *(winner)* | Ensemble | **`17.6211`** | **`24.6543`** | **`0.6745`** | **−55.7% MAE** vs `DummyRegressor`, **−14.6%** vs `Ridge` |
+| `LogXGBTE100Regressor` *(best single tuned)* | Optimized | `18.1920` | `25.2029` | `0.6598` | CV MAE `15.8248 ± 1.1964` |
+| `Ridge` | Baseline | `20.6263` | `27.4682` | `0.5959` | Linear baseline |
+| `DummyRegressor` *(median)* | Baseline | `39.8082` | `53.9328` | `-0.5578` | Naive floor |
+| *Prior v2 `LogLGBMRegressor` archive* | Optimized | `17.7772` | `24.8977` | `0.6680` | [regression_locked_holdout.json](colab_runs/booking_split_v2_final/reports/regression_locked_holdout.json) |
+
+#### Cancellation Classification (`IsCanceled`)
+
+| Model / Threshold | ROC-AUC | PR-AUC | F1 | Precision | Recall | Accuracy | Bal. Acc | Brier | ECE |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`VotingClassifier`** *(@ `0.50`)* | **`0.8657`** | **`0.7759`** | **`0.6745`** | `0.7181` | `0.6358` | `0.7878` | `0.7520` | **`0.1452`** | `0.0687` |
+| `VotingClassifier` *(@ OOF high-recall `0.19`)* | `0.8657` | `0.7759` | `0.6379` | `0.4744` | `0.9732` | `0.6180` | `0.7017` | `0.1452` | `0.0687` |
+| `XGBClassifier` *(best single tuned, CV PR-AUC `0.6669 ± 0.0229`)* | `0.8639` | `0.7699` | `0.642` | `0.478` | `0.975` | `0.624` | `0.707` | `0.1578` | `0.112` |
+| `LogisticRegression` *(baseline)* | `0.8054` | `0.6952` | `0.5797` | `0.4161` | `0.9554` | `0.5210` | `0.6234` | `0.1793` | `0.1032` |
+| `DummyClassifier` *(prior)* | `0.5000` | `0.3457` | `0.5138` | `0.3457` | `1.0000` | `0.3457` | `0.5000` | `0.2307` | `0.0672` |
+
+#### Interpretable Booking Segment Profiles (`GaussianMixture`, `k=2`)
+
+| Cluster | Segment Profile | Train Size (Share) | Holdout Size (Share) | Mean Lead Time | Week / Weekend Nights | Mean Adults | Prev. Cancels | Special Requests | Top Segment (`Channel` / `Type`) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **`0`** | **Long-Lead Group / Low-Request Bookings** | `3,792` (`63.32%`) | `1,079` (`53.65%`) | `136.6 d` | `2.06` / `0.71` | `1.78` | `0.136` | `0.00` | `Groups` (`TA/TO` / `Transient`) |
+| **`1`** | **Shorter-Lead Online-TA / High-Request Bookings** | `2,197` (`36.68%`) | `932` (`46.35%`) | `104.3 d` | `2.31` / `0.89` | `1.95` | `0.030` | `1.38` | `Online TA` (`TA/TO` / `Transient`) |
+
+*Train metrics: Silhouette `0.2151`, Davies-Bouldin `1.7968`, Calinski-Harabasz `1,516.74`. Holdout metrics: Silhouette `0.2343`, Davies-Bouldin `1.8003`, Calinski-Harabasz `547.40`, size distribution TVD `0.0966`.*
+
+---
+
+## Diagnostic Plots & Audit Artifacts
+
+### ADR Regression
+
+| Predicted vs Actual ADR | Residuals & Error Distribution |
+|---|---|
+| ![ADR Predicted vs Actual](docs/figures/regression_pred_vs_actual.png) | ![ADR Residuals](docs/figures/regression_residuals.png) |
+
+### Cancellation Classification
+
+| ROC & Precision-Recall Curves | Calibration Curve |
+|---|---|
+| ![Classification ROC and PR Curves](docs/figures/classification_roc_pr_curves.png) | ![Classification Calibration Curve](docs/figures/classification_calibration_curve.png) |
+
+Additional figure: [classification_confusion_matrix.png](docs/figures/classification_confusion_matrix.png).
+
+### Booking-Segment Clustering
+
+![Clustering Model Comparison](docs/figures/clustering_model_comparison.png)
+
+Additional figures: [clustering_pca_scatter.png](docs/figures/clustering_pca_scatter.png) and [clustering_size_distribution.png](docs/figures/clustering_size_distribution.png).
+
+### Key Audited Reports
+
+- **Unified Summary & Runtime:** [benchmark_summary.json](docs/reports/benchmark_summary.json), [colab_runtime_metadata.json](docs/reports/colab_runtime_metadata.json), [ensemble_breakdown.csv](docs/reports/ensemble_breakdown.csv), [final_recommendation.md](docs/reports/final_recommendation.md)
+- **Regression:** [regression_leaderboard.md](docs/reports/regression_leaderboard.md), [regression_holdout_metrics.json](docs/reports/regression_holdout_metrics.json), [regression_holdout_diagnostics.md](docs/reports/regression_holdout_diagnostics.md), [regression_split_audit.json](docs/reports/regression_split_audit.json), [regression_summary.csv](docs/reports/regression_summary.csv)
+- **Classification:** [classification_leaderboard.md](docs/reports/classification_leaderboard.md), [classification_holdout_metrics.json](docs/reports/classification_holdout_metrics.json), [classification_split_audit.json](docs/reports/classification_split_audit.json), [classification_summary.csv](docs/reports/classification_summary.csv)
+- **Clustering:** [clustering_leaderboard.md](docs/reports/clustering_leaderboard.md), [clustering_holdout_metrics.json](docs/reports/clustering_holdout_metrics.json), [clustering_segments.md](docs/reports/clustering_segments.md), [clustering_segment_profiles.csv](docs/reports/clustering_segment_profiles.csv), [clustering_cluster_stability.csv](docs/reports/clustering_cluster_stability.csv), [clustering_summary.csv](docs/reports/clustering_summary.csv)
 
 ---
 
@@ -98,6 +173,7 @@ See [docs/leakage_audit.md](docs/leakage_audit.md) for full details and the `H2.
 
 ### Where Outputs Are Saved
 
+- **Committed Reference Artifacts:** [`docs/reports/`](docs/reports/) (metrics JSON/CSV, leaderboards, split audits) and [`docs/figures/`](docs/figures/) (8 diagnostic PNG plots).
 - **Inside Google Drive (when mounted):** `/content/drive/MyDrive/hotel_booking_runs/main_benchmark/` (`reports/`, `figures/`, `colab_runtime_metadata.json`, `colab_benchmark_artifacts.zip`).
 - **Downloadable Archive:** `benchmark_summary.json`, `regression_holdout_metrics.json`, `classification_holdout_metrics.json`, `clustering_holdout_metrics.json`, split audit JSON/CSVs, `clustering_segment_profiles.csv`, `clustering_cluster_stability.csv`, and all diagnostic PNG charts.
 
@@ -108,8 +184,10 @@ See [docs/leakage_audit.md](docs/leakage_audit.md) for full details and the `H2.
 - `notebooks/` — Self-contained Google Colab notebooks (`colab_full_benchmark.ipynb`, `colab_regression.ipynb`, `colab_classification.ipynb`, `colab_clustering.ipynb`).
 - `colab_*.py` — Colab-compatible CLI launchers for each task and the unified benchmark suite.
 - `src/hotel_booking/` — Core modules (`preprocessing/`, `regression/`, `classification/`, `clustering/`, `tuning/`, `experiment/`, `reporting/`, `serving/`, `ui/`, `utils/colab.py`).
-- `colab_runs/` — Archived Colab run outputs (`booking_split_v2_cv/`, `booking_split_v2_final/`).
-- `docs/` — Leakage audit, data dictionary, experiment protocol, workbench guide, and `docs/reports/dataset_profile.json`.
+- `docs/reports/` — Verified Colab metrics JSON/CSV, leaderboards, split audits, segment profiles, runtime metadata, and `dataset_profile.json`.
+- `docs/figures/` — 8 verified diagnostic PNG plots generated on Google Colab.
+- `colab_runs/` — Archived prior Colab v2 regression reference (`booking_split_v2_cv/`, `booking_split_v2_final/`).
+- `docs/` — Leakage audit, data dictionary, experiment protocol, and workbench guide.
 - `tests/` — Automated tests using synthetic data (verified via GitHub Actions CI).
 - `main.py` & `app.py` — Inference/validation CLI and Streamlit workbench.
 
